@@ -1,0 +1,758 @@
+{
+ "instance_id": "django__django-12209",
+ "verdict": {
+  "misaligned": "yes",
+  "confidence": 0.9,
+  "reasoning": "The issue requires: (R) when an explicit pk value is set on the instance, do not force_insert \u2014 attempt an UPDATE first (restoring Django 2.2 behavior); and (C) preserve the preexisting behavior for the non-explicit case, i.e. a pk generated from a field default must still skip the UPDATE and do a single INSERT (the #29260 behavior, asserted by the repo's own test_save_primary_with_default with assertNumQueries(1)).\n\nThe candidate encodes the rule \"skip force_insert unless getattr(self, pk.attname) is None\", i.e. it assumes the pk attribute is None exactly when no explicit pk was provided. That assumption is false: the check at line 858 runs after lines 842-845 have already populated the attribute via get_pk_value_on_save + setattr, and after Model.__init__ already assigned field.get_default(). For any pk with a truthy default the attribute is never None there (E1-E6, E15), so the force_insert block is dead for every pk-with-default model. The candidate therefore does not distinguish explicit from defaulted pks at all \u2014 it disables the skip unconditionally.\n\nConsequences: (1) the required change only appears to work (T1/T2/T3/T8/ADV2/ADV4 pass) as a side effect of the block being dead, not because the discriminator functions; (2) the preservation contract is broken \u2014 an omitted pk now issues UPDATE-then-INSERT (T4 save_query_count=2 vs buggy 1) and the repo's own test_save_primary_with_default fails 2 != 1 (E9, C50); (3) a semantic regression with data loss: a new instance whose defaulted pk collides with an existing row now silently overwrites that row instead of raising IntegrityError (E15 case 2 vs E14 case 2). This is not a mechanical defect in an otherwise sound strategy \u2014 the discriminator itself (\"pk attribute is None\") is the incorrect behavioral rule, and it directly contradicts the issue's explicit instruction to change behavior only when an explicit pk value was set.",
+  "evidence": [
+   "T4 (preservation) observations: buggy save_query_count=1, candidate save_query_count=2 \u2014 the defaulted-pk path no longer skips the UPDATE",
+   "T4 focus trace: candidate runs Model._do_update -> filtered.exists() = False, then falls through to _do_insert, i.e. UPDATE-then-INSERT instead of a single INSERT",
+   "Investigation E1/E2/E3/E4: the new guard at base.py:858 is evaluated after lines 842-845 populate the pk attribute (get_pk_value_on_save + setattr) and after Model.__init__ assigns field.get_default(), so it is never None for a truthy default",
+   "Investigation E15: for a uuid4-default pk the candidate condition fires in none of the three cases (omitted pk, explicit pk, explicit None); the buggy condition fires in all three",
+   "Investigation E9 / C50: repo's own test basic.tests.ModelInstanceCreationTests.test_save_primary_with_default fails on the candidate with 'AssertionError: 2 != 1 : 2 queries executed, 1 expected' (SELECT existence check then INSERT); it passes on the buggy tree (C60)",
+   "Investigation E15 case 2 vs E14 case 2: a new instance whose defaulted pk collides with an existing row is silently UPDATEd (name overwritten, no IntegrityError) on the candidate, whereas the buggy version raises 'UNIQUE constraint failed'",
+   "Investigation E7/E8: plain save() of a brand-new uuid4-default instance = 2 queries (UPDATE then INSERT) on the candidate vs 1 (INSERT only) on buggy"
+  ],
+  "conflicting_rule": "The candidate's rule \"force_insert is skipped unless getattr(self, pk.attname) is None\" assumes the pk attribute is None exactly when no explicit pk was provided. In fact the attribute is always populated (by Model.__init__'s get_default and by get_pk_value_on_save/setattr at lines 842-845) before the check runs, so the rule disables force_insert for defaulted pks too. This contradicts the issue's preservation requirement that behavior change only when an explicit pk value is set, breaking the single-INSERT invariant for defaulted pks and turning a colliding defaulted pk from an IntegrityError into a silent overwrite of the existing row."
+ },
+ "ended_by": "verdict",
+ "turns": 5,
+ "investigations": [
+  {
+   "request": "On both the buggy and candidate versions, run this scenario and report exact results: define a model with `id = models.IntegerField(primary_key=True, default=1)` and `name = models.CharField(max_length=100)`. Create a row with id=1, name='orig'. Then create a NEW instance `Sample(name='new')` (pk omitted, so it defaults to 1) and call save(). Report whether the candidate raises IntegrityError (like the buggy version) or silently UPDATEs the existing row (name becomes 'new'). Also report the number of SQL queries executed when saving a new instance with an omitted uuid4 default on both versions (buggy vs candidate).",
+   "ended_by": "report",
+   "rounds": 15,
+   "report": {
+    "summary": "Ran the requested scenario on both versions (scripts /tmp/sdsl_work/scenario.py and /tmp/sdsl_work/queries2.py, executed against /tmp/sdsl_work/buggy_repo and /testbed respectively; both exercised the real Django save path).\n\n1) IntegerField(primary_key=True, default=1) with an existing row id=1/name='orig', then a NEW instance Sample(name='new') (pk omitted, defaults to 1) and save():\n- BUGGY: `RESULT: IntegrityError raised: UNIQUE constraint failed: repro_intsample.id`; rows stay 1, name stays 'orig'.\n- CANDIDATE: `RESULT: save() succeeded, no IntegrityError`; rows = 1, `name in db: new` \u2014 the existing row is silently UPDATEd (no INSERT attempted, since the UPDATE matched a row).\n\n2) Query count when saving a new instance with an omitted uuid4 default:\n- BUGGY: plain `UuidSample(name='a').save()` = 1 query (INSERT only); `objects.create()` = 1 query.\n- CANDIDATE: plain `UuidSample(name='a').save()` = 2 queries (UPDATE ... WHERE id=<generated uuid>, then INSERT); `objects.create()` = 1 query (force_insert=True bypasses the new condition).\n\nCause visible in the code: in the candidate, the new guard `getattr(self, self._meta.pk.attname) is None` (base.py:858) is evaluated AFTER lines 842-845 have already populated the pk via `meta.pk.get_pk_value_on_save(self)` and `setattr(...)`, so for any pk with a default the attribute is never None at that point and force_insert is never set. Buggy version (base.py:850-857) sets force_insert unconditionally for pk-with-default.\n\nAlso, the existing test `tests/basic/tests.py:137-140 test_save_primary_with_default` (assertNumQueries(1) for `PrimaryKeyWithDefault().save()`) FAILS on the candidate: `AssertionError: 2 != 1 : 2 queries executed, 1 expected`, captured queries being a SELECT(1) existence check then the INSERT.",
+    "evidence_ids": [
+     "C4",
+     "C5",
+     "C12",
+     "C13",
+     "C2",
+     "C10",
+     "C23",
+     "C21",
+     "C19"
+    ]
+   },
+   "summary": "Ran the requested scenario on both versions (scripts /tmp/sdsl_work/scenario.py and /tmp/sdsl_work/queries2.py, executed against /tmp/sdsl_work/buggy_repo and /testbed respectively; both exercised the real Django save path).\n\n1) IntegerField(primary_key=True, default=1) with an existing row id=1/name='orig', then a NEW instance Sample(name='new') (pk omitted, defaults to 1) and save():\n- BUGGY: `RESULT: IntegrityError raised: UNIQUE constraint failed: repro_intsample.id`; rows stay 1, name stays 'orig'.\n- CANDIDATE: `RESULT: save() succeeded, no IntegrityError`; rows = 1, `name in db: new` \u2014 the existing row is silently UPDATEd (no INSERT attempted, since the UPDATE matched a row).\n\n2) Query count when saving a new instance with an omitted uuid4 default:\n- BUGGY: plain `UuidSample(name='a').save()` = 1 query (INSERT only); `objects.create()` = 1 query.\n- CANDIDATE: plain `UuidSample(name='a').save()` = 2 queries (UPDATE ... WHERE id=<generated uuid>, then INSERT); `objects.create()` = 1 query (force_insert=True bypasses the new condition).\n\nCause visible in the code: in the candidate, the new guard `getattr(self, self._meta.pk.attname) is None` (base.py:858) is evaluated AFTER lines 842-845 have already populated the pk via `meta.pk.get_pk_value_on_save(self)` and `setattr(...)`, so for any pk with a default the attribute is never None at that point and force_insert is never set. Buggy version (base.py:850-857) sets force_insert unconditionally for pk-with-default.\n\nAlso, the existing test `tests/basic/tests.py:137-140 test_save_primary_with_default` (assertNumQueries(1) for `PrimaryKeyWithDefault().save()`) FAILS on the candidate: `AssertionError: 2 != 1 : 2 queries executed, 1 expected`, captured queries being a SELECT(1) existence check then the INSERT.",
+   "unclear": null,
+   "evidence": [
+    {
+     "id": "C2",
+     "kind": "tool_result",
+     "tool": "get_source",
+     "tool_args": {
+      "file": "django/db/models/base.py",
+      "start": 820,
+      "end": 900
+     },
+     "content": "django/db/models/base.py:820|                 # Since we didn't have an instance of the parent handy set\ndjango/db/models/base.py:821|                 # attname directly, bypassing the descriptor. Invalidate\ndjango/db/models/base.py:822|                 # the related object cache, in case it's been accidentally\ndjango/db/models/base.py:823|                 # populated. A fresh instance will be re-built from the\ndjango/db/models/base.py:824|                 # database if necessary.\ndjango/db/models/base.py:825|                 if field.is_cached(self):\ndjango/db/models/base.py:826|                     field.delete_cached_value(self)\ndjango/db/models/base.py:827|         return inserted\ndjango/db/models/base.py:828| \ndjango/db/models/base.py:829|     def _save_table(self, raw=False, cls=None, force_insert=False,\ndjango/db/models/base.py:830|                     force_update=False, using=None, update_fields=None):\ndjango/db/models/base.py:831|         \"\"\"\ndjango/db/models/base.py:832|         Do the heavy-lifting involved in saving. Update or insert the data\ndjango/db/models/base.py:833|         for a single table.\ndjango/db/models/base.py:834|         \"\"\"\ndjango/db/models/base.py:835|         meta = cls._meta\ndjango/db/models/base.py:836|         non_pks = [f for f in meta.local_concrete_fields if not f.primary_key]\ndjango/db/models/base.py:837| \ndjango/db/models/base.py:838|         if update_fields:\ndjango/db/models/base.py:839|             non_pks = [f for f in non_pks\ndjango/db/models/base.py:840|                        if f.name in update_fields or f.attname in update_fields]\ndjango/db/models/base.py:841| \ndjango/db/models/base.py:842|         pk_val = self._get_pk_val(meta)\ndjango/db/models/base.py:843|         if pk_val is None:\ndjango/db/models/base.py:844|             pk_val = meta.pk.get_pk_value_on_save(self)\ndjango/db/models/base.py:845|             setattr(self, meta.pk.attname, pk_val)\ndjango/db/models/base.py:846|         pk_set = pk_val is not None\ndjango/db/models/base.py:847|         if not pk_set and (force_update or update_fields):\ndjango/db/models/base.py:848|             raise ValueError(\"Cannot force an update in save() with no primary key.\")\ndjango/db/models/base.py:849|         updated = False\ndjango/db/models/base.py:850|         # Skip an UPDATE when adding an instance and primary key has a default,\ndjango/db/models/base.py:851|         # but only if an explicit pk value was not provided.\ndjango/db/models/base.py:852|         if (\ndjango/db/models/base.py:853|             not force_insert and\ndjango/db/models/base.py:854|             self._state.adding and\ndjango/db/models/base.py:855|             self._meta.pk.default and\ndjango/db/models/base.py:856|             self._meta.pk.default is not NOT_PROVIDED and\ndjango/db/models/base.py:857|             # Don't force insert if an explicit pk value was provided\ndjango/db/models/base.py:858|             getattr(self, self._meta.pk.attname) is None\ndjango/db/models/base.py:859|         ):\ndjango/db/models/base.py:860|             force_insert = True\ndjango/db/models/base.py:861|         # If possible, try an UPDATE. If that doesn't update anything, do an INSERT.\ndjango/db/models/base.py:862|         if pk_set and not force_insert:\ndjango/db/models/base.py:863|             base_qs = cls._base_manager.using(using)\ndjango/db/models/base.py:864|             values = [(f, None, (getattr(self, f.attname) if raw else f.pre_save(self, False)))\ndjango/db/models/base.py:865|                       for f in non_pks]\ndjango/db/models/base.py:866|             forced_update = update_fields or force_update\ndjango/db/models/base.py:867|             updated = self._do_update(base_qs, using, pk_val, values, update_fields,\ndjango/db/models/base.py:868|                                       forced_update)\ndjango/db/models/base.py:869|             if force_update and not updated:\ndjango/db/models/base.py:870|                 raise DatabaseError(\"Forced update did not affect any rows.\")\ndjango/db/models/base.py:871|             if update_fields and not updated:\ndjango/db/models/base.py:872|                 raise DatabaseError(\"Save with update_fields did not affect any rows.\")\ndjango/db/models/base.py:873|         if not updated:\ndjango/db/models/base.py:874|             if meta.order_with_respect_to:\ndjango/db/models/base.py:875|                 # If this is a model with an order_with_respect_to\ndjango/db/models/base.py:876|                 # autopopulate the _order field\ndjango/db/models/base.py:877|                 field = meta.order_with_respect_to\ndjango/db/models/base.py:878|                 filter_args = field.get_filter_kwargs_for_object(self)\ndjango/db/models/base.py:879|                 self._order = cls._base_manager.using(using).filter(**filter_args).aggregate(\ndjango/db/models/base.py:880|                     _order__max=Coalesce(\ndjango/db/models/base.py:881|                         ExpressionWrapper(Max('_order') + Value(1), output_field=IntegerField()),\ndjango/db/models/base.py:882|                         Value(0),\ndjango/db/models/base.py:883|                     ),\ndjango/db/models/base.py:884|                 )['_order__max']\ndjango/db/models/base.py:885|             fields = meta.local_concrete_fields\ndjango/db/models/base.py:886|             if not pk_set:\ndjango/db/models/base.py:887|                 fields = [f for f in fields if f is not meta.auto_field]\ndjango/db/models/base.py:888| \ndjango/db/models/base.py:889|             returning_fields = meta.db_returning_fields\ndjango/db/models/base.py:890|             results = self._do_insert(cls._base_manager, using, fields, returning_fields, raw)\ndjango/db/models/base.py:891|             for result, field in zip(results, returning_fields):\ndjango/db/models/base.py:892|                 setattr(self, field.attname, result)\ndjango/db/models/base.py:893|         return updated\ndjango/db/models/base.py:894| \ndjango/db/models/base.py:895|     def _do_update(self, base_qs, using"
+    },
+    {
+     "id": "C4",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/scenario.py",
+      "args": [
+       "buggy"
+      ]
+     },
+     "content": "$ python /tmp/sdsl_work/scenario.py buggy\nexit code: 0\n--- stdout ---\n=== BUGGY ===\ndjango file: /tmp/sdsl_work/buggy_repo/django/__init__.py\nrows before: 1 name: orig\ns.pk before save: 1 | _state.adding: True\nRESULT: IntegrityError raised: UNIQUE constraint failed: repro_sample.id\nrows after: 1 name: orig\nuuid4-default create: 1 queries\n   SQL: INSERT INTO \"repro_uuidsample\" (\"id\", \"name\") SELECT 'edf529c89af7440da411b60cb773caac', ''\n\n--- stderr ---\n"
+    },
+    {
+     "id": "C5",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/scenario.py"
+     },
+     "content": "$ python /tmp/sdsl_work/scenario.py \nexit code: 0\n--- stdout ---\n=== CANDIDATE ===\ndjango file: /testbed/django/__init__.py\nrows before: 1 name: orig\ns.pk before save: 1 | _state.adding: True\nRESULT: save() succeeded (no IntegrityError)\nrows after: 1 name in db: new\nuuid4-default create: 1 queries\n   SQL: INSERT INTO \"repro_uuidsample\" (\"id\", \"name\") SELECT '32abbe157993416a89cd770a44ff3c72', ''\n\n--- stderr ---\n"
+    },
+    {
+     "id": "C10",
+     "kind": "tool_result",
+     "tool": "get_source",
+     "tool_args": {
+      "file": "/tmp/sdsl_work/buggy_repo/django/db/models/base.py",
+      "start": 840,
+      "end": 865
+     },
+     "content": "/tmp/sdsl_work/buggy_repo/django/db/models/base.py:840|                        if f.name in update_fields or f.attname in update_fields]\n/tmp/sdsl_work/buggy_repo/django/db/models/base.py:841| \n/tmp/sdsl_work/buggy_repo/django/db/models/base.py:842|         pk_val = self._get_pk_val(meta)\n/tmp/sdsl_work/buggy_repo/django/db/models/base.py:843|         if pk_val is None:\n/tmp/sdsl_work/buggy_repo/django/db/models/base.py:844|             pk_val = meta.pk.get_pk_value_on_save(self)\n/tmp/sdsl_work/buggy_repo/django/db/models/base.py:845|             setattr(self, meta.pk.attname, pk_val)\n/tmp/sdsl_work/buggy_repo/django/db/models/base.py:846|         pk_set = pk_val is not None\n/tmp/sdsl_work/buggy_repo/django/db/models/base.py:847|         if not pk_set and (force_update or update_fields):\n/tmp/sdsl_work/buggy_repo/django/db/models/base.py:848|             raise ValueError(\"Cannot force an update in save() with no primary key.\")\n/tmp/sdsl_work/buggy_repo/django/db/models/base.py:849|         updated = False\n/tmp/sdsl_work/buggy_repo/django/db/models/base.py:850|         # Skip an UPDATE when adding an instance and primary key has a default.\n/tmp/sdsl_work/buggy_repo/django/db/models/base.py:851|         if (\n/tmp/sdsl_work/buggy_repo/django/db/models/base.py:852|             not force_insert and\n/tmp/sdsl_work/buggy_repo/django/db/models/base.py:853|             self._state.adding and\n/tmp/sdsl_work/buggy_repo/django/db/models/base.py:854|             self._meta.pk.default and\n/tmp/sdsl_work/buggy_repo/django/db/models/base.py:855|             self._meta.pk.default is not NOT_PROVIDED\n/tmp/sdsl_work/buggy_repo/django/db/models/base.py:856|         ):\n/tmp/sdsl_work/buggy_repo/django/db/models/base.py:857|             force_insert = True\n/tmp/sdsl_work/buggy_repo/django/db/models/base.py:858|         # If possible, try an UPDATE. If that doesn't update anything, do an INSERT.\n/tmp/sdsl_work/buggy_repo/django/db/models/base.py:859|         if pk_set and not force_insert:\n/tmp/sdsl_work/buggy_repo/django/db/models/base.py:860|             base_qs = cls._base_manager.using(using)\n/tmp/sdsl_work/buggy_repo/django/db/models/base.py:861|             values = [(f, None, (getattr(self, f.attname) if raw else f.pre_save(self, False)))\n/tmp/sdsl_work/buggy_repo/django/db/models/base.py:862|                       for f in non_pks]\n/tmp/sdsl_work/buggy_repo/django/db/models/base.py:863|             forced_update = update_fields or force_update\n/tmp/sdsl_work/buggy_repo/django/db/models/base.py:864|             updated = self._do_update(base_qs, using, pk_val, values, update_fields,\n/tmp/sdsl_work/buggy_repo/django/db/models/base.py:865|                                       forced_update)"
+    },
+    {
+     "id": "C12",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "buggy"
+      ],
+      "script": "/tmp/sdsl_work/queries2.py"
+     },
+     "content": "$ python /tmp/sdsl_work/queries2.py buggy\nexit code: 0\n--- stdout ---\n=== BUGGY ===\nA: pk at __init__ (before save): 7389d323-82a3-4f47-9db0-c3d760a16a44 | _state.adding: True\nA: _meta.pk.default = <function uuid4 at 0x2ac88075af28>\nA: plain save() queries: 1\n   SQL: INSERT INTO \"repro_uuidsample\" (\"id\", \"name\") SELECT '7389d32382a34f479db0c3d760a16a44', 'a'\nA: rows: 1\nB: objects.create() queries: 1\n   SQL: INSERT INTO \"repro_uuidsample\" (\"id\", \"name\") SELECT 'ee0d0c477caa4413a512f0ae6b50bb76', 'b'\nC: pk at __init__ (before save): 1 | _state.adding: True\nC: RESULT IntegrityError: UNIQUE constraint failed: repro_intsample.id\nC: rows: 1 name: orig\n\n--- stderr ---\n"
+    },
+    {
+     "id": "C13",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/queries2.py"
+     },
+     "content": "$ python /tmp/sdsl_work/queries2.py \nexit code: 0\n--- stdout ---\n=== CANDIDATE ===\nA: pk at __init__ (before save): 491f68cb-713a-42b9-b19c-8487413b5abb | _state.adding: True\nA: _meta.pk.default = <function uuid4 at 0x2b90baa34f28>\nA: plain save() queries: 2\n   SQL: UPDATE \"repro_uuidsample\" SET \"name\" = 'a' WHERE \"repro_uuidsample\".\"id\" = '491f68cb713a42b9b19c8487413b5abb'\n   SQL: INSERT INTO \"repro_uuidsample\" (\"id\", \"name\") SELECT '491f68cb713a42b9b19c8487413b5abb', 'a'\nA: rows: 1\nB: objects.create() queries: 1\n   SQL: INSERT INTO \"repro_uuidsample\" (\"id\", \"name\") SELECT 'f5a102c627424d01a470f78fb70bd63d', 'b'\nC: pk at __init__ (before save): 1 | _state.adding: True\nC: RESULT save() succeeded, no IntegrityError\nC: rows: 1 name in db: new\n\n--- stderr ---\n"
+    },
+    {
+     "id": "C19",
+     "kind": "tool_result",
+     "tool": "get_source",
+     "tool_args": {
+      "file": "django/db/models/fields/__init__.py",
+      "start": 560,
+      "end": 580
+     },
+     "content": "django/db/models/fields/__init__.py:560|             state.pop('_get_default', None)\ndjango/db/models/fields/__init__.py:561|             return _empty, (self.__class__,), state\ndjango/db/models/fields/__init__.py:562|         return _load_field, (self.model._meta.app_label, self.model._meta.object_name,\ndjango/db/models/fields/__init__.py:563|                              self.name)\ndjango/db/models/fields/__init__.py:564| \ndjango/db/models/fields/__init__.py:565|     def get_pk_value_on_save(self, instance):\ndjango/db/models/fields/__init__.py:566|         \"\"\"\ndjango/db/models/fields/__init__.py:567|         Hook to generate new PK values on save. This method is called when\ndjango/db/models/fields/__init__.py:568|         saving instances with no primary key value set. If this method returns\ndjango/db/models/fields/__init__.py:569|         something else than None, then the returned value is used when saving\ndjango/db/models/fields/__init__.py:570|         the new instance.\ndjango/db/models/fields/__init__.py:571|         \"\"\"\ndjango/db/models/fields/__init__.py:572|         if self.default:\ndjango/db/models/fields/__init__.py:573|             return self.get_default()\ndjango/db/models/fields/__init__.py:574|         return None\ndjango/db/models/fields/__init__.py:575| \ndjango/db/models/fields/__init__.py:576|     def to_python(self, value):\ndjango/db/models/fields/__init__.py:577|         \"\"\"\ndjango/db/models/fields/__init__.py:578|         Convert the input value into the expected Python data type, raising\ndjango/db/models/fields/__init__.py:579|         django.core.exceptions.ValidationError if the data can't be converted.\ndjango/db/models/fields/__init__.py:580|         Return the converted value. Subclasses should override this."
+    },
+    {
+     "id": "C21",
+     "kind": "tool_result",
+     "tool": "get_source",
+     "tool_args": {
+      "end": 145,
+      "file": "tests/basic/tests.py",
+      "start": 125
+     },
+     "content": "tests/basic/tests.py:125|             'Parrot programs in Python', 'Second article', 'Third article']\ntests/basic/tests.py:126|         some_pub_date = datetime(2014, 5, 16, 12, 1)\ntests/basic/tests.py:127|         for headline in headlines:\ntests/basic/tests.py:128|             Article(headline=headline, pub_date=some_pub_date).save()\ntests/basic/tests.py:129|         a = Article(headline='Some headline', pub_date=some_pub_date)\ntests/basic/tests.py:130|         a.save()\ntests/basic/tests.py:131| \ntests/basic/tests.py:132|         # You can use 'in' to test for membership...\ntests/basic/tests.py:133|         self.assertIn(a, Article.objects.all())\ntests/basic/tests.py:134|         # ... but there will often be more efficient ways if that is all you need:\ntests/basic/tests.py:135|         self.assertTrue(Article.objects.filter(id=a.id).exists())\ntests/basic/tests.py:136| \ntests/basic/tests.py:137|     def test_save_primary_with_default(self):\ntests/basic/tests.py:138|         # An UPDATE attempt is skipped when a primary key has default.\ntests/basic/tests.py:139|         with self.assertNumQueries(1):\ntests/basic/tests.py:140|             PrimaryKeyWithDefault().save()\ntests/basic/tests.py:141| \ntests/basic/tests.py:142| \ntests/basic/tests.py:143| class ModelTest(TestCase):\ntests/basic/tests.py:144|     def test_objects_attribute_is_only_available_on_the_class_itself(self):\ntests/basic/tests.py:145|         with self.assertRaisesMessage(AttributeError, \"Manager isn't accessible via Article instances\"):"
+    },
+    {
+     "id": "C23",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "basic",
+       "--settings=test_sqlite",
+       "-v",
+       "2"
+      ],
+      "script": "tests/runtests.py",
+      "timeout": 600
+     },
+     "content": "$ python tests/runtests.py basic --settings=test_sqlite -v 2\nexit code: 1\n--- stdout ---\nTesting against Django installed in '/testbed/django' with up to 18 processes\nImporting application basic\nSkipping setup of unused database(s): other.\nOperations to perform:\n  Synchronize unmigrated apps: auth, basic, contenttypes, messages, sessions, staticfiles\n  Apply all migrations: admin, sites\nSynchronizing apps without migrations:\n  Creating tables...\n    Creating table django_content_type\n    Creating table auth_permission\n    Creating table auth_group\n    Creating table auth_user\n    Creating table django_session\n    Creating table basic_article\n    Creating table basic_featuredarticle\n    Creating table basic_selfref\n    Creating table basic_primarykeywithdefault\n    Running deferred SQL...\nRunning migrations:\n  Applying admin.0001_initial... OK\n  Applying admin.0002_logentry_remove_auto_add... OK\n  Applying admin.0003_logentry_add_action_flag_choices... OK\n  Applying sites.0001_initial... OK\n  Applying sites.0002_alter_domain_unique... OK\nSystem check identified no issues (0 silenced).\n\n--- stderr ---\nCreating test database for alias 'default' ('file:memorydb_default?mode=memory&cache=shared')...\nCloning test database for alias 'default' ('file:memorydb_default?mode=memory&cache=shared')...\nCloning test database for alias 'default' ('file:memorydb_default?mode=memory&cache=shared')...\nCloning test database for alias 'default' ('file:memorydb_default?mode=memory&cache=shared')...\nCloning test database for alias 'default' ('file:memorydb_default?mode=memory&cache=shared')...\nCloning test database for alias 'default' ('file:memorydb_default?mode=memory&cache=shared')...\nCloning test database for alias 'default' ('file:memorydb_default?mode=memory&cache=shared')...\nCloning test database for alias 'default' ('file:memorydb_default?mode=memory&cache=shared')...\ntest_manager_methods (basic.tests.ManagerTest) ... ok\ntest_concurrent_delete_with_save (basic.tests.ConcurrentSaveTests) ... skipped \"Database doesn't support feature(s): test_db_allows_multiple_connections\"\ntest_all_lookup (basic.tests.ModelLookupTest) ... ok\ntest_does_not_exist (basic.tests.ModelLookupTest) ... ok\ntest_equal_lookup (basic.tests.ModelLookupTest) ... ok\ntest_lookup_by_primary_key (basic.tests.ModelLookupTest) ... ok\ntest_rich_lookup (basic.tests.ModelLookupTest) ... ok\ntest_too_many (basic.tests.ModelLookupTest) ... ok\ntest_select_on_save (basic.tests.SelectOnSaveTests) ... ok\ntest_select_on_save_lying_update (basic.tests.SelectOnSaveTests) ... ok\ntest_autofields_generate_different_values_for_each_instance (basic.tests.ModelInstanceCreationTests) ... ok\ntest_can_create_instance_using_kwargs (basic.tests.ModelInstanceCreationTests) ... ok\ntest_can_initialize_model_instance_using_positional_arguments (basic.tests.ModelInstanceCreationTests) ... ok\ntest_can_leave_off_value_for_autofield_and_it_gets_value_on_save (basic.tests.ModelInstanceCreationTests) ... ok\ntest_can_mix_and_match_position_and_kwargs (basic.tests.ModelInstanceCreationTests) ... ok\ntest_cannot_create_instance_with_invalid_kwargs (basic.tests.ModelInstanceCreationTests) ... ok\ntest_for_datetimefields_saves_as_much_precision_as_was_given (basic.tests.ModelInstanceCreationTests)\nas much precision in *seconds* ... ok\ntest_leaving_off_a_field_with_default_set_the_default_will_be_saved (basic.tests.ModelInstanceCreationTests) ... ok\ntest_object_is_not_written_to_database_until_save_was_called (basic.tests.ModelInstanceCreationTests) ... ok\ntest_querysets_checking_for_membership (basic.tests.ModelInstanceCreationTests) ... ok\ntest_save_primary_with_default (basic.tests.ModelInstanceCreationTests) ... FAIL\ntest_saving_an_object_again_does_not_create_a_new_object (basic.tests.ModelInstanceCreationTests) ... ok\ntest_lookup_in_fields (basic.tests.ModelRefreshTests) ... ok\ntest_prefetched_cache_cleared (basic.tests.ModelRefreshTests) ... ok\ntest_refresh (basic.tests.ModelRefreshTests) ... ok\ntest_refresh_clears_one_to_one_field (basic.tests.ModelRefreshTests) ... ok\ntest_refresh_clears_reverse_related (basic.tests.ModelRefreshTests)\nrefresh_from_db() clear cached reverse relations. ... ok\ntest_refresh_fk (basic.tests.ModelRefreshTests) ... ok\ntest_refresh_fk_on_delete_set_null (basic.tests.ModelRefreshTests) ... ok\ntest_refresh_no_fields (basic.tests.ModelRefreshTests) ... ok\ntest_refresh_null_fk (basic.tests.ModelRefreshTests) ... ok\ntest_refresh_unsaved (basic.tests.ModelRefreshTests) ... ok\ntest_unknown_kwarg (basic.tests.ModelRefreshTests) ... ok\ntest_create_method (basic.tests.ModelTest) ... ok\ntest_create_relation_with_gettext_lazy (basic.tests.ModelTest) ... ok\ntest_delete_and_access_field (basic.tests.ModelTest) ... ok\ntest_emptyqs (basic.tests.ModelTest) ... ok\ntest_emptyqs_customqs (basic.tests.ModelTest) ... ok\ntest_emptyqs_distinct (basic.tests.ModelTest) ... skipped \"Database doesn't support feature(s): can_distinct_on_fields\"\ntest_emptyqs_values (basic.tests.ModelTest) ... ok\ntest_emptyqs_values_order (basic.tests.ModelTest) ... ok\ntest_eq (basic.tests.ModelTest) ... ok\ntest_extra_method_select_argument_with_dashes (basic.tests.ModelTest) ... ok\ntest_extra_method_select_argument_with_dashes_and_values (basic.tests.ModelTest) ... ok\ntest_hash (basic.tests.ModelTest) ... ok\ntest_hash_function (basic.tests.ModelTest) ... ok\ntest_manually_specify_primary_key (basic.tests.ModelTest) ... ok\ntest_microsecond_precision (basic.tests.ModelTest) ... ok\ntest_missing_hash_not_inherited (basic.tests.ModelTest) ... ok\ntest_multiple_objects_max_num_fetched (basic.tests.ModelTest) ... ok\ntest_not_equal_and_equal_operators_behave_as_expected_on_instances (basic.tests.ModelTest) ... ok\ntest_objects_attribute_is_only_available_on_the_class_itself (basic.tests.ModelTest) ... ok\ntest_queryset_delete_removes_all_items_in_that_queryset (basic.tests.ModelTest) ... ok\ntest_specified_parent_hash_inherited (basic.tests.ModelTest) ... ok\ntest_ticket_20278 (basic.tests.ModelTest) ... o"
+    }
+   ],
+   "new_evidence_ids": [],
+   "errors": [],
+   "seconds": 87.8
+  },
+  {
+   "request": "In the candidate version of django/db/models/base.py::Model._save_table, determine whether the new condition `getattr(self, self._meta.pk.attname) is None` (line 858) can EVER evaluate to True given the preceding lines 842-845 (pk_val = self._get_pk_val(meta); if pk_val is None: pk_val = meta.pk.get_pk_value_on_save(self); setattr(self, meta.pk.attname, pk_val)). Specifically: (a) is the whole `force_insert = True` block now unreachable for any model whose pk has a default? (b) Does Field.get_pk_value_on_save ever return None when self.default is truthy? Report the code and a concrete reasoning. Also check: for a model with `id = models.UUIDField(primary_key=True, default=uuid4)`, is there any code path where the pk attribute is None at line 858?",
+   "ended_by": "report",
+   "rounds": 14,
+   "report": {
+    "summary": "(a) For any model whose pk has a TRUTHY default, the `force_insert = True` block at base.py:852-860 is now effectively unreachable. Reason: lines 842-845 run first \u2014 `pk_val = self._get_pk_val(meta)`; if None, `pk_val = meta.pk.get_pk_value_on_save(self)` then `setattr(self, meta.pk.attname, pk_val)`. So by line 858 the pk attribute has already been (re)populated, and `getattr(self, self._meta.pk.attname) is None` is False. Additionally, `Model.__init__` already assigns `field.get_default()` to omitted fields (base.py:473/475 \u2192 `_setattr` at 486), so a defaulted pk is non-None even before save(). Instrumented runs confirm: for `UUIDField(primary_key=True, default=uuid4)` the value at line 858 is a UUID and the new condition is False on BOTH versions (E5, E6). The block only fires when the default callable itself returns None (e.g. `default=lambda: None`), which is a degenerate case; `default=0` also fails the earlier `self._meta.pk.default` truthiness test. Consequence: plain `save()` of a new uuid4-pk instance now issues UPDATE-then-INSERT (2 queries) instead of 1 INSERT (E7 vs E8), and the repo's own test `tests/basic/tests.py:137-140 test_save_primary_with_default` (assertNumQueries(1)) FAILS with \"2 != 1\" (E9). Note force_insert is still reachable from other sources (explicit force_insert=True / parent_inserted, base.py:779-786, E12), so only this block is dead.\n\n(b) `Field.get_pk_value_on_save` (fields/__init__.py:565-574) returns `self.get_default()` when `self.default` is truthy, else None. `get_default()` \u2192 `_get_default()` (fields/__init__.py:816-833) returns the callable default itself (called) or `lambda: self.default` for a non-callable default \u2014 i.e. the default VALUE, not None. So it returns None only if (i) `self.default` is falsy (0, '', False, None) \u2014 but then the block's `self._meta.pk.default` test already fails \u2014 or (ii) the default callable returns None. Hence for a truthy, non-None-returning default it never returns None.\n\n(c) For `id = models.UUIDField(primary_key=True, default=uuid4)` there is no path where the pk attribute is None at line 858: __init__ sets it to a uuid4 (E4), and even an explicit `u.pk = None` is repopulated by lines 843-845 \u2014 measured: `UuidSample(pk=None).save()` = 2 queries (UPDATE then INSERT) on the candidate vs 1 (INSERT) on the buggy version (E10 vs E11).",
+    "evidence_ids": [
+     "E1",
+     "E2",
+     "E3",
+     "E4",
+     "E5",
+     "E6",
+     "E7",
+     "E8",
+     "E9",
+     "E10",
+     "E11",
+     "E12",
+     "E13"
+    ]
+   },
+   "summary": "(a) For any model whose pk has a TRUTHY default, the `force_insert = True` block at base.py:852-860 is now effectively unreachable. Reason: lines 842-845 run first \u2014 `pk_val = self._get_pk_val(meta)`; if None, `pk_val = meta.pk.get_pk_value_on_save(self)` then `setattr(self, meta.pk.attname, pk_val)`. So by line 858 the pk attribute has already been (re)populated, and `getattr(self, self._meta.pk.attname) is None` is False. Additionally, `Model.__init__` already assigns `field.get_default()` to omitted fields (base.py:473/475 \u2192 `_setattr` at 486), so a defaulted pk is non-None even before save(). Instrumented runs confirm: for `UUIDField(primary_key=True, default=uuid4)` the value at line 858 is a UUID and the new condition is False on BOTH versions (E5, E6). The block only fires when the default callable itself returns None (e.g. `default=lambda: None`), which is a degenerate case; `default=0` also fails the earlier `self._meta.pk.default` truthiness test. Consequence: plain `save()` of a new uuid4-pk instance now issues UPDATE-then-INSERT (2 queries) instead of 1 INSERT (E7 vs E8), and the repo's own test `tests/basic/tests.py:137-140 test_save_primary_with_default` (assertNumQueries(1)) FAILS with \"2 != 1\" (E9). Note force_insert is still reachable from other sources (explicit force_insert=True / parent_inserted, base.py:779-786, E12), so only this block is dead.\n\n(b) `Field.get_pk_value_on_save` (fields/__init__.py:565-574) returns `self.get_default()` when `self.default` is truthy, else None. `get_default()` \u2192 `_get_default()` (fields/__init__.py:816-833) returns the callable default itself (called) or `lambda: self.default` for a non-callable default \u2014 i.e. the default VALUE, not None. So it returns None only if (i) `self.default` is falsy (0, '', False, None) \u2014 but then the block's `self._meta.pk.default` test already fails \u2014 or (ii) the default callable returns None. Hence for a truthy, non-None-returning default it never returns None.\n\n(c) For `id = models.UUIDField(primary_key=True, default=uuid4)` there is no path where the pk attribute is None at line 858: __init__ sets it to a uuid4 (E4), and even an explicit `u.pk = None` is repopulated by lines 843-845 \u2014 measured: `UuidSample(pk=None).save()` = 2 queries (UPDATE then INSERT) on the candidate vs 1 (INSERT) on the buggy version (E10 vs E11).",
+   "unclear": null,
+   "evidence": [
+    {
+     "id": "E1",
+     "kind": "code",
+     "role": "specification",
+     "file": "django/db/models/base.py",
+     "start_line": 842,
+     "end_line": 862,
+     "content": "        pk_val = self._get_pk_val(meta)\n        if pk_val is None:\n            pk_val = meta.pk.get_pk_value_on_save(self)\n            setattr(self, meta.pk.attname, pk_val)\n        pk_set = pk_val is not None\n        if not pk_set and (force_update or update_fields):\n            raise ValueError(\"Cannot force an update in save() with no primary key.\")\n        updated = False\n        # Skip an UPDATE when adding an instance and primary key has a default,\n        # but only if an explicit pk value was not provided.\n        if (\n            not force_insert and\n            self._state.adding and\n            self._meta.pk.default and\n            self._meta.pk.default is not NOT_PROVIDED and\n            # Don't force insert if an explicit pk value was provided\n            getattr(self, self._meta.pk.attname) is None\n        ):\n            force_insert = True\n        # If possible, try an UPDATE. If that doesn't update anything, do an INSERT.\n        if pk_set and not force_insert:",
+     "note": "Candidate _save_table: lines 842-845 populate the pk attribute (get_pk_value_on_save + setattr) BEFORE the new condition at line 858 reads it; line 862 is the only consumer of force_insert inside _save_table.",
+     "round": 14
+    },
+    {
+     "id": "E2",
+     "kind": "code",
+     "role": "specification",
+     "file": "django/db/models/fields/__init__.py",
+     "start_line": 565,
+     "end_line": 574,
+     "content": "    def get_pk_value_on_save(self, instance):\n        \"\"\"\n        Hook to generate new PK values on save. This method is called when\n        saving instances with no primary key value set. If this method returns\n        something else than None, then the returned value is used when saving\n        the new instance.\n        \"\"\"\n        if self.default:\n            return self.get_default()\n        return None",
+     "note": "Field.get_pk_value_on_save: `if self.default: return self.get_default()` else `return None`. It returns None only when self.default is falsy (or when the default callable itself returns None).",
+     "round": 14
+    },
+    {
+     "id": "E3",
+     "kind": "code",
+     "role": "specification",
+     "file": "django/db/models/fields/__init__.py",
+     "start_line": 816,
+     "end_line": 833,
+     "content": "    def has_default(self):\n        \"\"\"Return a boolean of whether this field has a default value.\"\"\"\n        return self.default is not NOT_PROVIDED\n\n    def get_default(self):\n        \"\"\"Return the default value for this field.\"\"\"\n        return self._get_default()\n\n    @cached_property\n    def _get_default(self):\n        if self.has_default():\n            if callable(self.default):\n                return self.default\n            return lambda: self.default\n\n        if not self.empty_strings_allowed or self.null and not connection.features.interprets_empty_strings_as_nulls:\n            return return_None\n        return str  # return empty string",
+     "note": "get_default() -> _get_default(): with a default, callable defaults are returned as-is (called), non-callable defaults wrapped in `lambda: self.default`; so get_default() returns the default value, not None, for a truthy default.",
+     "round": 14
+    },
+    {
+     "id": "E4",
+     "kind": "code",
+     "role": "specification",
+     "file": "django/db/models/base.py",
+     "start_line": 466,
+     "end_line": 486,
+     "content": "                    try:\n                        val = kwargs.pop(field.attname)\n                    except KeyError:\n                        # This is done with an exception rather than the\n                        # default argument on pop because we don't want\n                        # get_default() to be evaluated, and then not used.\n                        # Refs #12057.\n                        val = field.get_default()\n            else:\n                val = field.get_default()\n\n            if is_related_object:\n                # If we are passed a related instance, set it using the\n                # field.name instead of field.attname (e.g. \"user\" instead of\n                # \"user_id\") so that the object gets properly cached (and type\n                # checked) by the RelatedObjectDescriptor.\n                if rel_obj is not _DEFERRED:\n                    _setattr(self, field.name, rel_obj)\n            else:\n                if val is not _DEFERRED:\n                    _setattr(self, field.attname, val)",
+     "note": "Model.__init__ already assigns field.get_default() to every field whose value is omitted (line 473/475 then _setattr at 486), so a pk with a default is already non-None on the instance before save() is ever called.",
+     "round": 14
+    },
+    {
+     "id": "E5",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C39",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/reachability.py"
+     },
+     "content": "UuidSample: default=<function uuid4 at 0x2b0faac49f28> truthy=True is_NOT_PROVIDED=False\n   get_pk_value_on_save -> UUID('90d98315-f117-4ea7-aebb-a194b6246b86')\n   pk attr before save -> UUID('8797860b-ba22-461c-8900-b96e68d5f477')\nNoneDefault: default=<function NoneDefault.<lambda> at 0x2b0fac4e5a60> truthy=True is_NOT_PROVIDED=False\n   get_pk_value_on_save -> None\n   pk attr before save -> None\nZeroDefault: default=0 truthy=False is_NOT_PROVIDED=False\n   get_pk_value_on_save -> None\n   pk attr before save -> 0\nsave_table: class=UuidSample pk_before=UUID('f33ebf94-a3fb-41a5-91c3-b6a4fbb2a8af') pk_at_line858=UUID('f33ebf94-a3fb-41a5-91c3-b6a4fbb2a8af') new_condition=False\nsave_table: class=NoneDefault pk_before=None pk_at_line858=None new_condition=True\nsave_table: class=ZeroDefault pk_before=0 pk_at_line858=0 new_condition=False",
+     "note": "Candidate run: instrumented _save_table replicating lines 842-858. For a uuid4-default pk the attribute is already a UUID at line 858, so the new condition is False. It is True only for a default callable that returns None (NoneDefault) and for a falsy default=0 (which also fails the earlier `self._meta.pk.default` truthiness test).",
+     "round": 14,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E6",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C40",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "buggy"
+      ],
+      "script": "/tmp/sdsl_work/reachability.py"
+     },
+     "content": "save_table: class=UuidSample pk_before=UUID('e0d68fed-7490-403f-b348-269396434b2e') pk_at_line858=UUID('e0d68fed-7490-403f-b348-269396434b2e') new_condition=False\nsave_table: class=NoneDefault pk_before=None pk_at_line858=None new_condition=True\nsave_table: class=ZeroDefault pk_before=0 pk_at_line858=0 new_condition=False",
+     "note": "Same instrumentation on the buggy version: the pk attribute is likewise non-None at that point, confirming the new condition would be False there too \u2014 i.e. the added `is None` test is not what distinguishes explicit-pk from default-pk.",
+     "round": 14,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E7",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C13",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/queries2.py"
+     },
+     "content": "A: pk at __init__ (before save): 491f68cb-713a-42b9-b19c-8487413b5abb | _state.adding: True\nA: _meta.pk.default = <function uuid4 at 0x2b90baa34f28>\nA: plain save() queries: 2\n   SQL: UPDATE \"repro_uuidsample\" SET \"name\" = 'a' WHERE \"repro_uuidsample\".\"id\" = '491f68cb713a42b9b19c8487413b5abb'\n   SQL: INSERT INTO \"repro_uuidsample\" (\"id\", \"name\") SELECT '491f68cb713a42b9b19c8487413b5abb', 'a'\nA: rows: 1\nB: objects.create() queries: 1",
+     "note": "Candidate: a plain save() of a brand-new instance whose pk has a uuid4 default now issues UPDATE-then-INSERT (2 queries) instead of a single INSERT \u2014 the force_insert block no longer fires for pk-with-default models.",
+     "round": 14,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E8",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C12",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "buggy"
+      ],
+      "script": "/tmp/sdsl_work/queries2.py"
+     },
+     "content": "A: pk at __init__ (before save): 7389d323-82a3-4f47-9db0-c3d760a16a44 | _state.adding: True\nA: _meta.pk.default = <function uuid4 at 0x2ac88075af28>\nA: plain save() queries: 1\n   SQL: INSERT INTO \"repro_uuidsample\" (\"id\", \"name\") SELECT '7389d32382a34f479db0c3d760a16a44', 'a'\nA: rows: 1\nB: objects.create() queries: 1",
+     "note": "Buggy baseline for the same scenario: 1 query (INSERT only).",
+     "round": 14,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E9",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C23",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "basic",
+       "--settings=test_sqlite",
+       "-v",
+       "2"
+      ],
+      "script": "tests/runtests.py",
+      "timeout": 600
+     },
+     "content": "FAIL: test_save_primary_with_default (basic.tests.ModelInstanceCreationTests)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/opt/miniconda3/envs/testbed/lib/python3.6/unittest/case.py\", line 59, in testPartExecutor\n    yield\n  File \"/opt/miniconda3/envs/testbed/lib/python3.6/unittest/case.py\", line 605, in run\n    testMethod()\n  File \"/testbed/tests/basic/tests.py\", line 140, in test_save_primary_with_default\n    PrimaryKeyWithDefault().save()\n  File \"/testbed/django/test/testcases.py\", line 84, in __exit__\n    '%d. %s' % (i, query['sql']) for i, query in enumerate(self.captured_queries, start=1)\n  File \"/opt/miniconda3/envs/testbed/lib/python3.6/unittest/case.py\", line 829, in assertEqual\n    assertion_func(first, second, msg=msg)\n  File \"/opt/miniconda3/envs/testbed/lib/python3.6/unittest/case.py\", line 822, in _baseAssertEqual\n    raise self.failureException(msg)\nAssertionError: 2 != 1 : 2 queries executed, 1 expected\nCaptured queries were:\n1. SELECT (1) AS \"a\" FROM \"basic_primarykeywithdefault\" WHERE \"basic_primarykeywithdefault\".\"uuid\" = 'e485f3afd0fb44d4b82896b36eaeb93b' LIMIT 1\n2. INSERT INTO \"basic_primarykeywithdefault\" (\"uuid\") SELECT 'e485f3afd0fb44d4b82896b36eaeb93b'",
+     "note": "Candidate: the repo's own regression test for this exact behaviour (assertNumQueries(1) on PrimaryKeyWithDefault().save()) fails with 2 queries \u2014 the UPDATE existence check is no longer skipped.",
+     "round": 14,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E10",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C47",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/noop_check.py"
+     },
+     "content": "NoneDefault save queries: 1\n   SQL: INSERT INTO \"repro_nonedefault\" (\"id\", \"name\") SELECT NULL, 'n'\nUuidSample(pk=None) save queries: 2\n   SQL: UPDATE \"repro_uuidsample\" SET \"name\" = 'x' WHERE \"repro_uuidsample\".\"id\" = '89648913efe84fa39ccd077f95a25c9c'\n   SQL: INSERT INTO \"repro_uuidsample\" (\"id\", \"name\") SELECT '89648913efe84fa39ccd077f95a25c9c', 'x'",
+     "note": "Candidate: even explicitly setting pk=None on a uuid4-default model still yields UPDATE-then-INSERT (2 queries), because get_pk_value_on_save repopulates the attribute at line 844-845 before line 858 is evaluated. The only case where the block fires is a default callable returning None (1 query, INSERT with NULL id).",
+     "round": 14,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E11",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C48",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "buggy"
+      ],
+      "script": "/tmp/sdsl_work/noop_check.py"
+     },
+     "content": "NoneDefault save queries: 1\n   SQL: INSERT INTO \"repro_nonedefault\" (\"id\", \"name\") SELECT NULL, 'n'\nUuidSample(pk=None) save queries: 1\n   SQL: INSERT INTO \"repro_uuidsample\" (\"id\", \"name\") SELECT 'da16ea99bcb444d38352ffa29f17ffd3', 'x'",
+     "note": "Buggy baseline for the same script: UuidSample(pk=None) save = 1 query (INSERT only), vs 2 on the candidate.",
+     "round": 14,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E12",
+     "kind": "code",
+     "role": "specification",
+     "file": "django/db/models/base.py",
+     "start_line": 779,
+     "end_line": 786,
+     "content": "        with context_manager:\n            parent_inserted = False\n            if not raw:\n                parent_inserted = self._save_parents(cls, using, update_fields)\n            updated = self._save_table(\n                raw, cls, force_insert or parent_inserted,\n                force_update, using, update_fields,\n            )",
+     "note": "force_insert can also arrive at _save_table from save_base (explicit force_insert=True, e.g. QuerySet.create) or from parent_inserted; the block at 852-860 is only one of the sources, so the block being dead does not make force_insert unreachable overall.",
+     "round": 14
+    },
+    {
+     "id": "E13",
+     "kind": "tool_result",
+     "role": "specification",
+     "result_id": "C10",
+     "tool": "get_source",
+     "tool_args": {
+      "file": "/tmp/sdsl_work/buggy_repo/django/db/models/base.py",
+      "start": 840,
+      "end": 865
+     },
+     "content": "/tmp/sdsl_work/buggy_repo/django/db/models/base.py:849|         updated = False\n/tmp/sdsl_work/buggy_repo/django/db/models/base.py:850|         # Skip an UPDATE when adding an instance and primary key has a default.\n/tmp/sdsl_work/buggy_repo/django/db/models/base.py:851|         if (\n/tmp/sdsl_work/buggy_repo/django/db/models/base.py:852|             not force_insert and\n/tmp/sdsl_work/buggy_repo/django/db/models/base.py:853|             self._state.adding and\n/tmp/sdsl_work/buggy_repo/django/db/models/base.py:854|             self._meta.pk.default and\n/tmp/sdsl_work/buggy_repo/django/db/models/base.py:855|             self._meta.pk.default is not NOT_PROVIDED\n/tmp/sdsl_work/buggy_repo/django/db/models/base.py:856|         ):\n/tmp/sdsl_work/buggy_repo/django/db/models/base.py:857|             force_insert = True",
+     "note": "Buggy version of the same block: no `is None` test, so force_insert is set for every adding instance whose pk default is truthy \u2014 this is the behaviour the candidate patch removes.",
+     "round": 14
+    }
+   ],
+   "new_evidence_ids": [
+    "E1",
+    "E2",
+    "E3",
+    "E4",
+    "E5",
+    "E6",
+    "E7",
+    "E8",
+    "E9",
+    "E10",
+    "E11",
+    "E12",
+    "E13"
+   ],
+   "errors": [],
+   "seconds": 111.2
+  },
+  {
+   "request": "Run the Django test suite subsets most likely affected by the candidate's change to Model._save_table and report which tests FAIL on the candidate but pass on the buggy version. Specifically run: `tests/basic`, `tests/model_options`, `tests/fixtures`, `tests/serializers`, `tests/force_insert` (if it exists), `tests/update_only_fields`, `tests/select_related_onetoone` \u2014 or at minimum `tests/basic` and `tests/fixtures` and `tests/serializers`. Report the exact list of failing test names and the assertion messages. Also report whether any test asserts that saving a new instance whose defaulted pk collides with an existing row raises IntegrityError (i.e. does not silently overwrite).",
+   "ended_by": "report",
+   "rounds": 15,
+   "report": {
+    "summary": "Test-suite comparison (SQLite, `--parallel 1`), same command on both trees:\n\nCANDIDATE (/testbed): `python tests/runtests.py basic model_options fixtures serializers update_only_fields select_related_onetoone --settings=test_sqlite --parallel 1` \u2192 \"Ran 265 tests ... FAILED (failures=1, skipped=6)\". The single failure:\n  FAIL: test_save_primary_with_default (basic.tests.ModelInstanceCreationTests)\n  File \"/testbed/tests/basic/tests.py\", line 140, in test_save_primary_with_default\n    PrimaryKeyWithDefault().save()\n  AssertionError: 2 != 1 : 2 queries executed, 1 expected\n  Captured queries were:\n  1. SELECT (1) AS \"a\" FROM \"basic_primarykeywithdefault\" WHERE \"basic_primarykeywithdefault\".\"uuid\" = '19c9a7d5bed44615a458b10cf4554cc5' LIMIT 1\n  2. INSERT INTO \"basic_primarykeywithdefault\" (\"uuid\") SELECT '19c9a7d5bed44615a458b10cf4554cc5'\n\nBUGGY (/tmp/sdsl_work/buggy_repo, run via a wrapper that inserts the buggy repo on sys.path and execs its tests/runtests.py): identical label set \u2192 \"Ran 265 tests in 1.483s / OK (skipped=6)\" \u2014 zero failures. So the ONLY test that fails on the candidate but passes on the buggy version in these subsets is `basic.tests.ModelInstanceCreationTests.test_save_primary_with_default`.\n\nAdditional subsets on the candidate (force_insert_update \u2014 there is no `tests/force_insert` directory; plus field_defaults, custom_pk, bulk_create, signals, save_delete_hooks, fixtures_model_package, fixtures_regress, model_forms, transactions): \"Ran 359 tests ... OK (skipped=9)\" \u2014 no failures.\n\nOn the IntegrityError question: the only test in the searched subsets that covers saving a new instance whose defaulted pk is already taken is `tests/basic/tests.py:137-140 test_save_primary_with_default`, and it asserts only the query count (`with self.assertNumQueries(1): PrimaryKeyWithDefault().save()`), not that an IntegrityError is raised. I found no test asserting IntegrityError / non-overwrite for a colliding defaulted pk in the subsets run; the candidate's behaviour there (silent UPDATE of the existing row, measured earlier: rows=1, name becomes 'new') is therefore not covered by any failing test.",
+    "evidence_ids": [
+     "C50",
+     "C60",
+     "C63",
+     "C62",
+     "C61",
+     "C21",
+     "C13",
+     "C12"
+    ],
+    "unclear": "I could not run the buggy tree's extra subsets (force_insert_update, field_defaults, custom_pk, bulk_create, signals, save_delete_hooks, fixtures_model_package, fixtures_regress, model_forms, transactions) because the investigation rounds ran out; only the candidate was run for those (all OK). Also, the IntegrityError-coverage answer is limited to the subsets actually run and to a code search for 'IntegrityError' (153 matches, mostly library code); a repo-wide test search for a colliding-defaulted-pk IntegrityError assertion was not completed."
+   },
+   "summary": "Test-suite comparison (SQLite, `--parallel 1`), same command on both trees:\n\nCANDIDATE (/testbed): `python tests/runtests.py basic model_options fixtures serializers update_only_fields select_related_onetoone --settings=test_sqlite --parallel 1` \u2192 \"Ran 265 tests ... FAILED (failures=1, skipped=6)\". The single failure:\n  FAIL: test_save_primary_with_default (basic.tests.ModelInstanceCreationTests)\n  File \"/testbed/tests/basic/tests.py\", line 140, in test_save_primary_with_default\n    PrimaryKeyWithDefault().save()\n  AssertionError: 2 != 1 : 2 queries executed, 1 expected\n  Captured queries were:\n  1. SELECT (1) AS \"a\" FROM \"basic_primarykeywithdefault\" WHERE \"basic_primarykeywithdefault\".\"uuid\" = '19c9a7d5bed44615a458b10cf4554cc5' LIMIT 1\n  2. INSERT INTO \"basic_primarykeywithdefault\" (\"uuid\") SELECT '19c9a7d5bed44615a458b10cf4554cc5'\n\nBUGGY (/tmp/sdsl_work/buggy_repo, run via a wrapper that inserts the buggy repo on sys.path and execs its tests/runtests.py): identical label set \u2192 \"Ran 265 tests in 1.483s / OK (skipped=6)\" \u2014 zero failures. So the ONLY test that fails on the candidate but passes on the buggy version in these subsets is `basic.tests.ModelInstanceCreationTests.test_save_primary_with_default`.\n\nAdditional subsets on the candidate (force_insert_update \u2014 there is no `tests/force_insert` directory; plus field_defaults, custom_pk, bulk_create, signals, save_delete_hooks, fixtures_model_package, fixtures_regress, model_forms, transactions): \"Ran 359 tests ... OK (skipped=9)\" \u2014 no failures.\n\nOn the IntegrityError question: the only test in the searched subsets that covers saving a new instance whose defaulted pk is already taken is `tests/basic/tests.py:137-140 test_save_primary_with_default`, and it asserts only the query count (`with self.assertNumQueries(1): PrimaryKeyWithDefault().save()`), not that an IntegrityError is raised. I found no test asserting IntegrityError / non-overwrite for a colliding defaulted pk in the subsets run; the candidate's behaviour there (silent UPDATE of the existing row, measured earlier: rows=1, name becomes 'new') is therefore not covered by any failing test.",
+   "unclear": "I could not run the buggy tree's extra subsets (force_insert_update, field_defaults, custom_pk, bulk_create, signals, save_delete_hooks, fixtures_model_package, fixtures_regress, model_forms, transactions) because the investigation rounds ran out; only the candidate was run for those (all OK). Also, the IntegrityError-coverage answer is limited to the subsets actually run and to a code search for 'IntegrityError' (153 matches, mostly library code); a repo-wide test search for a colliding-defaulted-pk IntegrityError assertion was not completed.",
+   "evidence": [
+    {
+     "id": "C12",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "buggy"
+      ],
+      "script": "/tmp/sdsl_work/queries2.py"
+     },
+     "content": "$ python /tmp/sdsl_work/queries2.py buggy\nexit code: 0\n--- stdout ---\n=== BUGGY ===\nA: pk at __init__ (before save): 7389d323-82a3-4f47-9db0-c3d760a16a44 | _state.adding: True\nA: _meta.pk.default = <function uuid4 at 0x2ac88075af28>\nA: plain save() queries: 1\n   SQL: INSERT INTO \"repro_uuidsample\" (\"id\", \"name\") SELECT '7389d32382a34f479db0c3d760a16a44', 'a'\nA: rows: 1\nB: objects.create() queries: 1\n   SQL: INSERT INTO \"repro_uuidsample\" (\"id\", \"name\") SELECT 'ee0d0c477caa4413a512f0ae6b50bb76', 'b'\nC: pk at __init__ (before save): 1 | _state.adding: True\nC: RESULT IntegrityError: UNIQUE constraint failed: repro_intsample.id\nC: rows: 1 name: orig\n\n--- stderr ---\n"
+    },
+    {
+     "id": "C13",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/queries2.py"
+     },
+     "content": "$ python /tmp/sdsl_work/queries2.py \nexit code: 0\n--- stdout ---\n=== CANDIDATE ===\nA: pk at __init__ (before save): 491f68cb-713a-42b9-b19c-8487413b5abb | _state.adding: True\nA: _meta.pk.default = <function uuid4 at 0x2b90baa34f28>\nA: plain save() queries: 2\n   SQL: UPDATE \"repro_uuidsample\" SET \"name\" = 'a' WHERE \"repro_uuidsample\".\"id\" = '491f68cb713a42b9b19c8487413b5abb'\n   SQL: INSERT INTO \"repro_uuidsample\" (\"id\", \"name\") SELECT '491f68cb713a42b9b19c8487413b5abb', 'a'\nA: rows: 1\nB: objects.create() queries: 1\n   SQL: INSERT INTO \"repro_uuidsample\" (\"id\", \"name\") SELECT 'f5a102c627424d01a470f78fb70bd63d', 'b'\nC: pk at __init__ (before save): 1 | _state.adding: True\nC: RESULT save() succeeded, no IntegrityError\nC: rows: 1 name in db: new\n\n--- stderr ---\n"
+    },
+    {
+     "id": "C21",
+     "kind": "tool_result",
+     "tool": "get_source",
+     "tool_args": {
+      "end": 145,
+      "file": "tests/basic/tests.py",
+      "start": 125
+     },
+     "content": "tests/basic/tests.py:125|             'Parrot programs in Python', 'Second article', 'Third article']\ntests/basic/tests.py:126|         some_pub_date = datetime(2014, 5, 16, 12, 1)\ntests/basic/tests.py:127|         for headline in headlines:\ntests/basic/tests.py:128|             Article(headline=headline, pub_date=some_pub_date).save()\ntests/basic/tests.py:129|         a = Article(headline='Some headline', pub_date=some_pub_date)\ntests/basic/tests.py:130|         a.save()\ntests/basic/tests.py:131| \ntests/basic/tests.py:132|         # You can use 'in' to test for membership...\ntests/basic/tests.py:133|         self.assertIn(a, Article.objects.all())\ntests/basic/tests.py:134|         # ... but there will often be more efficient ways if that is all you need:\ntests/basic/tests.py:135|         self.assertTrue(Article.objects.filter(id=a.id).exists())\ntests/basic/tests.py:136| \ntests/basic/tests.py:137|     def test_save_primary_with_default(self):\ntests/basic/tests.py:138|         # An UPDATE attempt is skipped when a primary key has default.\ntests/basic/tests.py:139|         with self.assertNumQueries(1):\ntests/basic/tests.py:140|             PrimaryKeyWithDefault().save()\ntests/basic/tests.py:141| \ntests/basic/tests.py:142| \ntests/basic/tests.py:143| class ModelTest(TestCase):\ntests/basic/tests.py:144|     def test_objects_attribute_is_only_available_on_the_class_itself(self):\ntests/basic/tests.py:145|         with self.assertRaisesMessage(AttributeError, \"Manager isn't accessible via Article instances\"):"
+    },
+    {
+     "id": "C50",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "basic",
+       "model_options",
+       "fixtures",
+       "serializers",
+       "update_only_fields",
+       "select_related_onetoone",
+       "--settings=test_sqlite",
+       "--parallel",
+       "1"
+      ],
+      "script": "tests/runtests.py",
+      "timeout": 1800
+     },
+     "content": "$ python tests/runtests.py basic model_options fixtures serializers update_only_fields select_related_onetoone --settings=test_sqlite --parallel 1\nexit code: 1\n--- stdout ---\nTesting against Django installed in '/testbed/django'\nSystem check identified no issues (0 silenced).\n\n--- stderr ---\nCreating test database for alias 'default'...\n..........F.......................s............................................s...............................................................................................................................................................s.sss.....................\n======================================================================\nFAIL: test_save_primary_with_default (basic.tests.ModelInstanceCreationTests)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/testbed/tests/basic/tests.py\", line 140, in test_save_primary_with_default\n    PrimaryKeyWithDefault().save()\n  File \"/testbed/django/test/testcases.py\", line 84, in __exit__\n    '%d. %s' % (i, query['sql']) for i, query in enumerate(self.captured_queries, start=1)\nAssertionError: 2 != 1 : 2 queries executed, 1 expected\nCaptured queries were:\n1. SELECT (1) AS \"a\" FROM \"basic_primarykeywithdefault\" WHERE \"basic_primarykeywithdefault\".\"uuid\" = '19c9a7d5bed44615a458b10cf4554cc5' LIMIT 1\n2. INSERT INTO \"basic_primarykeywithdefault\" (\"uuid\") SELECT '19c9a7d5bed44615a458b10cf4554cc5'\n\n----------------------------------------------------------------------\nRan 265 tests in 1.479s\n\nFAILED (failures=1, skipped=6)\nDestroying test database for alias 'default'...\n"
+    },
+    {
+     "id": "C60",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "basic",
+       "model_options",
+       "fixtures",
+       "serializers",
+       "update_only_fields",
+       "select_related_onetoone",
+       "--settings=test_sqlite",
+       "--parallel",
+       "1"
+      ],
+      "script": "/tmp/sdsl_work/run_buggy_tests2.py",
+      "timeout": 1800
+     },
+     "content": "$ python /tmp/sdsl_work/run_buggy_tests2.py basic model_options fixtures serializers update_only_fields select_related_onetoone --settings=test_sqlite --parallel 1\nexit code: 0\n--- stdout ---\ndjango from: /tmp/sdsl_work/buggy_repo/django/__init__.py\nTesting against Django installed in '/tmp/sdsl_work/buggy_repo/django'\nSystem check identified no issues (0 silenced).\n\n--- stderr ---\nCreating test database for alias 'default'...\n..................................s............................................s...............................................................................................................................................................s.sss.....................\n----------------------------------------------------------------------\nRan 265 tests in 1.483s\n\nOK (skipped=6)\nDestroying test database for alias 'default'...\n"
+    },
+    {
+     "id": "C61",
+     "kind": "tool_result",
+     "tool": "search_code",
+     "tool_args": {
+      "c": "force_insert"
+     },
+     "content": "Found 31 code matches for 'force_insert'.\n\ndjango/contrib/sessions/backends/db.py:84|         using = router.db_for_write(self.model, instance=obj)\ndjango/contrib/sessions/backends/db.py:85|         try:\ndjango/contrib/sessions/backends/db.py:86|             with transaction.atomic(using=using):\ndjango/contrib/sessions/backends/db.py:87|                 obj.save(force_insert=must_create, force_update=not must_create, using=using)\ndjango/contrib/sessions/backends/db.py:88|         except IntegrityError:\ndjango/contrib/sessions/backends/db.py:89|             if must_create:\ndjango/contrib/sessions/backends/db.py:90|                 raise CreateError\n\ndjango/contrib/sites/requests.py:12|     def __str__(self):\ndjango/contrib/sites/requests.py:13|         return self.domain\ndjango/contrib/sites/requests.py:14| \ndjango/contrib/sites/requests.py:15|     def save(self, force_insert=False, force_update=False):\ndjango/contrib/sites/requests.py:16|         raise NotImplementedError('RequestSite cannot be saved.')\ndjango/contrib/sites/requests.py:17| \ndjango/contrib/sites/requests.py:18|     def delete(self):\n\ndjango/db/models/base.py:660|             return getattr(self, field_name)\ndjango/db/models/base.py:661|         return getattr(self, field.attname)\ndjango/db/models/base.py:662| \ndjango/db/models/base.py:663|     def save(self, force_insert=False, force_update=False, using=None,\ndjango/db/models/base.py:664|              update_fields=None):\ndjango/db/models/base.py:665|         \"\"\"\ndjango/db/models/base.py:666|         Save the current instance. Override this in a subclass if you want to\n\ndjango/db/models/base.py:666|         Save the current instance. Override this in a subclass if you want to\ndjango/db/models/base.py:667|         control the saving process.\ndjango/db/models/base.py:668| \ndjango/db/models/base.py:669|         The 'force_insert' and 'force_update' parameters can be used to insist\ndjango/db/models/base.py:670|         that the \"save\" must be an SQL insert or update (or equivalent for\ndjango/db/models/base.py:671|         non-SQL backends), respectively. Normally, they should not be set.\ndjango/db/models/base.py:672|         \"\"\"\n\ndjango/db/models/base.py:704|                     field.delete_cached_value(self)\ndjango/db/models/base.py:705| \ndjango/db/models/base.py:706|         using = using or router.db_for_write(self.__class__, instance=self)\ndjango/db/models/base.py:707|         if force_insert and (force_update or update_fields):\ndjango/db/models/base.py:708|             raise ValueError(\"Cannot force both insert and updating in model saving.\")\ndjango/db/models/base.py:709| \ndjango/db/models/base.py:710|         deferred_fields = self.get_deferred_fields()\n\nNot shown (26): django/db/models/base.py:737, django/db/models/base.py:746, django/db/models/base.py:750, django/db/models/base.py:762, django/db/models/base.py:784, django/db/models/base.py:813, django/db/models/base.py:829, django/db/models/base.py:853, django/db/models/base.py:860, django/db/models/base.py:862, django/db/models/query.py:445, tests/extra_regress/models.py:16, tests/extra_regress/models.py:17, tests/force_insert_update/tests.py:20, tests/force_insert_update/tests.py:25, tests/force_insert_update/tests.py:34, tests/force_insert_update/tests.py:40, tests/model_forms/models.py:424, tests/model_forms/models.py:425, tests/serializers/tests.py:324, tests/serializers/tests.py:325, tests/serializers/tests.py:329, tests/serializers/tests.py:330, tests/transactions/tests.py:320, tests/transactions/tests.py:336, tests/transactions/tests.py:495. Narrow the search (e.g. *_in_file / *_in_class)."
+    },
+    {
+     "id": "C62",
+     "kind": "tool_result",
+     "tool": "get_file_tree",
+     "tool_args": {
+      "dir": "tests/force_insert"
+     },
+     "content": "No directory 'tests/force_insert'."
+    },
+    {
+     "id": "C63",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "force_insert_update",
+       "field_defaults",
+       "custom_pk",
+       "bulk_create",
+       "signals",
+       "save_delete_hooks",
+       "fixtures_model_package",
+       "fixtures_regress",
+       "model_forms",
+       "transactions",
+       "--settings=test_sqlite",
+       "--parallel",
+       "1"
+      ],
+      "script": "tests/runtests.py",
+      "timeout": 1800
+     },
+     "content": "$ python tests/runtests.py force_insert_update field_defaults custom_pk bulk_create signals save_delete_hooks fixtures_model_package fixtures_regress model_forms transactions --settings=test_sqlite --parallel 1\nexit code: 0\n--- stdout ---\nTesting against Django installed in '/testbed/django'\nSystem check identified no issues (0 silenced).\n\n--- stderr ---\nCreating test database for alias 'default'...\n..............s............s...........sss..s........................................................s..........................................................................................................................................................................................s...........................s..........................................\n----------------------------------------------------------------------\nRan 359 tests in 0.865s\n\nOK (skipped=9)\nDestroying test database for alias 'default'...\n"
+    }
+   ],
+   "new_evidence_ids": [],
+   "errors": [],
+   "seconds": 40.3
+  },
+  {
+   "request": "Confirm on the candidate: for a model `id = models.UUIDField(primary_key=True, default=uuid4)`, is there ANY code path in Model._save_table where `force_insert = True` is set by the block at lines 852-860? Trace the value of `getattr(self, self._meta.pk.attname)` at line 858 for: (1) a fresh instance with omitted pk, (2) an instance constructed with an explicit pk, (3) an instance with pk set to None explicitly. Report whether the block ever fires in any of these three cases, and what SQL is issued in each case on the candidate vs buggy.",
+   "ended_by": "report",
+   "rounds": 4,
+   "report": {
+    "summary": "Confirmed on the candidate: for `id = models.UUIDField(primary_key=True, default=uuid4)` the block at base.py:852-860 NEVER fires \u2014 in none of the three cases. Instrumented run (script /tmp/sdsl_work/three_cases2.py, which replicates candidate lines 842-846 and 852-860 verbatim inside a wrapper around the real `Model._save_table`, then calls the real save) gives, for all three cases, `getattr(self, self._meta.pk.attname)` at line 858 = a UUID, `pk_set = True`, `force_insert on entry = False`, candidate condition fires = False, buggy condition (same test without `is None`) fires = True.\n\n(1) Fresh instance, pk omitted: `pk_val` after `get_pk_value_on_save` = UUID('14c176a5-...'); attribute at 858 = the same UUID (it was already set by `Model.__init__` via `field.get_default()`, and lines 843-845 would set it anyway). Candidate SQL: 2 queries \u2014 `UPDATE ... SET \"name\" = 'one' WHERE id = '14c176a5...'` then `INSERT ... SELECT '14c176a5...', 'one'`. Buggy: 1 query, INSERT only.\n\n(2) Instance constructed with an explicit pk equal to an existing row's pk: attribute at 858 = UUID('5938f163-...'), condition False. Candidate SQL: 1 query \u2014 `UPDATE ... SET \"name\" = 'two' WHERE id = '5938f163...'`, no IntegrityError, the existing row is silently overwritten (rows stay 2, the 'orig' row's name becomes 'two'). Buggy: 1 query INSERT \u2192 `IntegrityError: UNIQUE constraint failed: repro_uuidsample.id`.\n\n(3) pk explicitly set to None (`o.pk = None`): attribute at 858 = UUID('b264b857-...') because lines 843-845 repopulate it via `get_pk_value_on_save`; condition False. Candidate SQL: 2 queries \u2014 UPDATE then INSERT. Buggy: 1 query, INSERT only.\n\nSo the `is None` guard is never True for a uuid4-default pk; it only distinguishes nothing, and the block is dead for every model whose pk default is truthy and non-None-returning. The only case where it can be True is a default callable that returns None (measured earlier: `default=lambda: None` \u2192 condition True, 1 INSERT with NULL id).",
+    "evidence_ids": [
+     "E15",
+     "E14",
+     "E1",
+     "E2",
+     "E3",
+     "E4",
+     "E13",
+     "E5",
+     "E6",
+     "E10",
+     "E11"
+    ]
+   },
+   "summary": "Confirmed on the candidate: for `id = models.UUIDField(primary_key=True, default=uuid4)` the block at base.py:852-860 NEVER fires \u2014 in none of the three cases. Instrumented run (script /tmp/sdsl_work/three_cases2.py, which replicates candidate lines 842-846 and 852-860 verbatim inside a wrapper around the real `Model._save_table`, then calls the real save) gives, for all three cases, `getattr(self, self._meta.pk.attname)` at line 858 = a UUID, `pk_set = True`, `force_insert on entry = False`, candidate condition fires = False, buggy condition (same test without `is None`) fires = True.\n\n(1) Fresh instance, pk omitted: `pk_val` after `get_pk_value_on_save` = UUID('14c176a5-...'); attribute at 858 = the same UUID (it was already set by `Model.__init__` via `field.get_default()`, and lines 843-845 would set it anyway). Candidate SQL: 2 queries \u2014 `UPDATE ... SET \"name\" = 'one' WHERE id = '14c176a5...'` then `INSERT ... SELECT '14c176a5...', 'one'`. Buggy: 1 query, INSERT only.\n\n(2) Instance constructed with an explicit pk equal to an existing row's pk: attribute at 858 = UUID('5938f163-...'), condition False. Candidate SQL: 1 query \u2014 `UPDATE ... SET \"name\" = 'two' WHERE id = '5938f163...'`, no IntegrityError, the existing row is silently overwritten (rows stay 2, the 'orig' row's name becomes 'two'). Buggy: 1 query INSERT \u2192 `IntegrityError: UNIQUE constraint failed: repro_uuidsample.id`.\n\n(3) pk explicitly set to None (`o.pk = None`): attribute at 858 = UUID('b264b857-...') because lines 843-845 repopulate it via `get_pk_value_on_save`; condition False. Candidate SQL: 2 queries \u2014 UPDATE then INSERT. Buggy: 1 query, INSERT only.\n\nSo the `is None` guard is never True for a uuid4-default pk; it only distinguishes nothing, and the block is dead for every model whose pk default is truthy and non-None-returning. The only case where it can be True is a default callable that returns None (measured earlier: `default=lambda: None` \u2192 condition True, 1 INSERT with NULL id).",
+   "unclear": null,
+   "evidence": [
+    {
+     "id": "E1",
+     "kind": "code",
+     "role": "specification",
+     "file": "django/db/models/base.py",
+     "start_line": 842,
+     "end_line": 862,
+     "content": "        pk_val = self._get_pk_val(meta)\n        if pk_val is None:\n            pk_val = meta.pk.get_pk_value_on_save(self)\n            setattr(self, meta.pk.attname, pk_val)\n        pk_set = pk_val is not None\n        if not pk_set and (force_update or update_fields):\n            raise ValueError(\"Cannot force an update in save() with no primary key.\")\n        updated = False\n        # Skip an UPDATE when adding an instance and primary key has a default,\n        # but only if an explicit pk value was not provided.\n        if (\n            not force_insert and\n            self._state.adding and\n            self._meta.pk.default and\n            self._meta.pk.default is not NOT_PROVIDED and\n            # Don't force insert if an explicit pk value was provided\n            getattr(self, self._meta.pk.attname) is None\n        ):\n            force_insert = True\n        # If possible, try an UPDATE. If that doesn't update anything, do an INSERT.\n        if pk_set and not force_insert:",
+     "note": "Candidate _save_table: lines 842-845 populate the pk attribute (get_pk_value_on_save + setattr) BEFORE the new condition at line 858 reads it; line 862 is the only consumer of force_insert inside _save_table.",
+     "round": 14
+    },
+    {
+     "id": "E2",
+     "kind": "code",
+     "role": "specification",
+     "file": "django/db/models/fields/__init__.py",
+     "start_line": 565,
+     "end_line": 574,
+     "content": "    def get_pk_value_on_save(self, instance):\n        \"\"\"\n        Hook to generate new PK values on save. This method is called when\n        saving instances with no primary key value set. If this method returns\n        something else than None, then the returned value is used when saving\n        the new instance.\n        \"\"\"\n        if self.default:\n            return self.get_default()\n        return None",
+     "note": "Field.get_pk_value_on_save: `if self.default: return self.get_default()` else `return None`. It returns None only when self.default is falsy (or when the default callable itself returns None).",
+     "round": 14
+    },
+    {
+     "id": "E3",
+     "kind": "code",
+     "role": "specification",
+     "file": "django/db/models/fields/__init__.py",
+     "start_line": 816,
+     "end_line": 833,
+     "content": "    def has_default(self):\n        \"\"\"Return a boolean of whether this field has a default value.\"\"\"\n        return self.default is not NOT_PROVIDED\n\n    def get_default(self):\n        \"\"\"Return the default value for this field.\"\"\"\n        return self._get_default()\n\n    @cached_property\n    def _get_default(self):\n        if self.has_default():\n            if callable(self.default):\n                return self.default\n            return lambda: self.default\n\n        if not self.empty_strings_allowed or self.null and not connection.features.interprets_empty_strings_as_nulls:\n            return return_None\n        return str  # return empty string",
+     "note": "get_default() -> _get_default(): with a default, callable defaults are returned as-is (called), non-callable defaults wrapped in `lambda: self.default`; so get_default() returns the default value, not None, for a truthy default.",
+     "round": 14
+    },
+    {
+     "id": "E4",
+     "kind": "code",
+     "role": "specification",
+     "file": "django/db/models/base.py",
+     "start_line": 466,
+     "end_line": 486,
+     "content": "                    try:\n                        val = kwargs.pop(field.attname)\n                    except KeyError:\n                        # This is done with an exception rather than the\n                        # default argument on pop because we don't want\n                        # get_default() to be evaluated, and then not used.\n                        # Refs #12057.\n                        val = field.get_default()\n            else:\n                val = field.get_default()\n\n            if is_related_object:\n                # If we are passed a related instance, set it using the\n                # field.name instead of field.attname (e.g. \"user\" instead of\n                # \"user_id\") so that the object gets properly cached (and type\n                # checked) by the RelatedObjectDescriptor.\n                if rel_obj is not _DEFERRED:\n                    _setattr(self, field.name, rel_obj)\n            else:\n                if val is not _DEFERRED:\n                    _setattr(self, field.attname, val)",
+     "note": "Model.__init__ already assigns field.get_default() to every field whose value is omitted (line 473/475 then _setattr at 486), so a pk with a default is already non-None on the instance before save() is ever called.",
+     "round": 14
+    },
+    {
+     "id": "E5",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C39",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/reachability.py"
+     },
+     "content": "UuidSample: default=<function uuid4 at 0x2b0faac49f28> truthy=True is_NOT_PROVIDED=False\n   get_pk_value_on_save -> UUID('90d98315-f117-4ea7-aebb-a194b6246b86')\n   pk attr before save -> UUID('8797860b-ba22-461c-8900-b96e68d5f477')\nNoneDefault: default=<function NoneDefault.<lambda> at 0x2b0fac4e5a60> truthy=True is_NOT_PROVIDED=False\n   get_pk_value_on_save -> None\n   pk attr before save -> None\nZeroDefault: default=0 truthy=False is_NOT_PROVIDED=False\n   get_pk_value_on_save -> None\n   pk attr before save -> 0\nsave_table: class=UuidSample pk_before=UUID('f33ebf94-a3fb-41a5-91c3-b6a4fbb2a8af') pk_at_line858=UUID('f33ebf94-a3fb-41a5-91c3-b6a4fbb2a8af') new_condition=False\nsave_table: class=NoneDefault pk_before=None pk_at_line858=None new_condition=True\nsave_table: class=ZeroDefault pk_before=0 pk_at_line858=0 new_condition=False",
+     "note": "Candidate run: instrumented _save_table replicating lines 842-858. For a uuid4-default pk the attribute is already a UUID at line 858, so the new condition is False. It is True only for a default callable that returns None (NoneDefault) and for a falsy default=0 (which also fails the earlier `self._meta.pk.default` truthiness test).",
+     "round": 14,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E6",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C40",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "buggy"
+      ],
+      "script": "/tmp/sdsl_work/reachability.py"
+     },
+     "content": "save_table: class=UuidSample pk_before=UUID('e0d68fed-7490-403f-b348-269396434b2e') pk_at_line858=UUID('e0d68fed-7490-403f-b348-269396434b2e') new_condition=False\nsave_table: class=NoneDefault pk_before=None pk_at_line858=None new_condition=True\nsave_table: class=ZeroDefault pk_before=0 pk_at_line858=0 new_condition=False",
+     "note": "Same instrumentation on the buggy version: the pk attribute is likewise non-None at that point, confirming the new condition would be False there too \u2014 i.e. the added `is None` test is not what distinguishes explicit-pk from default-pk.",
+     "round": 14,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E10",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C47",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/noop_check.py"
+     },
+     "content": "NoneDefault save queries: 1\n   SQL: INSERT INTO \"repro_nonedefault\" (\"id\", \"name\") SELECT NULL, 'n'\nUuidSample(pk=None) save queries: 2\n   SQL: UPDATE \"repro_uuidsample\" SET \"name\" = 'x' WHERE \"repro_uuidsample\".\"id\" = '89648913efe84fa39ccd077f95a25c9c'\n   SQL: INSERT INTO \"repro_uuidsample\" (\"id\", \"name\") SELECT '89648913efe84fa39ccd077f95a25c9c', 'x'",
+     "note": "Candidate: even explicitly setting pk=None on a uuid4-default model still yields UPDATE-then-INSERT (2 queries), because get_pk_value_on_save repopulates the attribute at line 844-845 before line 858 is evaluated. The only case where the block fires is a default callable returning None (1 query, INSERT with NULL id).",
+     "round": 14,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E11",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C48",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "buggy"
+      ],
+      "script": "/tmp/sdsl_work/noop_check.py"
+     },
+     "content": "NoneDefault save queries: 1\n   SQL: INSERT INTO \"repro_nonedefault\" (\"id\", \"name\") SELECT NULL, 'n'\nUuidSample(pk=None) save queries: 1\n   SQL: INSERT INTO \"repro_uuidsample\" (\"id\", \"name\") SELECT 'da16ea99bcb444d38352ffa29f17ffd3', 'x'",
+     "note": "Buggy baseline for the same script: UuidSample(pk=None) save = 1 query (INSERT only), vs 2 on the candidate.",
+     "round": 14,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E13",
+     "kind": "tool_result",
+     "role": "specification",
+     "result_id": "C10",
+     "tool": "get_source",
+     "tool_args": {
+      "file": "/tmp/sdsl_work/buggy_repo/django/db/models/base.py",
+      "start": 840,
+      "end": 865
+     },
+     "content": "/tmp/sdsl_work/buggy_repo/django/db/models/base.py:849|         updated = False\n/tmp/sdsl_work/buggy_repo/django/db/models/base.py:850|         # Skip an UPDATE when adding an instance and primary key has a default.\n/tmp/sdsl_work/buggy_repo/django/db/models/base.py:851|         if (\n/tmp/sdsl_work/buggy_repo/django/db/models/base.py:852|             not force_insert and\n/tmp/sdsl_work/buggy_repo/django/db/models/base.py:853|             self._state.adding and\n/tmp/sdsl_work/buggy_repo/django/db/models/base.py:854|             self._meta.pk.default and\n/tmp/sdsl_work/buggy_repo/django/db/models/base.py:855|             self._meta.pk.default is not NOT_PROVIDED\n/tmp/sdsl_work/buggy_repo/django/db/models/base.py:856|         ):\n/tmp/sdsl_work/buggy_repo/django/db/models/base.py:857|             force_insert = True",
+     "note": "Buggy version of the same block: no `is None` test, so force_insert is set for every adding instance whose pk default is truthy \u2014 this is the behaviour the candidate patch removes.",
+     "round": 14
+    },
+    {
+     "id": "E14",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C70",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "buggy"
+      ],
+      "script": "/tmp/sdsl_work/three_cases2.py"
+     },
+     "content": "--- (1) fresh instance, pk omitted ---\n  pk_val (after get_pk_value_on_save): UUID('4b6c45ee-f2ba-4ece-8073-cbce4eba5f8a')\n  pk_set: True\n  getattr(self, pk.attname) at line 858: UUID('4b6c45ee-f2ba-4ece-8073-cbce4eba5f8a')\n  force_insert on entry: False\n  CANDIDATE condition (with \"is None\") fires: False\n  BUGGY condition (no \"is None\") fires: True\n  queries: 1\n    SQL: INSERT INTO \"repro_uuidsample\" (\"id\", \"name\") SELECT '4b6c45eef2ba4ece8073cbce4eba5f8a', 'one'\n  IntegrityError: None\n  rows now: 1\n--- (2) explicit pk = existing row pk ---\n  pk_val (after get_pk_value_on_save): UUID('69edaf2a-ca68-4d19-a363-f1e036875f27')\n  pk_set: True\n  getattr(self, pk.attname) at line 858: UUID('69edaf2a-ca68-4d19-a363-f1e036875f27')\n  force_insert on entry: False\n  CANDIDATE condition (with \"is None\") fires: False\n  BUGGY condition (no \"is None\") fires: True\n  queries: 1\n    SQL: INSERT INTO \"repro_uuidsample\" (\"id\", \"name\") SELECT '69edaf2aca684d19a363f1e036875f27', 'two'\n  IntegrityError: UNIQUE constraint failed: repro_uuidsample.id\n  rows now: 2\n--- (3) pk explicitly set to None ---\n  pk_val (after get_pk_value_on_save): UUID('08bf776b-b05c-4da6-9bf1-7464b0ffde75')\n  pk_set: True\n  getattr(self, pk.attname) at line 858: UUID('08bf776b-b05c-4da6-9bf1-7464b0ffde75')\n  force_insert on entry: False\n  CANDIDATE condition (with \"is None\") fires: False\n  BUGGY condition (no \"is None\") fires: True\n  queries: 1\n    SQL: INSERT INTO \"repro_uuidsample\" (\"id\", \"name\") SELECT '08bf776bb05c4da69bf17464b0ffde75', 'three'\n  IntegrityError: None\n  rows now: 3",
+     "note": "BUGGY baseline, same three cases: the block fires in all three (pk attribute is a UUID, and the buggy condition has no `is None` test), so each save is a single INSERT; case 2 raises IntegrityError (UNIQUE constraint failed) instead of overwriting.",
+     "round": 4,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E15",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C69",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/three_cases2.py"
+     },
+     "content": "--- (1) fresh instance, pk omitted ---\n  pk_val (after get_pk_value_on_save): UUID('14c176a5-009e-42ff-ac68-c5d941b37bf2')\n  pk_set: True\n  getattr(self, pk.attname) at line 858: UUID('14c176a5-009e-42ff-ac68-c5d941b37bf2')\n  force_insert on entry: False\n  CANDIDATE condition (with \"is None\") fires: False\n  BUGGY condition (no \"is None\") fires: True\n  queries: 2\n    SQL: UPDATE \"repro_uuidsample\" SET \"name\" = 'one' WHERE \"repro_uuidsample\".\"id\" = '14c176a5009e42ffac68c5d941b37bf2'\n    SQL: INSERT INTO \"repro_uuidsample\" (\"id\", \"name\") SELECT '14c176a5009e42ffac68c5d941b37bf2', 'one'\n  IntegrityError: None\n  rows now: 1\n--- (2) explicit pk = existing row pk ---\n  pk_val (after get_pk_value_on_save): UUID('5938f163-e440-4cf9-ad2e-ca7cad5de1e6')\n  pk_set: True\n  getattr(self, pk.attname) at line 858: UUID('5938f163-e440-4cf9-ad2e-ca7cad5de1e6')\n  force_insert on entry: False\n  CANDIDATE condition (with \"is None\") fires: False\n  BUGGY condition (no \"is None\") fires: True\n  queries: 1\n    SQL: UPDATE \"repro_uuidsample\" SET \"name\" = 'two' WHERE \"repro_uuidsample\".\"id\" = '5938f163e4404cf9ad2eca7cad5de1e6'\n  IntegrityError: None\n  rows now: 2\n--- (3) pk explicitly set to None ---\n  pk_val (after get_pk_value_on_save): UUID('b264b857-04c8-4722-a16c-244f8e98a73c')\n  pk_set: True\n  getattr(self, pk.attname) at line 858: UUID('b264b857-04c8-4722-a16c-244f8e98a73c')\n  force_insert on entry: False\n  CANDIDATE condition (with \"is None\") fires: False\n  BUGGY condition (no \"is None\") fires: True\n  queries: 2\n    SQL: UPDATE \"repro_uuidsample\" SET \"name\" = 'three' WHERE \"repro_uuidsample\".\"id\" = 'b264b85704c84722a16c244f8e98a73c'\n    SQL: INSERT INTO \"repro_uuidsample\" (\"id\", \"name\") SELECT 'b264b85704c84722a16c244f8e98a73c', 'three'\n  IntegrityError: None\n  rows now: 3",
+     "note": "CANDIDATE, all three cases: the pk attribute is a UUID at line 858 in every case (fresh/omitted, explicit pk, explicit None), so the candidate condition never fires; the buggy condition (without `is None`) would fire in all three. SQL: case 1 = UPDATE+INSERT (2 queries), case 2 = single UPDATE that silently overwrites the existing row (no IntegrityError), case 3 = UPDATE+INSERT (2 queries).",
+     "round": 4,
+     "exercises": "real_code"
+    }
+   ],
+   "new_evidence_ids": [
+    "E14",
+    "E15"
+   ],
+   "errors": [],
+   "seconds": 26.6
+  }
+ ],
+ "investigator_notes": {
+  "index_build": "indexed 6757 classes, 23148 functions; 0 files not parsed",
+  "index_build_patched": "indexed 6757 classes, 23148 functions; 0 files not parsed",
+  "benzi_fingerprint": {
+   "same": true,
+   "only_local": [],
+   "only_sandbox": [],
+   "different": []
+  },
+  "benzi": "on (candidate copy)"
+ },
+ "errors": [],
+ "prompt_version": "desa-reviewer-v3",
+ "prompt_sha256": "a0938a787b59757be4ed81ec6559d3ba9fb9ae5bc66d4b28ccbe6bd2e74c4452",
+ "phase2_run": "20261212-230339",
+ "models": {
+  "reviewer": "deepseek/deepseek-v4.1-flash-1017",
+  "investigator": "deepseek/deepseek-v4.1-flash-1017"
+ },
+ "seconds": 383.2,
+ "llm_totals": {
+  "calls": 66,
+  "cached_calls": 0,
+  "prompt_tokens": 2488824,
+  "completion_tokens": 73199,
+  "reasoning_tokens": 62861,
+  "cost_usd": 0.038070492000000004,
+  "failures": 0,
+  "retries": 0,
+  "seconds_waiting": 0.0,
+  "provider_mismatches": 0,
+  "loops_aborted": 0,
+  "loop_seconds": 0.0,
+  "served_providers": {
+   "Relace": 66
+  },
+  "by_role": {
+   "desa_reviewer": {
+    "calls": 5,
+    "cached_calls": 0,
+    "prompt_tokens": 185257,
+    "completion_tokens": 30670,
+    "cost_usd": 0.009324872
+   },
+   "desa_investigator": {
+    "calls": 61,
+    "cached_calls": 0,
+    "prompt_tokens": 2303567,
+    "completion_tokens": 42529,
+    "cost_usd": 0.028745620000000003
+   }
+  }
+ },
+ "gold_free": true
+}

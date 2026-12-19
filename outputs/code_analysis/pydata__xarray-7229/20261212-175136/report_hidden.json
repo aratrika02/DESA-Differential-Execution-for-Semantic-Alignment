@@ -1,0 +1,66 @@
+{
+  "instance_id": "pydata__xarray-7229",
+  "report": {
+    "observed": "REPRODUCTION (real code, unpatched checkout). Running /tmp/repro/reproduce.py and my own probes on the real xr.where gives: xr.where(True, air, air, keep_attrs=True) -> result.time.attrs == {'long_name': '4xDaily Air temperature at sigma level 995', 'units': 'degK', 'GRIB_name': 'TMP'} (i.e. the data variable's attrs) instead of {'standard_name': 'time', 'long_name': 'Time'}; same for the Dataset path (E9, E15). The overwrite also hits non-index coordinates (an 'aux' coord loses its own attrs) and, when x has no attrs, wipes coordinate attrs to {} (E15, E21).\n\nCODE PATH (static + runtime trace, E1-E8, E24). xarray/core/computation.py:1860-1863: when keep_attrs is True, where() replaces it with `lambda attrs, context: getattr(x, \"attrs\", {})`. That callable is passed as keep_attrs to apply_ufunc (1874), which forwards it unchanged (it is not a bool, so the bool->\"override\"/\"drop\" conversion at 1157-1158 is skipped) to apply_dataarray_vfunc:310-312 / apply_dataset_vfunc:475-476, which use it as combine_attrs for build_output_coords_and_indexes \u2014 i.e. for COORDINATE attrs. build_output_coords_and_indexes:261-262 calls merge_coordinates_without_align(combine_attrs=...), which calls merge_collected:420, which for the indexed 'time' coordinate calls merge_attrs([var.attrs ...], combine_attrs=...) at merge.py:294-297 and assigns the result to merged_vars[name].attrs. merge_attrs (merge.py:640-641) returns combine_attrs(variable_attrs, context=context) verbatim, so the lambda's return value (x's attrs) becomes the coordinate's attrs. The trace shows exactly this chain with the callable arriving at merge_attrs with variable_attrs=[{'standard_name': 'time', 'long_name': 'Time'}, {...}] (E7). The same keep_attrs value is also used, correctly, for the data variable's attrs (apply_dataarray_vfunc:334, apply_variable_ufunc:787-790, apply_dataset_vfunc:495) (E2, E3).\n\nCONTRAST / SCOPE (E8, E14, E15, E19, E21). keep_attrs=False -> 'drop' -> coordinate attrs {} (not overwritten). keep_attrs='override', 'no_conflicts', or a well-behaved callable (lambda a, context: a[0]) all PRESERVE the coordinate attrs. DataArray.where(True) / Dataset.where(True) (ops.where_method, keep_attrs=True as a bool -> 'override') preserve coordinate attrs. xr.where(True, air, 0, keep_attrs=True) preserves them because only one argument has coords, so build_output_coords_and_indexes takes the single-coords fast path (255-259) and never merges. The bug also fires with no keep_attrs argument when the global option xr.set_options(keep_attrs=True) is set (where() resolves None -> True at 1858-1859). An instrumented callable shows it is invoked 3 times per xr.where call (once for the coordinate merge, twice for data attrs) and that context is None at every site (E19). The overwrite is a copy, not aliasing: result.time.attrs is a distinct dict from result.attrs and from the input's attrs (E20).\n\nSPECIFICATION EVIDENCE. xr.where's docstring says keep_attrs \"If True, keep the attrs of `x`\" (E11) and the code comment says the lambda exists to be \"consistent with the `where` method of `DataArray` and `Dataset`\" (E12) \u2014 i.e. about the data variable, not coordinates. ops.where_method (the equivalent method) passes keep_attrs=True as a bool (E16) and preserves coordinate attrs (E14). merge.py documents that a callable combine_attrs \"must expect a sequence of attrs dicts and a context object\" (E17), and other code uses `lambda attrs, context: attrs[0]` (E23). The changelog entry for #6461 says the fix was for \"passing non-xarray objects with keep_attrs=True\" (E13); at runtime xr.where(True, ndarray, ndarray, keep_attrs=True) still returns an ndarray with no attrs, and the Variable path returns x's attrs (E21). Existing tests: test_where_attrs (E10) asserts x's attrs are kept on the data variable and that scalar x with keep_attrs=True gives attrs == {}; test_where, test_where_attrs both pass on the unpatched checkout (E18) because neither uses coordinate attrs. test_units.py::test_where_dataarray/test_where_dataset and test_array_api.py::test_where also call xr.where (C40, C42, C43).",
+    "hypotheses": [
+      {
+        "statement": "The bug is caused by xr.where's keep_attrs=True lambda (computation.py:1863) being reused as the combine_attrs for the COORDINATE merge, so merge_attrs returns x's attrs for every coordinate instead of combining the coordinate's own attrs.",
+        "supporting": [
+          "E1",
+          "E2",
+          "E3",
+          "E4",
+          "E5",
+          "E6",
+          "E7",
+          "E19",
+          "E24"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The coordinate-merge machinery itself (build_output_coords_and_indexes -> merge_coordinates_without_align -> merge_collected -> merge_attrs) is not broken: with 'override', 'no_conflicts', or a callable that actually combines its input, coordinate attrs are preserved.",
+        "supporting": [
+          "E14",
+          "E19",
+          "E16",
+          "E23"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "A correct fix must keep the data variable's attrs equal to x's attrs when keep_attrs=True (and attrs == {} for scalar x), and must keep the #6461 behaviour of not raising for non-xarray x.",
+        "supporting": [
+          "E10",
+          "E13",
+          "E18",
+          "E21",
+          "E11"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "A correct fix must make xr.where(..., keep_attrs=True) preserve coordinate attrs, matching DataArray.where/Dataset.where and the 'override'/'no_conflicts' string options, for both indexed and non-index coordinates, and also when keep_attrs comes from the global option.",
+        "supporting": [
+          "E9",
+          "E14",
+          "E15",
+          "E21",
+          "E12",
+          "E16"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The bug is not limited to the exact MVCE: it also affects non-index coordinates and wipes attrs to {} when x has no attrs, so a fix should be checked against those cases too.",
+        "supporting": [
+          "E15",
+          "E21"
+        ],
+        "contradicting": []
+      }
+    ],
+    "unclear": "Not determined: (a) whether the intended fix should make the callable context-aware (merge_attrs passes context=None at every call site, so a callable cannot currently distinguish a coordinate merge from a data-variable merge \u2014 E19) or instead stop passing the callable to the coordinate merge; (b) whether coordinate attrs should be preserved as 'override' (first element) or combined some other way when x and y carry different coordinate attrs \u2014 I only tested identical coordinate attrs on x and y, so the conflicting-coordinate-attrs case is unobserved; (c) whether the same overwrite occurs through the GroupBy path (apply_groupby_func) \u2014 not exercised; (d) whether any other caller passes a callable keep_attrs into apply_ufunc and is affected the same way (search found the lambda only in where(), E1/C41)."
+  },
+  "note": "agent's own conclusions; not for the spec writer"
+}

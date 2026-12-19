@@ -1,0 +1,47 @@
+{
+  "instance_id": "django__django-15375",
+  "report": {
+    "observed": "The bug reproduces on the unpatched repo (E3): `Book.objects.annotate(idx=F('id')).aggregate(Sum('id', default=0))` raises `OperationalError: near \"FROM\": syntax error`, while the same query without `default` and the explicit `Coalesce(Sum('id'), 0)` long form both return the right value.\n\nMechanism, confirmed by running the repo's real code (E6, E17):\n- `QuerySet.aggregate` (E4) resolves each aggregate via `Query.add_annotation(..., is_summary=True)` (E10), which stores the *result* of `resolve_expression` in `query.annotations`.\n- `Aggregate.resolve_expression` (E1) returns a `Coalesce(c, default, ...)` when `default` is set, instead of the aggregate itself. `Func.resolve_expression` sets `is_summary = summarize` on the copy it returns (E11), but the Coalesce built afterwards in `Aggregate.resolve_expression` never receives that flag.\n- Measured on the real objects (E6): with `default=0` the stored annotation is a `Coalesce` with `is_summary=False` (contains_aggregate=True, empty_result_set_value=0); without default it is a `Sum` with `is_summary=True`; the explicit `Coalesce(Sum(...), 0)` long form resolves with `is_summary=True`.\n- `Query.get_aggregation` (E2) only moves annotations with `expression.is_summary` from the inner query to the outer `AggregateQuery` (E18). With `default=` nothing is moved, the outer select is empty, and the SQL is `SELECT  FROM (SELECT \"repro_book\".\"id\" AS \"idx\", COALESCE(SUM(\"repro_book\".\"id\"), %s) AS \"id__sum\" FROM \"repro_book\") subquery` with params (0,) \u2014 exactly the SQL in the issue. The error is raised at query.py:504 when the outer query is executed (E17).\n- Scope of the failure (E7): `aggregate(default=)` works on a plain queryset (non-empty and empty), but fails whenever get_aggregation takes the subquery branch \u2014 `annotate()`, slicing, `values().annotate()`, `distinct()` \u2014 for Sum and Max alike. The no-default and explicit-Coalesce forms keep working in those same situations.\n- Even if the SQL were valid, the returned dict would be wrong: get_aggregation builds the result and the empty-set values from `outer_query.annotation_select` (E19), which is empty in the buggy case.\n\nSpecification material collected: documented `default` semantics (E14: passed to Coalesce, value returned when the queryset/grouping has no entries), documented Aggregate API including `default=None` and `empty_result_set_value` (E8), existing tests for `default=` on plain aggregates (E5) and in annotate/grouped contexts (E9), the established annotate()+aggregate() behavior test (E15), `default` being allowed to be an aggregate expression (E16), `Query.get_count`'s reliance on the is_summary contract (E12), and `Coalesce.empty_result_set_value` (E13).",
+    "hypotheses": [
+      {
+        "statement": "The crash is caused by Aggregate.resolve_expression returning a Coalesce wrapper that does not carry the summarize/is_summary flag, so Query.get_aggregation does not move the aggregate to the outer AggregateQuery and emits an empty select clause (`SELECT  FROM (...) subquery`).",
+        "supporting": [
+          "E1",
+          "E2",
+          "E6",
+          "E10",
+          "E11",
+          "E17",
+          "E18",
+          "E3"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The failure is limited to the subquery branch of get_aggregation (annotate/slice/distinct/values-annotate); plain aggregate(default=) is unaffected.",
+        "supporting": [
+          "E7",
+          "E2"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "A correct fix must make aggregate(default=) produce the same result as the explicit Coalesce long form (e.g. {'id__sum': 15} in the repro, 0 for an empty set) while keeping annotate()+aggregate() without default, count()/exists(), and the existing default= tests working.",
+        "supporting": [
+          "E14",
+          "E8",
+          "E5",
+          "E9",
+          "E15",
+          "E16",
+          "E12",
+          "E13",
+          "E19"
+        ],
+        "contradicting": []
+      }
+    ],
+    "unclear": "Not verified: whether the same failure occurs on PostgreSQL/other backends (only SQLite was run here), and whether any other code path (e.g. window expressions, subquery pushdown, or `Aggregate.resolve_expression` being called with summarize=True from places other than aggregate()) is affected. I did not run the Django test suite, so I cannot say which existing tests currently pass/fail beyond the ones read. I also did not determine the exact intended fix shape (e.g. propagating is_summary onto the Coalesce vs. moving the wrapping elsewhere) \u2014 that is left to the fixing step."
+  },
+  "note": "agent's own conclusions; not for the spec writer"
+}

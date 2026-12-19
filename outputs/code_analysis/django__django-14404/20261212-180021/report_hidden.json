@@ -1,0 +1,70 @@
+{
+  "instance_id": "django__django-14404",
+  "report": {
+    "observed": "FACTS\n\n1. The failing code (E1, django/contrib/admin/sites.py:419-431): AdminSite.catch_all_view is decorated with @no_append_slash; when settings.APPEND_SLASH is on and the captured `url` does not end with '/', it computes `path = '%s/' % request.path_info` (line 423), resolves that string (line 425), and if the resolved view does not opt out of APPEND_SLASH (line 429) returns HttpResponsePermanentRedirect(path) (line 430); otherwise it raises Http404.\n\n2. Where it is reached from (E2, sites.py:293-294): AdminSite.get_urls() appends `re_path(r'(?P<url>.*)$', wrap(self.catch_all_view))` as the last pattern when final_catch_all_view is True (default, sites.py:71), so any unmatched admin URL \u2014 including one missing its trailing slash \u2014 lands in catch_all_view.\n\n3. Runtime reproduction with the real code (E7, run of /tmp/repro/reproduce.py): with FORCE_SCRIPT_NAME='/script', APPEND_SLASH=True, a permissive AdminSite at 'admin/' and a plain view at 'admin/some-view/', GET '/admin/some-view' gives request.path='/script/admin/some-view', request.path_info='/admin/some-view', status 301, Location='/admin/some-view/' \u2014 the script name is dropped; expected '/script/admin/some-view/'.\n\n4. Runtime probe of the real catch_all_view (E8): the same request with a query string, GET '/admin/some-view?x=1&y=2', also redirects to '/admin/some-view/' \u2014 the query string is dropped too. request.get_full_path() is '/script/admin/some-view?x=1&y=2' and request.get_full_path(force_append_slash=True) is '/script/admin/some-view/?x=1&y=2'. GET '/admin/some-view/' (already slashed) returns 200 with no Location.\n\n5. resolve() needs the script-name-free path (E15): resolve('/admin/some-view/') succeeds (func=some_view, should_append_slash=True) while resolve('/script/admin/some-view/') raises Resolver404; the script prefix is '/script/'. So the string used for resolution and the string used as the redirect target cannot be the same value when a script name is in effect.\n\n6. Side-by-side comparison under the same FORCE_SCRIPT_NAME='/script' (E16): CommonMiddleware's APPEND_SLASH redirect for a plain view keeps the script name (GET /plain/some-view -> 301 '/script/plain/some-view/'); the admin's own login redirect keeps it (GET /denying/some-view -> 302 '/script/denying/login/?next=/script/denying/some-view'); only AdminSite.catch_all_view's 301 drops it (GET /admin/some-view -> 301 '/admin/some-view/').\n\n7. Related/expected behavior in the codebase:\n   - CommonMiddleware.should_redirect_with_slash / get_full_path_with_slash (E9, django/middleware/common.py:63-98) build the redirect from request.get_full_path(force_append_slash=True) (i.e. request.path, which includes SCRIPT_NAME, plus the query string) and pass it through escape_leading_slashes.\n   - HttpRequest.get_full_path() uses self.path while get_full_path_info() uses path_info; _get_full_path appends the slash and the query string (E10, django/http/request.py:145-158).\n   - flatpages' APPEND_SLASH redirect uses '%s/' % request.path (E3, django/contrib/flatpages/views.py:36-42).\n   - AdminSite.admin_view's login redirect passes request.get_full_path() as `next` (E12, sites.py:221-232).\n   - no_append_slash sets should_append_slash=False on the wrapped view (E21, django/views/decorators/common.py:4-14), which is what line 429 checks.\n\n8. Documentation: FORCE_SCRIPT_NAME is used as SCRIPT_NAME for any HTTP request and to set the URL resolver script prefix (E11, docs/ref/settings.txt:1646-1659); APPEND_SLASH means \"an HTTP redirect is issued to the same URL with a slash appended\" (docs/ref/settings.txt:102-116) and CommonMiddleware forms a new URL by appending a slash and redirects to it, with per-view opt-out via no_append_slash (E17, docs/ref/middleware.txt:42-78); the catch-all view's documented purpose is to redirect unauthenticated users to login regardless of URL validity, to prevent model enumeration, and disabling it is not recommended (E13, docs/ref/contrib/admin/index.txt:2966-2977; E18, docs/releases/3.2.txt:192-198).\n\n9. Existing tests (read, not executed): AdminSiteFinalCatchAllPatternTests (E4, tests/admin_views/tests.py:6525-6535) documents the contract \u2014 login redirect for anonymous/non-staff, APPEND_SLASH applied for staff, otherwise Http404, plus the final_catch_all_view opt-out. Specific cases: login redirects with next= (E19, 6536-6577); staff missing-slash 301 to known_url with target_status_code=403 (E5, 6592-6603); APPEND_SLASH=False -> 404 (E6, 6618-6629); no_append_slash view -> 404 (E20, 6631-6642); the final_catch_all_view=False variants where CommonMiddleware does the 301 to url + '/' (E14, 6667-6686). No test in tests/admin_views/tests.py mentions FORCE_SCRIPT_NAME (C23), so the bug is not covered by existing tests.\n\n10. The existing admin test suite could not be executed in this environment (E22): `python -m django test admin_views.tests.AdminSiteFinalCatchAllPatternTests` aborts with ImproperlyConfigured (settings not configured) and pytest is not installed. All runtime evidence therefore comes from standalone scripts that call the real AdminSite.catch_all_view through the test client.",
+    "hypotheses": [
+      {
+        "statement": "AdminSite.catch_all_view builds its APPEND_SLASH redirect target from request.path_info, which excludes SCRIPT_NAME/FORCE_SCRIPT_NAME, so the 301 Location loses the script name (and, as observed, the query string). A correct fix must produce a redirect target that includes the script name, e.g. '/script/admin/some-view/' for request.path '/script/admin/some-view'.",
+        "supporting": [
+          "E1",
+          "E7",
+          "E8",
+          "E16",
+          "E11"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The resolution step must keep using the script-name-free path: resolve() on a path that includes the script name raises Resolver404, so a fix cannot simply pass request.path to resolve(); the resolved match (and its should_append_slash attribute) must still come from path_info-based resolution.",
+        "supporting": [
+          "E15",
+          "E21",
+          "E1"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The expected redirect shape is the one CommonMiddleware and flatpages already produce: the full request path (script name included) with a trailing slash appended, escaped against scheme-relative URLs \u2014 i.e. request.get_full_path(force_append_slash=True)-style output.",
+        "supporting": [
+          "E9",
+          "E10",
+          "E3",
+          "E16",
+          "E17"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "Behavior that must be preserved: unauthenticated/non-staff requests still get a login redirect with next= the original URL (script name included), APPEND_SLASH=False still yields 404, views marked no_append_slash still yield 404, already-slashed URLs still resolve normally (200), and the final_catch_all_view=False path is unchanged.",
+        "supporting": [
+          "E4",
+          "E5",
+          "E6",
+          "E12",
+          "E13",
+          "E14",
+          "E18",
+          "E19",
+          "E20",
+          "E21",
+          "E8"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The existing tests do not cover FORCE_SCRIPT_NAME for the admin catch-all view, so they pass both before and after a fix; a correct fix is expected to add coverage for the script-name case (the issue links a patch PR).",
+        "supporting": [
+          "E4",
+          "E5",
+          "E6",
+          "E14",
+          "E19",
+          "E20"
+        ],
+        "contradicting": []
+      }
+    ],
+    "unclear": "Whether the intended fix should also preserve the query string in the redirect target (the current code drops it, and CommonMiddleware keeps it via get_full_path(force_append_slash=True)); the issue text only mentions the script name. Also unclear: whether the fix should use request.get_full_path(force_append_slash=True) (which would add the query string and escaping) or simply '%s/' % request.path (which matches the issue's wording and flatpages' style). The existing admin test suite could not be run here (settings not configured, no pytest), so I could not confirm the current pass/fail status of AdminSiteFinalCatchAllPatternTests; the runtime evidence comes from standalone scripts exercising the real view."
+  },
+  "note": "agent's own conclusions; not for the spec writer"
+}

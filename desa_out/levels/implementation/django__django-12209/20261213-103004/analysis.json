@@ -1,0 +1,177 @@
+{
+ "report": {
+  "summary": "The patch adds one extra conjunct to the \"skip the UPDATE when adding an instance whose primary key has a default\" shortcut in `Model._save_table` (django/db/models/base.py:850-860): `getattr(self, self._meta.pk.attname) is None`. Because `Model.__init__` already fills the pk attribute with the field default (base.py:475 `val = field.get_default()`) and because lines 842-845 fill it via `get_pk_value_on_save()` when it is None, the new conjunct is False for essentially every model whose pk default produces a value. The practical effect is that `force_insert` is no longer forced for such models, so `_save_table` now falls into the `if pk_set and not force_insert:` branch and issues an UPDATE before the INSERT. Observed consequences (real runs, sqlite, same script against both trees): new instance with pk default goes from 1 INSERT to UPDATE+INSERT; explicit pk with no existing row goes from 1 INSERT to UPDATE+INSERT; explicit pk with an existing row goes from `IntegrityError: UNIQUE constraint failed` to a successful UPDATE (also for `force_update=True` and `update_fields=[...]`). `force_insert=True` and models without a pk default are unchanged. Only django/db/models/base.py differs between the two trees; no signatures, defaults, files or return types change.",
+  "changes": [
+   {
+    "where": "django/db/models/base.py:850-860 (Model._save_table, the `force_insert = True` shortcut)",
+    "condition": "New instance (`self._state.adding` True), `force_insert` not passed, `self._meta.pk.default` truthy and not NOT_PROVIDED, and the instance's pk attribute is not None \u2014 i.e. every model whose pk default yields a value (e.g. `UUIDField(primary_key=True, default=uuid.uuid4)`), because `Model.__init__` sets the pk to `field.get_default()` (base.py:475) and lines 842-845 set it via `get_pk_value_on_save()` when it is None.",
+    "before": "`force_insert` was set to True, so the UPDATE branch at line 862 was skipped and only an INSERT was issued: 1 query.",
+    "after": "The new conjunct `getattr(self, self._meta.pk.attname) is None` is False, `force_insert` stays False, `pk_set` is True, so `_do_update` runs first (0 rows affected) and then the INSERT runs: 2 queries (UPDATE, INSERT). Final row state is the same.",
+    "who_is_affected": "Any `Model.save()`/`save_base()` on a model with a pk default (e.g. tests/basic/models.py:47-48 `PrimaryKeyWithDefault`, tests/admin_views/models.py:977-979 `ParentWithUUIDPK`, tests/auth_tests/models/uuid_pk.py:9-11 `UUIDUser`). Also the existing regression test tests/basic/tests.py:137-140 `test_save_primary_with_default`, which asserts `assertNumQueries(1)` for exactly this call.",
+    "evidence_ids": [
+     "C1",
+     "C5",
+     "C16",
+     "C17",
+     "C19",
+     "C27"
+    ]
+   },
+   {
+    "where": "django/db/models/base.py:850-860 combined with the UPDATE branch at 862-872",
+    "condition": "An explicit pk value is supplied for a model whose pk has a default, and no row with that pk exists yet (e.g. `PkDefault(uuid=u, name='b').save()`).",
+    "before": "`force_insert` was forced to True \u2192 single INSERT (1 query).",
+    "after": "`force_insert` is not forced \u2192 UPDATE (0 rows) followed by INSERT (2 queries). Same resulting row; one extra query.",
+    "who_is_affected": "Callers that assign a pk explicitly on a pk-default model before saving, including fixture loading (`save_base(raw=True)` from loaddata, base.py:750-786) and `_save_parents` \u2192 `_save_table(cls=parent, ...)` (base.py:811-814) for multi-table inheritance whose parent has a pk default.",
+    "evidence_ids": [
+     "C1",
+     "C5",
+     "C16",
+     "C17"
+    ]
+   },
+   {
+    "where": "django/db/models/base.py:850-860 combined with `_do_update` at 862-872",
+    "condition": "An explicit pk value is supplied for a model whose pk has a default and a row with that pk already exists.",
+    "before": "`force_insert` was forced to True, so the INSERT was attempted and the database raised `IntegrityError: UNIQUE constraint failed: contenttypes_pkdefault.uuid`; the existing row was not modified.",
+    "after": "The UPDATE branch runs, matches the existing row, `updated` is True, no INSERT is attempted: the row is overwritten with the instance's field values and no exception is raised.",
+    "who_is_affected": "Code that re-saves an instance constructed with an existing pk on a pk-default model (e.g. `Model(pk=existing, ...).save()`), and `post_save` receivers: `created=(not updated)` (base.py:795) now receives `created=False` where previously the save raised before the signal was sent.",
+    "evidence_ids": [
+     "C1",
+     "C5",
+     "C16",
+     "C17"
+    ]
+   },
+   {
+    "where": "django/db/models/base.py:850-860 with `force_update=True`",
+    "condition": "Explicit pk on a pk-default model, row exists, `save(force_update=True)`.",
+    "before": "`force_insert` was forced to True, so the INSERT was attempted and raised `IntegrityError: UNIQUE constraint failed` (the `DatabaseError('Forced update did not affect any rows.')` path was never reached).",
+    "after": "The UPDATE runs and matches the row, so `force_update` succeeds and the row is updated; no exception.",
+    "who_is_affected": "Callers of `Model.save(force_update=True)` / `save_base(force_update=True)` on pk-default models.",
+    "evidence_ids": [
+     "C1",
+     "C16",
+     "C17"
+    ]
+   },
+   {
+    "where": "django/db/models/base.py:850-860 with `update_fields`",
+    "condition": "Explicit pk on a pk-default model, row exists, `save(update_fields=['name'])`.",
+    "before": "`force_insert` was forced to True \u2192 INSERT attempted \u2192 `IntegrityError: UNIQUE constraint failed`.",
+    "after": "The UPDATE runs with the restricted field list and matches the row \u2192 the listed fields are updated, no exception.",
+    "who_is_affected": "Callers of `Model.save(update_fields=...)` / `save_base(update_fields=...)` on pk-default models.",
+    "evidence_ids": [
+     "C1",
+     "C16",
+     "C17"
+    ]
+   },
+   {
+    "where": "django/db/models/base.py:850-860 \u2014 cases the new conjunct leaves unchanged",
+    "condition": "(a) `force_insert=True` is passed (the `not force_insert` conjunct short-circuits); (b) the model's pk has no default / `default` is falsy or NOT_PROVIDED (e.g. `AutoField`); (c) the pk attribute really is None while the default is truthy (e.g. `Model(pk=None)` or a callable default returning None) \u2014 then `force_insert` is still set to True as before.",
+    "before": "INSERT only (force_insert forced) for (a)/(b)/(c).",
+    "after": "Identical: INSERT only. Verified for `save(force_insert=True)` (1 INSERT) and for an AutoField-pk model re-saved (1 UPDATE).",
+    "who_is_affected": "All existing callers that pass force_insert, and all models without a pk default (the vast majority of models).",
+    "evidence_ids": [
+     "C1",
+     "C16",
+     "C17"
+    ]
+   },
+   {
+    "where": "django/db/models/base.py:858 \u2014 which pk attribute is inspected",
+    "condition": "Always, when the shortcut is evaluated.",
+    "before": "The shortcut looked only at `self._meta.pk.default` (the instance's own meta).",
+    "after": "The new conjunct reads `getattr(self, self._meta.pk.attname)` \u2014 the instance's own pk attribute, not the `meta`/`cls` pk used by the rest of the function (line 835 `meta = cls._meta`, line 842 `self._get_pk_val(meta)`). For `_save_table(cls=parent, ...)` calls from `_save_parents` (base.py:811-814) this reads the child's pk attname (the parent-link field) rather than the parent's pk.",
+    "who_is_affected": "Multi-table-inheritance saves routed through `_save_parents`; for concrete inheritance the child's pk attname is the parent link, so the value is normally the same.",
+    "evidence_ids": [
+     "C1",
+     "C5"
+    ]
+   },
+   {
+    "where": "Repository-wide scope of the change",
+    "condition": "Whole tree comparison of /tmp/sdsl_work/buggy_repo vs /testbed.",
+    "before": "n/a",
+    "after": "Only `django/db/models/base.py` differs; no new files, no changed signatures, defaults or return types (`_save_table` still returns `updated`).",
+    "who_is_affected": "n/a",
+    "evidence_ids": [
+     "C27"
+    ]
+   }
+  ]
+ },
+ "evidence": [
+  {
+   "id": "C1",
+   "kind": "tool_result",
+   "tool": "get_source",
+   "tool_args": {
+    "file": "django/db/models/base.py",
+    "start": 820,
+    "end": 900
+   },
+   "content": "django/db/models/base.py:820|                 # Since we didn't have an instance of the parent handy set\ndjango/db/models/base.py:821|                 # attname directly, bypassing the descriptor. Invalidate\ndjango/db/models/base.py:822|                 # the related object cache, in case it's been accidentally\ndjango/db/models/base.py:823|                 # populated. A fresh instance will be re-built from the\ndjango/db/models/base.py:824|                 # database if necessary.\ndjango/db/models/base.py:825|                 if field.is_cached(self):\ndjango/db/models/base.py:826|                     field.delete_cached_value(self)\ndjango/db/models/base.py:827|         return inserted\ndjango/db/models/base.py:828| \ndjango/db/models/base.py:829|     def _save_table(self, raw=False, cls=None, force_insert=False,\ndjango/db/models/base.py:830|                     force_update=False, using=None, update_fields=None):\ndjango/db/models/base.py:831|         \"\"\"\ndjango/db/models/base.py:832|         Do the heavy-lifting involved in saving. Update or insert the data\ndjango/db/models/base.py:833|         for a single table.\ndjango/db/models/base.py:834|         \"\"\"\ndjango/db/models/base.py:835|         meta = cls._meta\ndjango/db/models/base.py:836|         non_pks = [f for f in meta.local_concrete_fields if not f.primary_key]\ndjango/db/models/base.py:837| \ndjango/db/models/base.py:838|         if update_fields:\ndjango/db/models/base.py:839|             non_pks = [f for f in non_pks\ndjango/db/models/base.py:840|                        if f.name in update_fields or f.attname in update_fields]\ndjango/db/models/base.py:841| \ndjango/db/models/base.py:842|         pk_val = self._get_pk_val(meta)\ndjango/db/models/base.py:843|         if pk_val is None:\ndjango/db/models/base.py:844|             pk_val = meta.pk.get_pk_value_on_save(self)\ndjango/db/models/base.py:845|             setattr(self, meta.pk.attname, pk_val)\ndjango/db/models/base.py:846|         pk_set = pk_val is not None\ndjango/db/models/base.py:847|         if not pk_set and (force_update or update_fields):\ndjango/db/models/base.py:848|             raise ValueError(\"Cannot force an update in save() with no primary key.\")\ndjango/db/models/base.py:849|         updated = False\ndjango/db/models/base.py:850|         # Skip an UPDATE when adding an instance and primary key has a default,\ndjango/db/models/base.py:851|         # but only if an explicit pk value was not provided.\ndjango/db/models/base.py:852|         if (\ndjango/db/models/base.py:853|             not force_insert and\ndjango/db/models/base.py:854|             self._state.adding and\ndjango/db/models/base.py:855|             self._meta.pk.default and\ndjango/db/models/base.py:856|             self._meta.pk.default is not NOT_PROVIDED and\ndjango/db/models/base.py:857|             # Don't force insert if an explicit pk value was provided\ndjango/db/models/base.py:858|             getattr(self, self._meta.pk.attname) is None\ndjango/db/models/base.py:859|         ):\ndjango/db/models/base.py:860|             force_insert = True\ndjango/db/models/base.py:861|         # If possible, try an UPDATE. If that doesn't update anything, do an INSERT.\ndjango/db/models/base.py:862|         if pk_set and not force_insert:\ndjango/db/models/base.py:863|             base_qs = cls._base_manager.using(using)\ndjango/db/models/base.py:864|             values = [(f, None, (getattr(self, f.attname) if raw else f.pre_save(self, False)))\ndjango/db/models/base.py:865|                       for f in non_pks]\ndjango/db/models/base.py:866|             forced_update = update_fields or force_update\ndjango/db/models/base.py:867|             updated = self._do_update(base_qs, using, pk_val, values, update_fields,\ndjango/db/models/base.py:868|                                       forced_update)\ndjango/db/models/base.py:869|             if force_update and not updated:\ndjango/db/models/base.py:870|                 raise DatabaseError(\"Forced update did not affect any rows.\")\ndjango/db/models/base.py:871|             if update_fields and not updated:\ndjango/db/models/base.py:872|                 raise DatabaseError(\"Save with update_fields did not affect any rows.\")\ndjango/db/models/base.py:873|         if not updated:\ndjango/db/models/base.py:874|             if meta.order_with_respect_to:\ndjango/db/models/base.py:875|                 # If this is a model with an order_with_respect_to\ndjango/db/models/base.py:876|                 # autopopulate the _order field\ndjango/db/models/base.py:877|                 field = meta.order_with_respect_to\ndjango/db/models/base.py:878|                 filter_args = field.get_filter_kwargs_for_object(self)\ndjango/db/models/base.py:879|                 self._order = cls._base_manager.using(using).filter(**filter_args).aggregate(\ndjango/db/models/base.py:880|                     _order__max=Coalesce(\ndjango/db/models/base.py:881|                         ExpressionWrapper(Max('_order') + Value(1), output_field=IntegerField()),\ndjango/db/models/base.py:882|                         Value(0),\ndjango/db/models/base.py:883|                     ),\ndjango/db/models/base.py:884|                 )['_order__max']\ndjango/db/models/base.py:885|             fields = meta.local_concrete_fields\ndjango/db/models/base.py:886|             if not pk_set:\ndjango/db/models/base.py:887|                 fields = [f for f in fields if f is not meta.auto_field]\ndjango/db/models/base.py:888| \ndjango/db/models/base.py:889|             returning_fields = meta.db_returning_fields\ndjango/db/models/base.py:890|             results = self._do_insert(cls._base_manager, using, fields, returning_fields, raw)\ndjango/db/models/base.py:891|             for result, field in zip(results, returning_fields):\ndjango/db/models/base.py:892|                 setattr(self, field.attname, result)\ndjango/db/models/base.py:893|         return updated\ndjango/db/models/base.py:894| \ndjango/db/models/base.py:895|     def _do_update(self, base_qs, using"
+  },
+  {
+   "id": "C5",
+   "kind": "tool_result",
+   "tool": "get_source",
+   "tool_args": {
+    "file": "django/db/models/base.py",
+    "start": 740,
+    "end": 830
+   },
+   "content": "django/db/models/base.py:740|                 if not field.primary_key and not hasattr(field, 'through'):\ndjango/db/models/base.py:741|                     field_names.add(field.attname)\ndjango/db/models/base.py:742|             loaded_fields = field_names.difference(deferred_fields)\ndjango/db/models/base.py:743|             if loaded_fields:\ndjango/db/models/base.py:744|                 update_fields = frozenset(loaded_fields)\ndjango/db/models/base.py:745| \ndjango/db/models/base.py:746|         self.save_base(using=using, force_insert=force_insert,\ndjango/db/models/base.py:747|                        force_update=force_update, update_fields=update_fields)\ndjango/db/models/base.py:748|     save.alters_data = True\ndjango/db/models/base.py:749| \ndjango/db/models/base.py:750|     def save_base(self, raw=False, force_insert=False,\ndjango/db/models/base.py:751|                   force_update=False, using=None, update_fields=None):\ndjango/db/models/base.py:752|         \"\"\"\ndjango/db/models/base.py:753|         Handle the parts of saving which should be done only once per save,\ndjango/db/models/base.py:754|         yet need to be done in raw saves, too. This includes some sanity\ndjango/db/models/base.py:755|         checks and signal sending.\ndjango/db/models/base.py:756| \ndjango/db/models/base.py:757|         The 'raw' argument is telling save_base not to save any parent\ndjango/db/models/base.py:758|         models and not to do any changes to the values before save. This\ndjango/db/models/base.py:759|         is used by fixture loading.\ndjango/db/models/base.py:760|         \"\"\"\ndjango/db/models/base.py:761|         using = using or router.db_for_write(self.__class__, instance=self)\ndjango/db/models/base.py:762|         assert not (force_insert and (force_update or update_fields))\ndjango/db/models/base.py:763|         assert update_fields is None or update_fields\ndjango/db/models/base.py:764|         cls = origin = self.__class__\ndjango/db/models/base.py:765|         # Skip proxies, but keep the origin as the proxy model.\ndjango/db/models/base.py:766|         if cls._meta.proxy:\ndjango/db/models/base.py:767|             cls = cls._meta.concrete_model\ndjango/db/models/base.py:768|         meta = cls._meta\ndjango/db/models/base.py:769|         if not meta.auto_created:\ndjango/db/models/base.py:770|             pre_save.send(\ndjango/db/models/base.py:771|                 sender=origin, instance=self, raw=raw, using=using,\ndjango/db/models/base.py:772|                 update_fields=update_fields,\ndjango/db/models/base.py:773|             )\ndjango/db/models/base.py:774|         # A transaction isn't needed if one query is issued.\ndjango/db/models/base.py:775|         if meta.parents:\ndjango/db/models/base.py:776|             context_manager = transaction.atomic(using=using, savepoint=False)\ndjango/db/models/base.py:777|         else:\ndjango/db/models/base.py:778|             context_manager = transaction.mark_for_rollback_on_error(using=using)\ndjango/db/models/base.py:779|         with context_manager:\ndjango/db/models/base.py:780|             parent_inserted = False\ndjango/db/models/base.py:781|             if not raw:\ndjango/db/models/base.py:782|                 parent_inserted = self._save_parents(cls, using, update_fields)\ndjango/db/models/base.py:783|             updated = self._save_table(\ndjango/db/models/base.py:784|                 raw, cls, force_insert or parent_inserted,\ndjango/db/models/base.py:785|                 force_update, using, update_fields,\ndjango/db/models/base.py:786|             )\ndjango/db/models/base.py:787|         # Store the database on which the object was saved\ndjango/db/models/base.py:788|         self._state.db = using\ndjango/db/models/base.py:789|         # Once saved, this is no longer a to-be-added instance.\ndjango/db/models/base.py:790|         self._state.adding = False\ndjango/db/models/base.py:791| \ndjango/db/models/base.py:792|         # Signal that the save is complete\ndjango/db/models/base.py:793|         if not meta.auto_created:\ndjango/db/models/base.py:794|             post_save.send(\ndjango/db/models/base.py:795|                 sender=origin, instance=self, created=(not updated),\ndjango/db/models/base.py:796|                 update_fields=update_fields, raw=raw, using=using,\ndjango/db/models/base.py:797|             )\ndjango/db/models/base.py:798| \ndjango/db/models/base.py:799|     save_base.alters_data = True\ndjango/db/models/base.py:800| \ndjango/db/models/base.py:801|     def _save_parents(self, cls, using, update_fields):\ndjango/db/models/base.py:802|         \"\"\"Save all the parents of cls using values from self.\"\"\"\ndjango/db/models/base.py:803|         meta = cls._meta\ndjango/db/models/base.py:804|         inserted = False\ndjango/db/models/base.py:805|         for parent, field in meta.parents.items():\ndjango/db/models/base.py:806|             # Make sure the link fields are synced between parent and self.\ndjango/db/models/base.py:807|             if (field and getattr(self, parent._meta.pk.attname) is None and\ndjango/db/models/base.py:808|                     getattr(self, field.attname) is not None):\ndjango/db/models/base.py:809|                 setattr(self, parent._meta.pk.attname, getattr(self, field.attname))\ndjango/db/models/base.py:810|             parent_inserted = self._save_parents(cls=parent, using=using, update_fields=update_fields)\ndjango/db/models/base.py:811|             updated = self._save_table(\ndjango/db/models/base.py:812|                 cls=parent, using=using, update_fields=update_fields,\ndjango/db/models/base.py:813|                 force_insert=parent_inserted,\ndjango/db/models/base.py:814|             )\ndjango/db/models/base.py:815|             if not updated:\ndjango/db/models/base.py:816|                 inserted = True\ndjango/db/models/base.py:817|             # Set the parent's PK value to self.\ndjango/db/models/base.py:818|             if field:\ndjango/db/models/base.py:819|                 setattr(self, field.attna"
+  },
+  {
+   "id": "C16",
+   "kind": "tool_result",
+   "tool": "run_python",
+   "tool_args": {
+    "script": "/tmp/sdsl_work/pk_default_save.py",
+    "args": [
+     "/testbed"
+    ]
+   },
+   "content": "$ python /tmp/sdsl_work/pk_default_save.py /testbed\nexit code: 0\n--- stdout ---\ndjango from: /testbed/django/__init__.py\n--- A no explicit pk\n   queries: 2 ['UPDATE', 'INSERT']\n   pk: a8899a52-c0ca-4fa2-8147-6102c38a4858 rows: 1\n--- B explicit pk, row absent\n   queries: 2 ['UPDATE', 'INSERT']\n   pk: fab54f7d-57c5-4eae-aca1-3f02bcb029d9 rows: 2 stored name: b\n--- C explicit pk, row present\n   queries: 1 ['UPDATE']\n   rows: 3 stored name: updated\n--- D no-default pk, existing row\n   queries: 1 ['UPDATE']\n   stored name: changed\n--- E explicit pk + force_insert\n   queries: 1 ['INSERT']\n   rows: 4\n--- F explicit pk + force_update\n   queries: 1 ['UPDATE']\n   stored name: f\n--- G explicit pk + update_fields\n   queries: 1 ['UPDATE']\n   stored name: g\n\n--- stderr ---\n"
+  },
+  {
+   "id": "C17",
+   "kind": "tool_result",
+   "tool": "run_python",
+   "tool_args": {
+    "script": "/tmp/sdsl_work/pk_default_save.py",
+    "args": [
+     "/tmp/sdsl_work/buggy_repo"
+    ]
+   },
+   "content": "$ python /tmp/sdsl_work/pk_default_save.py /tmp/sdsl_work/buggy_repo\nexit code: 0\n--- stdout ---\ndjango from: /tmp/sdsl_work/buggy_repo/django/__init__.py\n--- A no explicit pk\n   queries: 1 ['INSERT']\n   pk: 77d60b62-4598-4a8f-be13-4bd79cee87d0 rows: 1\n--- B explicit pk, row absent\n   queries: 1 ['INSERT']\n   pk: 1f630d00-379c-45b3-9639-990d53493854 rows: 2 stored name: b\n--- C explicit pk, row present\n   EXC: IntegrityError UNIQUE constraint failed: contenttypes_pkdefault.uuid\n--- D no-default pk, existing row\n   queries: 1 ['UPDATE']\n   stored name: changed\n--- E explicit pk + force_insert\n   queries: 1 ['INSERT']\n   rows: 4\n--- F explicit pk + force_update\n   EXC: IntegrityError UNIQUE constraint failed: contenttypes_pkdefault.uuid\n--- G explicit pk + update_fields\n   EXC: IntegrityError UNIQUE constraint failed: contenttypes_pkdefault.uuid\n\n--- stderr ---\n"
+  },
+  {
+   "id": "C19",
+   "kind": "tool_result",
+   "tool": "get_source",
+   "tool_args": {
+    "file": "tests/basic/tests.py",
+    "start": 100,
+    "end": 150
+   },
+   "content": "tests/basic/tests.py:100|         )\ntests/basic/tests.py:101|         a1.save()\ntests/basic/tests.py:102|         self.assertEqual(Article.objects.get(id__exact=a1.id).pub_date, datetime(2005, 7, 31, 12, 30))\ntests/basic/tests.py:103| \ntests/basic/tests.py:104|         a2 = Article(\ntests/basic/tests.py:105|             headline='Article 8',\ntests/basic/tests.py:106|             pub_date=datetime(2005, 7, 31, 12, 30, 45),\ntests/basic/tests.py:107|         )\ntests/basic/tests.py:108|         a2.save()\ntests/basic/tests.py:109|         self.assertEqual(Article.objects.get(id__exact=a2.id).pub_date, datetime(2005, 7, 31, 12, 30, 45))\ntests/basic/tests.py:110| \ntests/basic/tests.py:111|     def test_saving_an_object_again_does_not_create_a_new_object(self):\ntests/basic/tests.py:112|         a = Article(headline='original', pub_date=datetime(2014, 5, 16))\ntests/basic/tests.py:113|         a.save()\ntests/basic/tests.py:114|         current_id = a.id\ntests/basic/tests.py:115| \ntests/basic/tests.py:116|         a.save()\ntests/basic/tests.py:117|         self.assertEqual(a.id, current_id)\ntests/basic/tests.py:118| \ntests/basic/tests.py:119|         a.headline = 'Updated headline'\ntests/basic/tests.py:120|         a.save()\ntests/basic/tests.py:121|         self.assertEqual(a.id, current_id)\ntests/basic/tests.py:122| \ntests/basic/tests.py:123|     def test_querysets_checking_for_membership(self):\ntests/basic/tests.py:124|         headlines = [\ntests/basic/tests.py:125|             'Parrot programs in Python', 'Second article', 'Third article']\ntests/basic/tests.py:126|         some_pub_date = datetime(2014, 5, 16, 12, 1)\ntests/basic/tests.py:127|         for headline in headlines:\ntests/basic/tests.py:128|             Article(headline=headline, pub_date=some_pub_date).save()\ntests/basic/tests.py:129|         a = Article(headline='Some headline', pub_date=some_pub_date)\ntests/basic/tests.py:130|         a.save()\ntests/basic/tests.py:131| \ntests/basic/tests.py:132|         # You can use 'in' to test for membership...\ntests/basic/tests.py:133|         self.assertIn(a, Article.objects.all())\ntests/basic/tests.py:134|         # ... but there will often be more efficient ways if that is all you need:\ntests/basic/tests.py:135|         self.assertTrue(Article.objects.filter(id=a.id).exists())\ntests/basic/tests.py:136| \ntests/basic/tests.py:137|     def test_save_primary_with_default(self):\ntests/basic/tests.py:138|         # An UPDATE attempt is skipped when a primary key has default.\ntests/basic/tests.py:139|         with self.assertNumQueries(1):\ntests/basic/tests.py:140|             PrimaryKeyWithDefault().save()\ntests/basic/tests.py:141| \ntests/basic/tests.py:142| \ntests/basic/tests.py:143| class ModelTest(TestCase):\ntests/basic/tests.py:144|     def test_objects_attribute_is_only_available_on_the_class_itself(self):\ntests/basic/tests.py:145|         with self.assertRaisesMessage(AttributeError, \"Manager isn't accessible via Article instances\"):\ntests/basic/tests.py:146|             getattr(Article(), \"objects\",)\ntests/basic/tests.py:147|         self.assertFalse(hasattr(Article(), 'objects'))\ntests/basic/tests.py:148|         self.assertTrue(hasattr(Article, 'objects'))\ntests/basic/tests.py:149| \ntests/basic/tests.py:150|     def test_queryset_delete_removes_all_items_in_that_queryset(self):"
+  },
+  {
+   "id": "C27",
+   "kind": "tool_result",
+   "tool": "run_python",
+   "tool_args": {
+    "script": "/tmp/sdsl_work/diff_repos2.py"
+   },
+   "content": "$ python /tmp/sdsl_work/diff_repos2.py \nexit code: 0\n--- stdout ---\n=== diff -rq whole repo ===\nFiles /tmp/sdsl_work/buggy_repo/django/db/models/base.py and /testbed/django/db/models/base.py differ\n\n=== diff -u base.py ===\n--- /tmp/sdsl_work/buggy_repo/django/db/models/base.py\t2026-08-13 01:06:11.000000000 +0000\n+++ /testbed/django/db/models/base.py\t2026-12-13 15:30:32.539466227 +0000\n@@ -847,12 +847,15 @@\n         if not pk_set and (force_update or update_fields):\n             raise ValueError(\"Cannot force an update in save() with no primary key.\")\n         updated = False\n-        # Skip an UPDATE when adding an instance and primary key has a default.\n+        # Skip an UPDATE when adding an instance and primary key has a default,\n+        # but only if an explicit pk value was not provided.\n         if (\n             not force_insert and\n             self._state.adding and\n             self._meta.pk.default and\n-            self._meta.pk.default is not NOT_PROVIDED\n+            self._meta.pk.default is not NOT_PROVIDED and\n+            # Don't force insert if an explicit pk value was provided\n+            getattr(self, self._meta.pk.attname) is None\n         ):\n             force_insert = True\n         # If possible, try an UPDATE. If that doesn't update anything, do an INSERT.\n\n\n--- stderr ---\n"
+  }
+ ],
+ "ended_by": "report",
+ "rounds": 20,
+ "error": null,
+ "prompt_version": "desa-patch-analysis-v1"
+}

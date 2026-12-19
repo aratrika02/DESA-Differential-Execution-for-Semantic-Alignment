@@ -1,0 +1,227 @@
+{
+  "instance_id": "django__django-12663",
+  "evidence": [
+    {
+      "id": "E1",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/models/lookups.py",
+      "start_line": 70,
+      "end_line": 75,
+      "content": "    def get_prep_lookup(self):\n        if hasattr(self.rhs, 'resolve_expression'):\n            return self.rhs\n        if self.prepare_rhs and hasattr(self.lhs.output_field, 'get_prep_value'):\n            return self.lhs.output_field.get_prep_value(self.rhs)\n        return self.rhs",
+      "note": "Lookup.get_prep_lookup: when rhs has no resolve_expression, the rhs is passed straight to self.lhs.output_field.get_prep_value(). This is the frame in the issue traceback that converts the SimpleLazyObject via the lhs output field (User.id IntegerField) and raises TypeError.",
+      "round": 5
+    },
+    {
+      "id": "E2",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/models/sql/query.py",
+      "start_line": 1264,
+      "end_line": 1275,
+      "content": "        pre_joins = self.alias_refcount.copy()\n        value = self.resolve_lookup_value(value, can_reuse, allow_joins)\n        used_joins = {k for k, v in self.alias_refcount.items() if v > pre_joins.get(k, 0)}\n\n        if check_filterable:\n            self.check_filterable(value)\n\n        clause = self.where_class()\n        if reffed_expression:\n            condition = self.build_lookup(lookups, reffed_expression, value)\n            clause.add(condition, AND)\n            return clause, []",
+      "note": "Query.build_filter: value is resolved via resolve_lookup_value (which leaves a SimpleLazyObject untouched since it has no resolve_expression), then build_lookup(lookups, reffed_expression, value) constructs the Lookup with the lazy object as rhs -> get_prep_lookup -> int() failure.",
+      "round": 5
+    },
+    {
+      "id": "E3",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/models/sql/query.py",
+      "start_line": 1062,
+      "end_line": 1074,
+      "content": "    def resolve_lookup_value(self, value, can_reuse, allow_joins):\n        if hasattr(value, 'resolve_expression'):\n            value = value.resolve_expression(\n                self, reuse=can_reuse, allow_joins=allow_joins,\n            )\n        elif isinstance(value, (list, tuple)):\n            # The items of the iterable may be expressions and therefore need\n            # to be resolved independently.\n            return type(value)(\n                self.resolve_lookup_value(sub_value, can_reuse, allow_joins)\n                for sub_value in value\n            )\n        return value",
+      "note": "Query.resolve_lookup_value only resolves expressions and recurses into list/tuple; a SimpleLazyObject (no resolve_expression, not a list/tuple) is returned unchanged, so the lazy wrapper reaches the Lookup instead of the wrapped User instance.",
+      "round": 5
+    },
+    {
+      "id": "E4",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/models/expressions.py",
+      "start_line": 1013,
+      "end_line": 1065,
+      "content": "class Subquery(Expression):\n    \"\"\"\n    An explicit subquery. It may contain OuterRef() references to the outer\n    query which will be resolved when it is applied to that query.\n    \"\"\"\n    template = '(%(subquery)s)'\n    contains_aggregate = False\n\n    def __init__(self, queryset, output_field=None, **extra):\n        self.query = queryset.query\n        self.extra = extra\n        super().__init__(output_field)\n\n    def __getstate__(self):\n        state = super().__getstate__()\n        state.pop('_constructor_args', None)\n        return state\n\n    def get_source_expressions(self):\n        return [self.query]\n\n    def set_source_expressions(self, exprs):\n        self.query = exprs[0]\n\n    def _resolve_output_field(self):\n        return self.query.output_field\n\n    def copy(self):\n        clone = super().copy()\n        clone.query = clone.query.clone()\n        return clone\n\n    @property\n    def external_aliases(self):\n        return self.query.external_aliases\n\n    def as_sql(self, compiler, connection, template=None, **extra_context):\n        connection.ops.check_expression_support(self)\n        template_params = {**self.extra, **extra_context}\n        subquery_sql, sql_params = self.query.as_sql(compiler, connection)\n        template_params['subquery'] = subquery_sql[1:-1]\n\n        template = template or template_params.get('template', self.template)\n        sql = template % template_params\n        return sql, sql_params\n\n    def get_group_by_cols(self, alias=None):\n        if alias:\n            return [Ref(alias, self)]\n        external_cols = self.query.get_external_cols()\n        if any(col.possibly_multivalued for col in external_cols):\n            return [self]\n        return external_cols",
+      "note": "Subquery expression: its output_field is derived from the inner query's select (via _resolve_output_field), which for the nested .values('owner_user') subquery resolves to User.id (IntegerField) rather than the related C.owner field; that integer field is what get_prep_value is called on.",
+      "round": 5
+    },
+    {
+      "id": "E5",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/models/sql/query.py",
+      "start_line": 233,
+      "end_line": 238,
+      "content": "    @property\n    def output_field(self):\n        if len(self.select) == 1:\n            return self.select[0].field\n        elif len(self.annotation_select) == 1:\n            return next(iter(self.annotation_select.values())).output_field",
+      "note": "Query.output_field (added by the referenced commit 3543129822): for a query with a single annotation select it returns that annotation's output_field. This is what Subquery._resolve_output_field now delegates to, so the nested Subquery's output field is derived from the inner annotation rather than from the inner query's select column.",
+      "round": 15
+    },
+    {
+      "id": "E6",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/models/expressions.py",
+      "start_line": 1037,
+      "end_line": 1038,
+      "content": "    def _resolve_output_field(self):\n        return self.query.output_field",
+      "note": "Subquery._resolve_output_field returns self.query.output_field (previously it returned self.query.select[0].field when the inner query had exactly one select column). This is the change that makes the nested subquery's output_field resolve to User.id (AutoField) instead of the related C.owner field.",
+      "round": 15
+    },
+    {
+      "id": "E7",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/models/fields/__init__.py",
+      "start_line": 803,
+      "end_line": 807,
+      "content": "    def get_prep_value(self, value):\n        \"\"\"Perform preliminary non-db specific value checks and conversions.\"\"\"\n        if isinstance(value, Promise):\n            value = value._proxy____cast()\n        return value",
+      "note": "Field.get_prep_value only unwraps lazy Promise objects (value._proxy____cast()); SimpleLazyObject is not a Promise, so it is returned unchanged and later int() conversion in IntegerField/AutoField.get_prep_value fails.",
+      "round": 15
+    },
+    {
+      "id": "E8",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/models/fields/related.py",
+      "start_line": 972,
+      "end_line": 973,
+      "content": "    def get_prep_value(self, value):\n        return self.target_field.get_prep_value(value)",
+      "note": "ForeignKey.get_prep_value delegates to self.target_field.get_prep_value(value) \u2014 the path that would be taken if the lhs output_field were the related C.owner ForeignKey rather than User.id.",
+      "round": 15
+    },
+    {
+      "id": "E9",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C38",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/probe2.py"
+      },
+      "content": "inner query select: ()\ninner query annotation_select: {'owner_user': <django.db.models.expressions.Subquery object at 0x2ba044ea4fd0>}\ninner query output_field: <django.db.models.fields.AutoField: id>\nnested Subquery output_field: <django.db.models.fields.AutoField: id>\nC.objects.values('owner') select: (Col(auth_c, auth.C.owner),)\nC.objects.values('owner') output_field: <django.db.models.fields.AutoField: id>\nouter Subquery output_field: <django.db.models.fields.AutoField: id>\nreal user: <User: testuser>\nLAZY -> TypeError: Field 'id' expected a number but got <SimpleLazyObject: <User: testuser>>.\nREAL -> TypeError: Field 'id' expected a number but got <User: testuser>.\nsolve_lookup_type -> [] () <django.db.models.expressions.Subquery object at 0x2ba044ec2240>\nreffed output_field: <django.db.models.fields.AutoField: id>\nresolve_lookup_value(lazy) -> <SimpleLazyObject: <User: testuser>> <class 'django.utils.functional.SimpleLazyObject'>\nNON-NESTED LAZY -> TypeError: Field 'id' expected a number but got <SimpleLazyObject: <User: testuser>>.\nPLAIN FK LAZY -> no exception; sql: SELECT \"auth_c\".\"id\", \"auth_c\".\"owner_id\" FROM \"auth_c\" WHERE \"auth_c\".\"owner_id\" = 1",
+      "note": "Real Django code on the issue's path (models A/B/C, nested Subquery annotation, SimpleLazyObject). Shows: (a) the nested Subquery's output_field resolves to AutoField(id), not the related C.owner ForeignKey; (b) the filter fails with a plain User instance too, so the failure is not specific to SimpleLazyObject; (c) resolve_lookup_value passes the SimpleLazyObject through unchanged; (d) a plain FK filter C.objects.filter(owner=lazy_user) works and produces owner_id = 1, i.e. the established behavior for related lookups with model instances.",
+      "round": 23,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E10",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C18",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/git_probe2.py"
+      },
+      "content": "+    @property\n+    def output_field(self):\n+        if len(self.select) == 1:\n+            return self.select[0].field\n+        elif len(self.annotation_select) == 1:\n+            return next(iter(self.annotation_select.values())).output_field\n+\n     @property\n     def has_select_fields(self):\n         return bool(self.select or self.annotation_select_mask or self.extra_select_mask)",
+      "note": "git show of the commit named in the issue (3543129822, \"Refs #27149 -- Moved subquery expression resolving to Query\"): it introduced Query.output_field returning select[0].field (the column's output_field, i.e. the FK's target field) and made Subquery._resolve_output_field delegate to it. This is the change the issue blames for the regression.",
+      "round": 23,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E11",
+      "kind": "tool_result",
+      "role": "specification",
+      "result_id": "C50",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/probe3.py"
+      },
+      "content": "C.owner field: <django.db.models.fields.related.ForeignKey: owner> target_field: <django.db.models.fields.AutoField: id>\nLAZY with output_field=C.owner -> OK; sql: SELECT \"auth_a\".\"id\", (SELECT (SELECT U0.\"owner_id\" FROM \"auth_c\" U0) AS \"owner_user\" FROM \"auth_b\" V0 WHERE V0.\"a_id\" = \"auth_a\".\"id\") AS \"owner_user\" FROM \"auth_a\" WHERE (SELECT (SELECT U0.\"owner_id\" FROM \"auth_c\" U0) AS \"owner_user\" FROM \"auth_b\" V0 WHERE V0.\"a_id\" = \"auth_a\".\"id\") = 1\nREAL with output_field=C.owner -> OK; sql: SELECT \"auth_a\".\"id\", (SELECT (SELECT U0.\"owner_id\" FROM \"auth_c\" U0) AS \"owner_user\" FROM \"auth_b\" V0 WHERE V0.\"a_id\" = \"auth_a\".\"id\") AS \"owner_user\" FROM \"auth_a\" WHERE (SELECT (SELECT U0.\"owner_id\" FROM \"auth_c\" U0) AS \"owner_user\" FROM \"auth_b\" V0 WHERE V0.\"a_id\" = \"auth_a\".\"id\") = 1\nplain FK solve_lookup_type -> [] ['owner'] False",
+      "note": "Real Django code: when the outer Subquery is given output_field=C.owner (the related ForeignKey), the exact same filter with the SimpleLazyObject succeeds and compiles to ... = 1, i.e. the lazy user is normalized to its pk. This shows the failure is caused by the lhs output_field being the FK's target AutoField(id) instead of the related field, and that the expected behavior is a working query with the lazy object resolved to the user's pk.",
+      "round": 25,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E12",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/models/fields/related_lookups.py",
+      "start_line": 102,
+      "end_line": 117,
+      "content": "class RelatedLookupMixin:\n    def get_prep_lookup(self):\n        if not isinstance(self.lhs, MultiColSource) and not hasattr(self.rhs, 'resolve_expression'):\n            # If we get here, we are dealing with single-column relations.\n            self.rhs = get_normalized_value(self.rhs, self.lhs)[0]\n            # We need to run the related field's get_prep_value(). Consider case\n            # ForeignKey to IntegerField given value 'abc'. The ForeignKey itself\n            # doesn't have validation for non-integers, so we must run validation\n            # using the target field.\n            if self.prepare_rhs and hasattr(self.lhs.output_field, 'get_path_info'):\n                # Get the target field. We can safely assume there is only one\n                # as we don't get to the direct value branch otherwise.\n                target_field = self.lhs.output_field.get_path_info()[-1].target_fields[-1]\n                self.rhs = target_field.get_prep_value(self.rhs)\n\n        return super().get_prep_lookup()",
+      "note": "RelatedLookupMixin.get_prep_lookup: for related lookups the rhs model instance is normalized via get_normalized_value() (which reads the instance's pk/attname) and then the target field's get_prep_value is applied. This is the established behavior that a related-field lookup accepts a model instance (including a lazy proxy of one) and converts it to its pk; the subquery-annotation lookup never reaches this path because its lhs output_field is a plain AutoField.",
+      "round": 25
+    },
+    {
+      "id": "E13",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/models/fields/related_lookups.py",
+      "start_line": 26,
+      "end_line": 43,
+      "content": "def get_normalized_value(value, lhs):\n    from django.db.models import Model\n    if isinstance(value, Model):\n        value_list = []\n        sources = lhs.output_field.get_path_info()[-1].target_fields\n        for source in sources:\n            while not isinstance(value, source.model) and source.remote_field:\n                source = source.remote_field.model._meta.get_field(source.remote_field.field_name)\n            try:\n                value_list.append(getattr(value, source.attname))\n            except AttributeError:\n                # A case like Restaurant.objects.filter(place=restaurant_instance),\n                # where place is a OneToOneField and the primary key of Restaurant.\n                return (value.pk,)\n        return tuple(value_list)\n    if not isinstance(value, tuple):\n        return (value,)\n    return value",
+      "note": "get_normalized_value: if the value is a Model instance it is converted to its pk/attname values; otherwise it is returned as-is. A SimpleLazyObject wrapping a User is not an instance of Model (isinstance check fails), so this normalization would not unwrap it either \u2014 relevant to what a correct fix must handle.",
+      "round": 25
+    },
+    {
+      "id": "E14",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/models/fields/related.py",
+      "start_line": 1013,
+      "end_line": 1020,
+      "content": "    def get_col(self, alias, output_field=None):\n        if output_field is None:\n            output_field = self.target_field\n            while isinstance(output_field, ForeignKey):\n                output_field = output_field.target_field\n                if output_field is self:\n                    raise ValueError('Cannot resolve output_field.')\n        return super().get_col(alias, output_field)",
+      "note": "ForeignKey.get_col: a related field's column is created with output_field = the FK's target field (AutoField id), which is why Query.output_field / Subquery._resolve_output_field yields AutoField(id) for a subquery selecting a FK column.",
+      "round": 25
+    },
+    {
+      "id": "E15",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/models/expressions.py",
+      "start_line": 264,
+      "end_line": 271,
+      "content": "    @cached_property\n    def output_field(self):\n        \"\"\"Return the output type of this expressions.\"\"\"\n        output_field = self._resolve_output_field()\n        if output_field is None:\n            self._output_field_resolved_to_none = True\n            raise FieldError('Cannot resolve expression type, unknown output_field')\n        return output_field",
+      "note": "Expression.output_field is a cached_property that calls _resolve_output_field(); Subquery overrides _resolve_output_field to return self.query.output_field, so the subquery's output field is whatever Query.output_field reports (AutoField id here).",
+      "round": 25
+    },
+    {
+      "id": "E16",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/models/sql/query.py",
+      "start_line": 1163,
+      "end_line": 1179,
+      "content": "        lookup = lookup_class(lhs, rhs)\n        # Interpret '__exact=None' as the sql 'is NULL'; otherwise, reject all\n        # uses of None as a query value unless the lookup supports it.\n        if lookup.rhs is None and not lookup.can_use_none_as_rhs:\n            if lookup_name not in ('exact', 'iexact'):\n                raise ValueError(\"Cannot use None as a query value\")\n            return lhs.get_lookup('isnull')(lhs, True)\n\n        # For Oracle '' is equivalent to null. The check must be done at this\n        # stage because join promotion can't be done in the compiler. Using\n        # DEFAULT_DB_ALIAS isn't nice but it's the best that can be done here.\n        # A similar thing is done in is_nullable(), too.\n        if (connections[DEFAULT_DB_ALIAS].features.interprets_empty_strings_as_nulls and\n                lookup_name == 'exact' and lookup.rhs == ''):\n            return lhs.get_lookup('isnull')(lhs, True)\n\n        return lookup",
+      "note": "Query.build_lookup constructs lookup_class(lhs, rhs) \u2014 the Lookup.__init__ that calls get_prep_lookup() and raises the TypeError; the lhs here is the annotation's Subquery expression whose output_field is AutoField(id).",
+      "round": 25
+    },
+    {
+      "id": "E17",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/models/lookups.py",
+      "start_line": 22,
+      "end_line": 24,
+      "content": "    def __init__(self, lhs, rhs):\n        self.lhs, self.rhs = lhs, rhs\n        self.rhs = self.get_prep_lookup()",
+      "note": "Lookup.__init__ calls self.get_prep_lookup() eagerly at construction time, so the TypeError is raised while building the filter clause (matching the issue traceback), not at SQL compilation.",
+      "round": 25
+    },
+    {
+      "id": "E18",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C4",
+      "tool": "get_source",
+      "tool_args": {
+        "file": "/tmp/repro/reproduce.py",
+        "start": 1,
+        "end": 200
+      },
+      "content": "/tmp/repro/reproduce.py:48| owner_user = (\n/tmp/repro/reproduce.py:49|     B.objects.filter(a=OuterRef(\"pk\"))\n/tmp/repro/reproduce.py:50|     .annotate(owner_user=Subquery(C.objects.values(\"owner\")))\n/tmp/repro/reproduce.py:51|     .values(\"owner_user\")\n/tmp/repro/reproduce.py:52| )\n/tmp/repro/reproduce.py:53| user = SimpleLazyObject(lambda: User.objects.create_user(\"testuser\"))\n/tmp/repro/reproduce.py:54| \n/tmp/repro/reproduce.py:55| try:\n/tmp/repro/reproduce.py:56|     A.objects.annotate(owner_user=Subquery(owner_user)).filter(owner_user=user)\n/tmp/repro/reproduce.py:57| except TypeError as exc:\n/tmp/repro/reproduce.py:58|     print(\"TypeError raised: %s\" % exc)\n/tmp/repro/reproduce.py:59|     print(\"BUG_REPRODUCED\")",
+      "note": "The reproduction script's core: nested subquery annotation plus filter against a SimpleLazyObject-wrapped User, catching TypeError. It runs the real Django path (migrate, real models, real QuerySet.filter).",
+      "round": 25
+    },
+    {
+      "id": "E19",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/expressions/tests.py",
+      "start_line": 513,
+      "end_line": 520,
+      "content": "    def test_in_subquery(self):\n        # This is a contrived test (and you really wouldn't write this query),\n        # but it is a succinct way to test the __in=Subquery() construct.\n        small_companies = Company.objects.filter(num_employees__lt=200).values('pk')\n        subquery_test = Company.objects.filter(pk__in=Subquery(small_companies))\n        self.assertCountEqual(subquery_test, [self.foobar_ltd, self.gmbh])\n        subquery_test2 = Company.objects.filter(pk=Subquery(small_companies.filter(num_employees=3)))\n        self.assertCountEqual(subquery_test2, [self.foobar_ltd])",
+      "note": "Existing tests that exercise Subquery in filters (test_in_subquery: pk__in=Subquery(...) and pk=Subquery(...)). They show the established expectation that a Subquery expression can be used on the rhs of a lookup and be compared against a column; they do not cover a model instance / lazy object as the rhs of an annotation-subquery lookup.",
+      "round": 25
+    }
+  ]
+}

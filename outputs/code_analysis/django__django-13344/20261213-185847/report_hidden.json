@@ -1,0 +1,55 @@
+{
+  "instance_id": "django__django-13344",
+  "report": {
+    "observed": "The issue reproduces on this unpatched tree (Django 3.2, asgiref 3.4.1, Python 3.6.13) by driving a real django.core.handlers.asgi.ASGIHandler with a hand-built ASGI scope (E7, C17). With MIDDLEWARE = [DummyMiddleware (a MiddlewareMixin subclass), SecurityMiddleware] the first middleware's process_response() received ('Dummy', 'ASGIRequest', 'coroutine'); with [DummyMiddleware, CommonMiddleware] it received a real HttpResponse; with [DummyMiddleware, AsyncOnlyMiddleware] the mixin got a coroutine and the async middleware further down got HttpResponse; with [DummyMiddleware] alone, and with sync-only/async-only middleware first, the mixin got HttpResponse. Adding CommonMiddleware after SecurityMiddleware ([Dummy, Security, Common]) still produced a coroutine. process_request() still received the ASGIRequest normally in the failing case (E7).\n\nThe chain diagnosis (E8, C19) shows why: load_middleware(is_async=True) sets async_capable=True and handler_is_async=True for every middleware in these stacks, so every MiddlewareMixin is built in async mode. But whether the *instance* is treated as an async callable depends on MiddlewareMixin._async_check() having set self._is_coroutine (E1). With CommonMiddleware next, _is_coroutine=True and asyncio.iscoroutinefunction(instance)=True, so convert_exception_to_response (E4) uses its async inner() and awaits the middleware. With SecurityMiddleware next, _is_coroutine=False and iscoroutinefunction(instance)=False, so convert_exception_to_response wraps it in the *sync* inner(), whose returned coroutine is never awaited; the coroutine object therefore propagates outward as the \"response\".\n\nSecurityMiddleware.__init__ (E9) overrides MiddlewareMixin.__init__ and never calls self._async_check() (it only calls _get_response_none_deprecation and assigns self.get_response) \u2014 this is the immediate cause. The same omission exists in UpdateCacheMiddleware.__init__ (cache.py:66-73), FetchFromCacheMiddleware.__init__ (130-135) and CacheMiddleware.__init__ (175-203) (E11), while SessionMiddleware.__init__ does call _async_check() (E10) and RedirectFallbackMiddleware delegates via super().__init__ (C30). ASGIHandler.__init__ always calls load_middleware(is_async=True) and __call__ uses the returned object as a real HttpResponse (response._handler_class, isinstance(response, FileResponse), send_response) (E6).\n\nConsequence (E15, C41): a django-cors-headers-shaped process_response doing response['Access-Control-Allow-Origin'] = '*' raised TypeError: 'coroutine' object does not support item assignment when SecurityMiddleware was next, and worked when CommonMiddleware was next; a recording outer middleware showed it received literally the coroutine object from MiddlewareMixin.__acall__.\n\nDocumented expectations: docs/topics/http/middleware.txt states __call__ must call get_response(request) and then process_response(request, response) and return the response (E12), that all bundled middleware support sync and async requests (E12), and that async support was added to MiddlewareMixin in 3.1 (E13). adapt_method_mode's contract (E3) and the existing async MiddlewareMixin test (E5, which requires process_response to receive a response object it can set attributes on, thread-sensitively) are the behaviours to keep. tests/handlers/tests.py shows Django already treats an un-awaited coroutine where an HttpResponse is expected as an error (ValueError \"returned an unawaited coroutine instead\") (E14).",
+    "hypotheses": [
+      {
+        "statement": "Root cause: middlewares that override MiddlewareMixin.__init__ without calling self._async_check() (SecurityMiddleware, and likewise UpdateCacheMiddleware/FetchFromCacheMiddleware/CacheMiddleware) are not marked as coroutine functions. Under an ASGI handler the surrounding convert_exception_to_response therefore wraps them in the sync inner(), which returns the un-awaited coroutine from __acall__; the outer middleware's process_response() receives that coroutine instead of an HttpResponse.",
+        "supporting": [
+          "E1",
+          "E2",
+          "E4",
+          "E8",
+          "E9",
+          "E11",
+          "E7",
+          "E15"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The behaviour only appears when the offending built-in middleware sits directly (or anywhere) inside the chain of a MiddlewareMixin middleware under the async handler; the innermost mixin that gets the async get_response_async is correctly marked and awaited, which is why the outermost one is the one that breaks and why putting the dummy middleware later in MIDDLEWARE makes it see a real HttpResponse.",
+        "supporting": [
+          "E7",
+          "E8",
+          "E2"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The problem is not caused by the user's middleware or by load_middleware's async_capable decision itself: load_middleware correctly builds an async chain, and mixins that do run _async_check (CommonMiddleware, SessionMiddleware) behave correctly. The mismatch is between the class-level async_capable=True flag and the instance-level _is_coroutine marker.",
+        "supporting": [
+          "E8",
+          "E10",
+          "E7",
+          "E1",
+          "E2"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "A correct fix must keep: process_response()/process_request() called thread-sensitively in the base thread for mixins (E5), the documented __call__ ordering and returning the real response (E12), all bundled middleware remaining usable in both sync and async mode (E12), and the existing sync-path behaviour of the handler (E3, E14).",
+        "supporting": [
+          "E5",
+          "E12",
+          "E13",
+          "E3",
+          "E14"
+        ],
+        "contradicting": []
+      }
+    ],
+    "unclear": "Whether the intended fix belongs in MiddlewareMixin (e.g. making the async decision independent of _async_check, or having __call__/__acall__ await properly) or in each __init__ that forgets _async_check (SecurityMiddleware/cache middlewares) could not be settled from the code alone; I did not attempt or propose a fix. I also did not confirm behaviour under a real uvicorn server (only the real ASGIHandler in-process), and did not run the project's test suite, so I cannot say whether any existing test currently covers the failing combination (none of the tests I read stack a MiddlewareMixin middleware directly in front of SecurityMiddleware on the async path). The coroutine in E15 was never awaited, so a real deployment would additionally see 'coroutine was never awaited' warnings and the outer middleware's changes (e.g. CORS headers) silently lost rather than a hard error, depending on the middleware's own error handling; that exact end-to-end effect under uvicorn was not verified."
+  },
+  "note": "agent's own conclusions; not for the spec writer"
+}

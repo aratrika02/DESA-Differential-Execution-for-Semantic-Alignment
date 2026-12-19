@@ -1,0 +1,327 @@
+{
+  "instance_id": "django__django-10973",
+  "evidence": [
+    {
+      "id": "E1",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/backends/postgresql/client.py",
+      "start_line": 37,
+      "end_line": 68,
+      "content": "        temp_pgpass = None\n        sigint_handler = signal.getsignal(signal.SIGINT)\n        try:\n            if passwd:\n                # Create temporary .pgpass file.\n                temp_pgpass = NamedTemporaryFile(mode='w+')\n                try:\n                    print(\n                        _escape_pgpass(host) or '*',\n                        str(port) or '*',\n                        _escape_pgpass(dbname) or '*',\n                        _escape_pgpass(user) or '*',\n                        _escape_pgpass(passwd),\n                        file=temp_pgpass,\n                        sep=':',\n                        flush=True,\n                    )\n                    os.environ['PGPASSFILE'] = temp_pgpass.name\n                except UnicodeEncodeError:\n                    # If the current locale can't encode the data, let the\n                    # user input the password manually.\n                    pass\n            # Allow SIGINT to pass to psql to abort queries.\n            signal.signal(signal.SIGINT, signal.SIG_IGN)\n            subprocess.check_call(args)\n        finally:\n            # Restore the original SIGINT handler.\n            signal.signal(signal.SIGINT, sigint_handler)\n            if temp_pgpass:\n                temp_pgpass.close()\n                if 'PGPASSFILE' in os.environ:  # unit tests need cleanup\n                    del os.environ['PGPASSFILE']",
+      "note": "The failing code path: runshell_db writes a temporary .pgpass file, mutates the global os.environ['PGPASSFILE'], and launches psql with subprocess.check_call(args) with NO env argument. There is no subprocess.run() call and no PGPASSWORD anywhere, which is exactly what the issue asks to change.",
+      "round": 5
+    },
+    {
+      "id": "E2",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/backends/postgresql/client.py",
+      "start_line": 9,
+      "end_line": 13,
+      "content": "def _escape_pgpass(txt):\n    \"\"\"\n    Escape a fragment of a PostgreSQL .pgpass file.\n    \"\"\"\n    return txt.replace('\\\\', '\\\\\\\\').replace(':', '\\\\:')",
+      "note": "_escape_pgpass exists only to escape ':' and '\\\\' for the .pgpass file format. It is used solely by the temp-pgpass code path (lines 45-49); if the password were passed via PGPASSWORD env instead, this helper would have no remaining caller.",
+      "round": 5
+    },
+    {
+      "id": "E3",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/backends/postgresql/client.py",
+      "start_line": 20,
+      "end_line": 35,
+      "content": "    def runshell_db(cls, conn_params):\n        args = [cls.executable_name]\n\n        host = conn_params.get('host', '')\n        port = conn_params.get('port', '')\n        dbname = conn_params.get('database', '')\n        user = conn_params.get('user', '')\n        passwd = conn_params.get('password', '')\n\n        if user:\n            args += ['-U', user]\n        if host:\n            args += ['-h', host]\n        if port:\n            args += ['-p', str(port)]\n        args += [dbname]",
+      "note": "The psql command line built from conn_params: -U user, -h host, -p port, then dbname, each only when truthy. This argument construction is behavior that must be preserved (tests assert the exact list).",
+      "round": 5
+    },
+    {
+      "id": "E4",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C9",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/repro/reproduce.py"
+      },
+      "content": "subprocess.run calls: []\nsubprocess.check_call calls: [((['psql', '-U', 'someuser', '-h', 'somehost', '-p', '444', 'dbname'],), {})]\nPGPASSFILE set in os.environ during the subprocess call: [True]\nsubprocess.run() was never used by DatabaseClient.runshell_db(); it called subprocess.check_call() instead, so no custom environment with PGPASSWORD could be passed to psql.\nBUG_REPRODUCED",
+      "note": "Running the real DatabaseClient.runshell_db with subprocess.run and subprocess.check_call mocked: zero subprocess.run calls, one check_call with no kwargs (so no env), and PGPASSFILE present in os.environ during the call. Confirms the reported behavior at runtime.",
+      "round": 5,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E5",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/dbshell/test_postgresql.py",
+      "start_line": 11,
+      "end_line": 30,
+      "content": "    def _run_it(self, dbinfo):\n        \"\"\"\n        That function invokes the runshell command, while mocking\n        subprocess.call. It returns a 2-tuple with:\n        - The command line list\n        - The content of the file pointed by environment PGPASSFILE, or None.\n        \"\"\"\n        def _mock_subprocess_call(*args):\n            self.subprocess_args = list(*args)\n            if 'PGPASSFILE' in os.environ:\n                with open(os.environ['PGPASSFILE']) as f:\n                    self.pgpass = f.read().strip()  # ignore line endings\n            else:\n                self.pgpass = None\n            return 0\n        self.subprocess_args = None\n        self.pgpass = None\n        with mock.patch('subprocess.call', new=_mock_subprocess_call):\n            DatabaseClient.runshell_db(dbinfo)\n        return self.subprocess_args, self.pgpass",
+      "note": "Existing test helper _run_it mocks subprocess.call (note: not check_call, so the mock is already stale relative to the implementation) and reads the .pgpass file via os.environ['PGPASSFILE'], returning (command line, pgpass content). This encodes the current .pgpass-based contract; a fix using PGPASSWORD would need this helper updated. Likely contains the buggy expectation.",
+      "round": 5
+    },
+    {
+      "id": "E6",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/dbshell/test_postgresql.py",
+      "start_line": 32,
+      "end_line": 102,
+      "content": "    def test_basic(self):\n        self.assertEqual(\n            self._run_it({\n                'database': 'dbname',\n                'user': 'someuser',\n                'password': 'somepassword',\n                'host': 'somehost',\n                'port': '444',\n            }), (\n                ['psql', '-U', 'someuser', '-h', 'somehost', '-p', '444', 'dbname'],\n                'somehost:444:dbname:someuser:somepassword',\n            )\n        )\n\n    def test_nopass(self):\n        self.assertEqual(\n            self._run_it({\n                'database': 'dbname',\n                'user': 'someuser',\n                'host': 'somehost',\n                'port': '444',\n            }), (\n                ['psql', '-U', 'someuser', '-h', 'somehost', '-p', '444', 'dbname'],\n                None,\n            )\n        )\n\n    def test_column(self):\n        self.assertEqual(\n            self._run_it({\n                'database': 'dbname',\n                'user': 'some:user',\n                'password': 'some:password',\n                'host': '::1',\n                'port': '444',\n            }), (\n                ['psql', '-U', 'some:user', '-h', '::1', '-p', '444', 'dbname'],\n                '\\\\:\\\\:1:444:dbname:some\\\\:user:some\\\\:password',\n            )\n        )\n\n    def test_escape_characters(self):\n        self.assertEqual(\n            self._run_it({\n                'database': 'dbname',\n                'user': 'some\\\\user',\n                'password': 'some\\\\password',\n                'host': 'somehost',\n                'port': '444',\n            }), (\n                ['psql', '-U', 'some\\\\user', '-h', 'somehost', '-p', '444', 'dbname'],\n                'somehost:444:dbname:some\\\\\\\\user:some\\\\\\\\password',\n            )\n        )\n\n    def test_accent(self):\n        username = 'r\u00f4le'\n        password = 's\u00e9same'\n        pgpass_string = 'somehost:444:dbname:%s:%s' % (username, password)\n        self.assertEqual(\n            self._run_it({\n                'database': 'dbname',\n                'user': username,\n                'password': password,\n                'host': 'somehost',\n                'port': '444',\n            }), (\n                ['psql', '-U', username, '-h', 'somehost', '-p', '444', 'dbname'],\n                pgpass_string,\n            )\n        )",
+      "note": "Tests asserting the exact psql argv for basic/nopass/colon/backslash/accent cases, plus the expected .pgpass line content with escaping. The argv expectations (['psql','-U','someuser','-h','somehost','-p','444','dbname']) are behavior a fix must keep; the .pgpass content expectations are the behavior the issue wants replaced.",
+      "round": 5
+    },
+    {
+      "id": "E7",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/dbshell/test_postgresql.py",
+      "start_line": 104,
+      "end_line": 116,
+      "content": "    def test_sigint_handler(self):\n        \"\"\"SIGINT is ignored in Python and passed to psql to abort quries.\"\"\"\n        def _mock_subprocess_call(*args):\n            handler = signal.getsignal(signal.SIGINT)\n            self.assertEqual(handler, signal.SIG_IGN)\n\n        sigint_handler = signal.getsignal(signal.SIGINT)\n        # The default handler isn't SIG_IGN.\n        self.assertNotEqual(sigint_handler, signal.SIG_IGN)\n        with mock.patch('subprocess.check_call', new=_mock_subprocess_call):\n            DatabaseClient.runshell_db({})\n        # dbshell restores the original handler.\n        self.assertEqual(sigint_handler, signal.getsignal(signal.SIGINT))",
+      "note": "test_sigint_handler: asserts SIGINT is SIG_IGN inside the subprocess call and restored afterwards. This is established behavior a fix must keep (it mocks subprocess.check_call, matching the current implementation).",
+      "round": 5
+    },
+    {
+      "id": "E8",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/core/management/commands/dbshell.py",
+      "start_line": 19,
+      "end_line": 31,
+      "content": "    def handle(self, **options):\n        connection = connections[options['database']]\n        try:\n            connection.client.runshell()\n        except OSError:\n            # Note that we're assuming OSError means that the client program\n            # isn't installed. There's a possibility OSError would be raised\n            # for some other reason, in which case this error message would be\n            # inaccurate. Still, this message catches the common case.\n            raise CommandError(\n                'You appear not to have the %r program installed or on your path.' %\n                connection.client.executable_name\n            )",
+      "note": "The only caller of runshell(): the dbshell management command calls connection.client.runshell() and catches OSError to report a missing client program. So runshell_db's behavior is user-facing via `manage.py dbshell`.",
+      "round": 5
+    },
+    {
+      "id": "E9",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C20",
+      "tool": "run_python",
+      "tool_args": {
+        "args": [
+          "dbshell",
+          "-v",
+          "2"
+        ],
+        "script": "tests/runtests.py"
+      },
+      "content": "test_accent (dbshell.test_postgresql.PostgreSqlDbshellCommandTestCase) ... FAIL\ntest_basic (dbshell.test_postgresql.PostgreSqlDbshellCommandTestCase) ... ok\ntest_column (dbshell.test_postgresql.PostgreSqlDbshellCommandTestCase) ... ok\ntest_escape_characters (dbshell.test_postgresql.PostgreSqlDbshellCommandTestCase) ... ok\ntest_nopass (dbshell.test_postgresql.PostgreSqlDbshellCommandTestCase) ... ok\ntest_sigint_handler (dbshell.test_postgresql.PostgreSqlDbshellCommandTestCase)\nSIGINT is ignored in Python and passed to psql to abort quries. ... ok",
+      "note": "Running the repo's own dbshell test suite (tests/runtests.py dbshell) on the unpatched checkout: 5 of 6 postgres tests pass, test_accent FAILS. The failure is AssertionError: expected pgpass content 'somehost:444:dbname:r\\xf4le:s\\xe9same' but got None -- i.e. the UnicodeEncodeError branch was taken and no PGPASSFILE was written. This is a pre-existing failure in the current .pgpass implementation, independent of the issue, and shows the current approach is locale-fragile.",
+      "round": 10,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E10",
+      "kind": "code",
+      "role": "specification",
+      "file": "docs/ref/django-admin.txt",
+      "start_line": 202,
+      "end_line": 219,
+      "content": "``dbshell``\n-----------\n\n.. django-admin:: dbshell\n\nRuns the command-line client for the database engine specified in your\n:setting:`ENGINE <DATABASE-ENGINE>` setting, with the connection parameters\nspecified in your :setting:`USER`, :setting:`PASSWORD`, etc., settings.\n\n* For PostgreSQL, this runs the ``psql`` command-line client.\n* For MySQL, this runs the ``mysql`` command-line client.\n* For SQLite, this runs the ``sqlite3`` command-line client.\n* For Oracle, this runs the ``sqlplus`` command-line client.\n\nThis command assumes the programs are on your ``PATH`` so that a simple call to\nthe program name (``psql``, ``mysql``, ``sqlite3``, ``sqlplus``) will find the\nprogram in the right place. There's no way to specify the location of the\nprogram manually.",
+      "note": "Documented contract of the dbshell command: runs the engine's command-line client with the connection parameters from USER, PASSWORD, etc. settings; for PostgreSQL it runs psql, assumed to be on PATH. This is the user-facing behavior a fix must keep (password from settings must reach psql).",
+      "round": 10
+    },
+    {
+      "id": "E11",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/backends/postgresql/base.py",
+      "start_line": 162,
+      "end_line": 175,
+      "content": "        conn_params = {\n            'database': settings_dict['NAME'] or 'postgres',\n            **settings_dict['OPTIONS'],\n        }\n        conn_params.pop('isolation_level', None)\n        if settings_dict['USER']:\n            conn_params['user'] = settings_dict['USER']\n        if settings_dict['PASSWORD']:\n            conn_params['password'] = settings_dict['PASSWORD']\n        if settings_dict['HOST']:\n            conn_params['host'] = settings_dict['HOST']\n        if settings_dict['PORT']:\n            conn_params['port'] = settings_dict['PORT']\n        return conn_params",
+      "note": "get_connection_params builds the conn_params dict consumed by runshell_db: 'database' (defaulting to 'postgres'), plus 'user', 'password', 'host', 'port' only when set in settings, plus OPTIONS. This defines the exact keys runshell_db reads and where the password comes from.",
+      "round": 10
+    },
+    {
+      "id": "E12",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C26",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/check_locale.py"
+      },
+      "content": "preferred encoding: ANSI_X3.4-1968\nstdout encoding: ANSI_X3.4-1968\nfs encoding: ascii\nLANG: None LC_ALL: None\nUnicodeEncodeError raised -> password would NOT be written: 'ascii' codec can't encode character '\\xf4' in position 1: ordinal not in range(128)",
+      "note": "Explains the test_accent failure: this environment has an ASCII locale, so writing a non-ASCII password into the NamedTemporaryFile raises UnicodeEncodeError, which runshell_db swallows (lines 55-58), leaving PGPASSFILE unset and the password unwritten. Demonstrates the reliability weakness the issue cites: the .pgpass approach depends on the process locale, whereas an env var passed to subprocess.run would not.",
+      "round": 13,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E13",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/backends/postgresql/client.py",
+      "start_line": 55,
+      "end_line": 58,
+      "content": "                except UnicodeEncodeError:\n                    # If the current locale can't encode the data, let the\n                    # user input the password manually.\n                    pass",
+      "note": "The UnicodeEncodeError fallback: if the locale can't encode the .pgpass data, the exception is silently swallowed and the user must type the password manually. This is the concrete reliability gap the issue refers to (\"makes it more reliable\").",
+      "round": 13
+    },
+    {
+      "id": "E14",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/backends/postgresql/client.py",
+      "start_line": 70,
+      "end_line": 71,
+      "content": "    def runshell(self):\n        DatabaseClient.runshell_db(self.connection.get_connection_params())",
+      "note": "runshell() is the entry point used by the dbshell command; it passes self.connection.get_connection_params() into runshell_db. Confirms the conn_params contract and that runshell_db is a classmethod reachable both from runshell and directly from tests.",
+      "round": 13
+    },
+    {
+      "id": "E15",
+      "kind": "code",
+      "role": "specification",
+      "file": "docs/releases/1.9.txt",
+      "start_line": 440,
+      "end_line": 442,
+      "content": "* When using the PostgreSQL backend, the :djadmin:`dbshell` command can connect\n  to the database using the password from your settings file (instead of\n  requiring it to be manually entered).",
+      "note": "Release note establishing the long-standing contract: for PostgreSQL, dbshell connects using the password from the settings file instead of requiring manual entry. A fix must keep this (password from settings reaches psql), only changing the mechanism.",
+      "round": 15
+    },
+    {
+      "id": "E16",
+      "kind": "code",
+      "role": "specification",
+      "file": "setup.py",
+      "start_line": 7,
+      "end_line": 8,
+      "content": "CURRENT_PYTHON = sys.version_info[:2]\nREQUIRED_PYTHON = (3, 6)",
+      "note": "REQUIRED_PYTHON = (3, 6) and python_requires='>=3.6' (line 72). Confirms the issue's premise that subprocess.run (Python 3.5+) is available, so using it is not a compatibility concern.",
+      "round": 15
+    },
+    {
+      "id": "E17",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/backends/mysql/client.py",
+      "start_line": 46,
+      "end_line": 48,
+      "content": "    def runshell(self):\n        args = DatabaseClient.settings_to_cmd_args(self.connection.settings_dict)\n        subprocess.check_call(args)",
+      "note": "Established behavior of the sibling backend: mysql's runshell also uses subprocess.check_call(args) with no env, passing the password on the command line. Shows check_call is the repo-wide convention for dbshell clients, so a change to subprocess.run is postgres-specific.",
+      "round": 15
+    },
+    {
+      "id": "E18",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C34",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/side_effects.py"
+      },
+      "content": "before: PGPASSFILE = /home/user/.pgpass\nsubprocess args: (['psql', '-U', 'someuser', '-h', 'somehost', '-p', '444', 'dbname'],)\nsubprocess kwargs: {}\nPGPASSFILE during call: /tmp/tmp9mut2n9y\nPGPASSWORD during call: None\npgpass content: somehost:444:dbname:someuser:somepassword\nafter: PGPASSFILE = None\ntemp pgpass file still exists: False",
+      "note": "Real runshell_db with a pre-existing user PGPASSFILE: it overwrites os.environ['PGPASSFILE'] with the temp file, passes NO kwargs (so no env/PGPASSWORD) to the subprocess, and afterwards deletes PGPASSFILE entirely (after: None) rather than restoring the user's original value. This is the concrete reliability defect: global os.environ mutation that clobbers and then loses the user's own PGPASSFILE, which a subprocess.run(env=...) approach would avoid.",
+      "round": 18,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E19",
+      "kind": "tool_result",
+      "role": "specification",
+      "result_id": "C38",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/mock_call_vs_run.py"
+      },
+      "content": "after check_call, intercepted: 1\nafter run, intercepted: 1",
+      "note": "Demonstrates why the existing test helper works today and would break under a fix: subprocess.check_call delegates to subprocess.call (so mock.patch('subprocess.call') intercepts it, count goes 0->1), but subprocess.run does NOT go through call (count stays 1). So tests/dbshell/test_postgresql.py's _run_it, which mocks subprocess.call, would no longer intercept the psql launch if runshell_db switched to subprocess.run -- the tests must be updated to mock subprocess.run.",
+      "round": 21,
+      "exercises": "simulated_logic",
+      "stands_in_for": "subprocess.check_call / subprocess.run dispatch as used by DatabaseClient.runshell_db and mocked by tests/dbshell/test_postgresql.py::_run_it",
+      "why_not_real": "The real runshell_db path cannot be exercised with the existing test helper under a hypothetical fixed implementation (the repo is unpatched); this isolates the stdlib delegation behavior that the test helper depends on."
+    },
+    {
+      "id": "E20",
+      "kind": "tool_result",
+      "role": "specification",
+      "result_id": "C36",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/check_call_impl.py"
+      },
+      "content": "    retcode = call(*popenargs, **kwargs)\n    if retcode:\n        cmd = kwargs.get(\"args\")\n        if cmd is None:\n            cmd = popenargs[0]\n        raise CalledProcessError(retcode, cmd)\n    return 0",
+      "note": "stdlib source of subprocess.check_call: it calls call(*popenargs, **kwargs) and raises CalledProcessError on non-zero exit. This is the error-propagation behavior runshell_db currently relies on (a failing psql raises CalledProcessError, not OSError, so dbshell's OSError handler does not catch it). A subprocess.run-based fix would need check=True to preserve this.",
+      "round": 21,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E21",
+      "kind": "tool_result",
+      "role": "specification",
+      "result_id": "C40",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/error_propagation.py"
+      },
+      "content": "FailingClient -> CalledProcessError, returncode = 1\nMissingClient -> OSError: FileNotFoundError [Errno 2] No such file or directory: 'this-psql-does-not-exist-xyz': 'this-psql-does-not-exist-xyz'",
+      "note": "Real, unmocked runshell_db error behavior: a psql that exits non-zero raises subprocess.CalledProcessError (returncode 1), while a missing executable raises OSError/FileNotFoundError. The dbshell command only catches OSError, so the CalledProcessError propagates. A subprocess.run-based fix must preserve both: check=True for the non-zero case and the same OSError for a missing binary.",
+      "round": 23,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E22",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/core/management/commands/dbshell.py",
+      "start_line": 21,
+      "end_line": 30,
+      "content": "        try:\n            connection.client.runshell()\n        except OSError:\n            # Note that we're assuming OSError means that the client program\n            # isn't installed. There's a possibility OSError would be raised\n            # for some other reason, in which case this error message would be\n            # inaccurate. Still, this message catches the common case.\n            raise CommandError(\n                'You appear not to have the %r program installed or on your path.' %\n                connection.client.executable_name",
+      "note": "dbshell catches only OSError (missing client program) and converts it to CommandError; it does not catch CalledProcessError. This is the error-handling contract runshell_db must keep.",
+      "round": 23
+    },
+    {
+      "id": "E23",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/dbshell/test_postgresql.py",
+      "start_line": 87,
+      "end_line": 102,
+      "content": "    def test_accent(self):\n        username = 'r\u00f4le'\n        password = 's\u00e9same'\n        pgpass_string = 'somehost:444:dbname:%s:%s' % (username, password)\n        self.assertEqual(\n            self._run_it({\n                'database': 'dbname',\n                'user': username,\n                'password': password,\n                'host': 'somehost',\n                'port': '444',\n            }), (\n                ['psql', '-U', username, '-h', 'somehost', '-p', '444', 'dbname'],\n                pgpass_string,\n            )\n        )",
+      "note": "test_accent: the existing test that exercises a non-ASCII user/password ('r\u00f4le'/'s\u00e9same') and expects the .pgpass line to contain them verbatim. It is the test that currently FAILS in this environment (see E9), so it documents the intended behavior (non-ASCII credentials must reach psql) while its .pgpass-specific expectation is the part the issue wants replaced.",
+      "round": 25
+    },
+    {
+      "id": "E24",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C20",
+      "tool": "run_python",
+      "tool_args": {
+        "args": [
+          "dbshell",
+          "-v",
+          "2"
+        ],
+        "script": "tests/runtests.py"
+      },
+      "content": "AssertionError: Tuples differ: (['ps[32 chars]st', '-p', '444', 'dbname'], None) != (['ps[32 chars]st', '-p', '444', 'dbname'], 'somehost:444:dbname:r\\xf4le:s\\xe9same')",
+      "note": "Exact assertion failure of test_accent: the psql argv matches, but the pgpass content is None because the UnicodeEncodeError fallback swallowed the write. Confirms the argv part of the contract is satisfied while the password-delivery part silently fails for non-ASCII credentials.",
+      "round": 25,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E25",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/backends/postgresql/client.py",
+      "start_line": 1,
+      "end_line": 5,
+      "content": "import os\nimport signal\nimport subprocess\n\nfrom django.core.files.temp import NamedTemporaryFile",
+      "note": "Imports of the module: os, signal, subprocess, and django.core.files.temp.NamedTemporaryFile. subprocess is already imported (so subprocess.run is available); os and NamedTemporaryFile exist only to support the .pgpass/os.environ approach the issue wants removed.",
+      "round": 25
+    },
+    {
+      "id": "E26",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/backends/postgresql/client.py",
+      "start_line": 59,
+      "end_line": 64,
+      "content": "            # Allow SIGINT to pass to psql to abort queries.\n            signal.signal(signal.SIGINT, signal.SIG_IGN)\n            subprocess.check_call(args)\n        finally:\n            # Restore the original SIGINT handler.\n            signal.signal(signal.SIGINT, sigint_handler)",
+      "note": "SIGINT handling: the original handler is saved, SIGINT is set to SIG_IGN before launching psql so psql receives Ctrl-C, and the original handler is restored in the finally block. This must be preserved by any fix (test_sigint_handler asserts it).",
+      "round": 25
+    }
+  ]
+}

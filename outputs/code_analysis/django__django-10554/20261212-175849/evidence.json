@@ -1,0 +1,324 @@
+{
+  "instance_id": "django__django-10554",
+  "evidence": [
+    {
+      "id": "E1",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/models/sql/compiler.py",
+      "start_line": 340,
+      "end_line": 371,
+      "content": "        result = []\n        seen = set()\n\n        for expr, is_ref in order_by:\n            resolved = expr.resolve_expression(self.query, allow_joins=True, reuse=None)\n            if self.query.combinator:\n                src = resolved.get_source_expressions()[0]\n                # Relabel order by columns to raw numbers if this is a combined\n                # query; necessary since the columns can't be referenced by the\n                # fully qualified name and the simple column names may collide.\n                for idx, (sel_expr, _, col_alias) in enumerate(self.select):\n                    if is_ref and col_alias == src.refs:\n                        src = src.source\n                    elif col_alias:\n                        continue\n                    if src == sel_expr:\n                        resolved.set_source_expressions([RawSQL('%d' % (idx + 1), ())])\n                        break\n                else:\n                    raise DatabaseError('ORDER BY term does not match any column in the result set.')\n            sql, params = self.compile(resolved)\n            # Don't add the same column twice, but the order direction is\n            # not taken into account so we strip it. When this entire method\n            # is refactored into expressions, then we can check each part as we\n            # generate it.\n            without_ordering = self.ordering_parts.search(sql).group(1)\n            params_hash = make_hashable(params)\n            if (without_ordering, params_hash) in seen:\n                continue\n            seen.add((without_ordering, params_hash))\n            result.append((resolved, (sql, params, is_ref)))\n        return result",
+      "note": "SQLCompiler.get_order_by: for a combined (union/intersection/difference) query, each ORDER BY expression is relabelled to a raw positional number by matching it against self.select. If no select column matches, it raises DatabaseError('ORDER BY term does not match any column in the result set.') at line 359 \u2014 the error reported in the issue (as ProgrammingError on PostgreSQL).",
+      "round": 5
+    },
+    {
+      "id": "E2",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/models/query.py",
+      "start_line": 1066,
+      "end_line": 1073,
+      "content": "    def order_by(self, *field_names):\n        \"\"\"Return a new QuerySet instance with the ordering changed.\"\"\"\n        assert self.query.can_filter(), \\\n            \"Cannot reorder a query once a slice has been taken.\"\n        obj = self._chain()\n        obj.query.clear_ordering(force_empty=False)\n        obj.query.add_ordering(*field_names)\n        return obj",
+      "note": "QuerySet.order_by() clears ordering with force_empty=False and then adds the new ordering. It does NOT clear the ordering of the combined_queries sub-queries, so a derived queryset keeps the combined query's ordering while its select list is reduced by values()/values_list().",
+      "round": 5
+    },
+    {
+      "id": "E3",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/models/query.py",
+      "start_line": 786,
+      "end_line": 792,
+      "content": "    def _values(self, *fields, **expressions):\n        clone = self._chain()\n        if expressions:\n            clone = clone.annotate(**expressions)\n        clone._fields = fields\n        clone.query.set_values(fields)\n        return clone",
+      "note": "QuerySet._values() clones the queryset and calls query.set_values(fields), which reduces the SELECT list to the requested fields while leaving the query's ordering intact \u2014 the combination that makes the ORDER BY term unmatched in get_order_by for a combined query.",
+      "round": 5
+    },
+    {
+      "id": "E4",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/models/query.py",
+      "start_line": 928,
+      "end_line": 944,
+      "content": "    def _combinator_query(self, combinator, *other_qs, all=False):\n        # Clone the query to inherit the select list and everything\n        clone = self._chain()\n        # Clear limits and ordering so they can be reapplied\n        clone.query.clear_ordering(True)\n        clone.query.clear_limits()\n        clone.query.combined_queries = (self.query,) + tuple(qs.query for qs in other_qs)\n        clone.query.combinator = combinator\n        clone.query.combinator_all = all\n        return clone\n\n    def union(self, *other_qs, all=False):\n        # If the query is an EmptyQuerySet, combine all nonempty querysets.\n        if isinstance(self, EmptyQuerySet):\n            qs = [q for q in other_qs if not isinstance(q, EmptyQuerySet)]\n            return qs[0]._combinator_query('union', *qs[1:], all=all) if qs else self\n        return self._combinator_query('union', *other_qs, all=all)",
+      "note": "QuerySet._combinator_query / union: the combined queryset is a clone of the first queryset with ordering and limits cleared (clear_ordering(True)) so they \"can be reapplied\"; combined_queries holds the original sub-queries. This is the established contract that ordering on a combined queryset is applied at the combined level, not inherited from the sub-queries.",
+      "round": 5
+    },
+    {
+      "id": "E5",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/models/sql/query.py",
+      "start_line": 2030,
+      "end_line": 2063,
+      "content": "    def set_values(self, fields):\n        self.select_related = False\n        self.clear_deferred_loading()\n        self.clear_select_fields()\n\n        if self.group_by is True:\n            self.add_fields((f.attname for f in self.model._meta.concrete_fields), False)\n            self.set_group_by()\n            self.clear_select_fields()\n\n        if fields:\n            field_names = []\n            extra_names = []\n            annotation_names = []\n            if not self.extra and not self.annotations:\n                # Shortcut - if there are no extra or annotations, then\n                # the values() clause must be just field names.\n                field_names = list(fields)\n            else:\n                self.default_cols = False\n                for f in fields:\n                    if f in self.extra_select:\n                        extra_names.append(f)\n                    elif f in self.annotation_select:\n                        annotation_names.append(f)\n                    else:\n                        field_names.append(f)\n            self.set_extra_mask(extra_names)\n            self.set_annotation_mask(annotation_names)\n        else:\n            field_names = [f.attname for f in self.model._meta.concrete_fields]\n\n        self.values_select = tuple(field_names)\n        self.add_fields(field_names, True)",
+      "note": "Query.set_values() clears select fields and sets values_select to the requested fields; it does not touch self.order_by, so ordering survives a values()/values_list() reduction.",
+      "round": 5
+    },
+    {
+      "id": "E6",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/models/sql/query.py",
+      "start_line": 1851,
+      "end_line": 1859,
+      "content": "    def clear_ordering(self, force_empty):\n        \"\"\"\n        Remove any ordering settings. If 'force_empty' is True, there will be\n        no ordering in the resulting query (not even the model's default).\n        \"\"\"\n        self.order_by = ()\n        self.extra_order_by = ()\n        if force_empty:\n            self.default_ordering = False",
+      "note": "Query.clear_ordering(force_empty): removes order_by/extra_order_by and, when force_empty, disables default_ordering. Used by _combinator_query and QuerySet.order_by.",
+      "round": 5
+    },
+    {
+      "id": "E7",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C21",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/repro_union_ordering.py",
+        "timeout": 180
+      },
+      "content": "qs (evaluated): [10, 11, 16, 17]\nqs.query.order_by: ('order',)\nqs.query.combined_queries order_by: [(), ()]\nderived.query.order_by: ('order',)\nderived.query.values_select: ('pk',)\nDERIVED FAILED: DatabaseError: ORDER BY term does not match any column in the result set.\nqs re-evaluated: [10, 11, 16, 17]\nqs2 (evaluated): [10, 11, 16, 17]\nqs2.order_by().values_list: [10, 11, 16, 17]\nqs2 re-evaluated: [10, 11, 16, 17]\nvalues_list(order): [10, 11, 16, 17]\nVALUES_PK FAILED: DatabaseError: ORDER BY term does not match any column in the result set.",
+      "note": "Real Django code path (in-memory SQLite, real QuerySet/Query/SQLCompiler). A union queryset with .order_by('order') evaluates fine, but a derived queryset that reduces the select list while keeping the ordering (qs.values_list('pk', flat=True) and qs.values('pk')) raises DatabaseError 'ORDER BY term does not match any column in the result set.' The original qs still re-evaluates fine, so the mutation half of the issue (fixed by 14d026cccb) is gone; the ordering-with-derived-queryset half remains.",
+      "round": 10,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E8",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/queries/test_qs_combinators.py",
+      "start_line": 118,
+      "end_line": 128,
+      "content": "    def test_union_with_values(self):\n        ReservedName.objects.create(name='a', order=2)\n        qs1 = ReservedName.objects.all()\n        reserved_name = qs1.union(qs1).values('name', 'order', 'id').get()\n        self.assertEqual(reserved_name['name'], 'a')\n        self.assertEqual(reserved_name['order'], 2)\n        reserved_name = qs1.union(qs1).values_list('name', 'order', 'id').get()\n        self.assertEqual(reserved_name[:2], ('a', 2))\n        # List of columns can be changed.\n        reserved_name = qs1.union(qs1).values_list('order').get()\n        self.assertEqual(reserved_name, (2,))",
+      "note": "Existing test test_union_with_values: values()/values_list() on a combined queryset must work and may change the list of columns ('List of columns can be changed.'). This is the established behavior a fix must keep \u2014 but note the combined queryset here has no ordering, so it does not cover the reported case.",
+      "round": 10
+    },
+    {
+      "id": "E9",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/queries/test_qs_combinators.py",
+      "start_line": 108,
+      "end_line": 116,
+      "content": "    def test_ordering(self):\n        qs1 = Number.objects.filter(num__lte=1)\n        qs2 = Number.objects.filter(num__gte=2, num__lte=3)\n        self.assertNumbersEqual(qs1.union(qs2).order_by('-num'), [3, 2, 1, 0])\n\n    def test_ordering_by_f_expression(self):\n        qs1 = Number.objects.filter(num__lte=1)\n        qs2 = Number.objects.filter(num__gte=2, num__lte=3)\n        self.assertNumbersEqual(qs1.union(qs2).order_by(F('num').desc()), [3, 2, 1, 0])",
+      "note": "Existing tests test_ordering and test_ordering_by_f_expression: ordering applied to a combined queryset must be honoured (qs1.union(qs2).order_by('-num') == [3,2,1,0]). A fix must keep this.",
+      "round": 10
+    },
+    {
+      "id": "E10",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/queries/test_qs_combinators.py",
+      "start_line": 208,
+      "end_line": 224,
+      "content": "    def test_order_raises_on_non_selected_column(self):\n        qs1 = Number.objects.filter().annotate(\n            annotation=Value(1, IntegerField()),\n        ).values('annotation', num2=F('num'))\n        qs2 = Number.objects.filter().values('id', 'num')\n        # Should not raise\n        list(qs1.union(qs2).order_by('annotation'))\n        list(qs1.union(qs2).order_by('num2'))\n        msg = 'ORDER BY term does not match any column in the result set'\n        # 'id' is not part of the select\n        with self.assertRaisesMessage(DatabaseError, msg):\n            list(qs1.union(qs2).order_by('id'))\n        # 'num' got realiased to num2\n        with self.assertRaisesMessage(DatabaseError, msg):\n            list(qs1.union(qs2).order_by('num'))\n        # switched order, now 'exists' again:\n        list(qs2.union(qs1).order_by('num'))",
+      "note": "test_order_raises_on_non_selected_column: ordering a combined queryset by a column that is not in the reduced select list is expected to raise DatabaseError 'ORDER BY term does not match any column in the result set'. This is the established (intentional) behavior of get_order_by for combined queries \u2014 relevant because the reported bug is the same error arising from an ordering the user did not ask for on the derived queryset.",
+      "round": 10
+    },
+    {
+      "id": "E11",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C32",
+      "tool": "trace_execution",
+      "tool_args": {
+        "mode": "function",
+        "script": "/tmp/sdsl_work/repro_union_ordering.py",
+        "functions": [
+          "get_order_by",
+          "set_values",
+          "_values",
+          "values_list",
+          "order_by",
+          "pre_sql_setup",
+          "as_sql",
+          "execute_sql"
+        ],
+        "timeout": 180
+      },
+      "content": "exceptions raised in repo code (4 distinct type/place; each raise or pass-through counted; may have been caught; first-seen order):\n  DatabaseError at django/db/models/sql/compiler.py::SQLCompiler.get_order_by:359 x2: 'ORDER BY term does not match any column in the result set.'\n  DatabaseError at django/db/models/sql/compiler.py::SQLCompiler.pre_sql_setup:53 x2: 'ORDER BY term does not match any column in the result set.'\n  DatabaseError at django/db/models/sql/compiler.py::SQLCompiler.as_sql:475 x2: 'ORDER BY term does not match any column in the result set.'\n  DatabaseError at django/db/models/sql/compiler.py::SQLCompiler.execute_sql:1077 x2: 'ORDER BY term does not match any column in the result set.'",
+      "note": "Runtime trace of the real code: the failure originates in SQLCompiler.get_order_by:359 and propagates up through pre_sql_setup:53 -> as_sql:475 -> execute_sql:1077. Confirms the failing code path for the derived-queryset case.",
+      "round": 15,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E12",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C32",
+      "tool": "trace_execution",
+      "tool_args": {
+        "mode": "function",
+        "script": "/tmp/sdsl_work/repro_union_ordering.py",
+        "functions": [
+          "get_order_by",
+          "set_values",
+          "_values",
+          "values_list",
+          "order_by",
+          "pre_sql_setup",
+          "as_sql",
+          "execute_sql"
+        ],
+        "timeout": 180
+      },
+      "content": "  call django/db/models/query.py::QuerySet.values_list (self=<QuerySet at 0x2b5680d9d240>, flat=True, named=False, fields=('pk',)) <- None\n    call django/db/models/query.py::QuerySet._values (self=<QuerySet at 0x2b5680d9d240>, fields=('pk',), expressions={}) <- django/db/models/query.py::QuerySet.values_list:823\n      call django/db/models/sql/query.py::Query.set_values (self=<Query at 0x2b5680d9d4e0>, fields=('pk',)) <- django/db/models/query.py::QuerySet._values:791\n  call django/db/models/sql/compiler.py::SQLCompiler.execute_sql (self=<SQLCompiler at 0x2b5680d9d278>, result_type='multi', chunked_fetch=False, chunk_size=100) <- django/db/models/sql/compiler.py::SQLCompiler.results_iter:1042\n    call django/db/models/sql/compiler.py::SQLCompiler.as_sql (self=<SQLCompiler at 0x2b5680d9d278>, with_limits=True, with_col_aliases=False) <- django/db/models/sql/compiler.py::SQLCompiler.execute_sql:1077\n      call django/db/models/sql/compiler.py::SQLCompiler.pre_sql_setup (self=<SQLCompiler at 0x2b5680d9d278>) <- django/db/models/sql/compiler.py::SQLCompiler.as_sql:475\n        call django/db/models/expressions.py::Col.as_sql (self=<Col at 0x2b5680d2fa58>, compiler=<SQLCompiler at 0x2b5680d9d278>, connection=<DatabaseWrapper at 0x2b56809a9198>) <- django/db/models/sql/compiler.py::SQLCompiler.compile:405\n        call django/db/models/sql/compiler.py::SQLCompiler.get_order_by (self=<SQLCompiler at 0x2b5680d9d278>) <- django/db/models/sql/compiler.py::SQLCompiler.pre_sql_setup:53",
+      "note": "The exact failing call chain: values_list('pk') -> _values -> Query.set_values(('pk',)) reduces the select list, then evaluating the derived queryset goes execute_sql -> as_sql -> pre_sql_setup -> get_order_by, which raises because the retained 'order' ordering is no longer in the select list.",
+      "round": 15,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E13",
+      "kind": "code",
+      "role": "specification",
+      "file": "docs/ref/models/querysets.txt",
+      "start_line": 850,
+      "end_line": 867,
+      "content": "``union()``, ``intersection()``, and ``difference()`` return model instances\nof the type of the first ``QuerySet`` even if the arguments are ``QuerySet``\\s\nof other models. Passing different models works as long as the ``SELECT`` list\nis the same in all ``QuerySet``\\s (at least the types, the names don't matter\nas long as the types in the same order). In such cases, you must use the column\nnames from the first ``QuerySet`` in ``QuerySet`` methods applied to the\nresulting ``QuerySet``. For example::\n\n    >>> qs1 = Author.objects.values_list('name')\n    >>> qs2 = Entry.objects.values_list('headline')\n    >>> qs1.union(qs2).order_by('name')\n\nIn addition, only ``LIMIT``, ``OFFSET``, ``COUNT(*)``, ``ORDER BY``, and\nspecifying columns (i.e. slicing, :meth:`count`, :meth:`order_by`, and\n:meth:`values()`/:meth:`values_list()`) are allowed on the resulting\n``QuerySet``. Further, databases place restrictions on what operations are\nallowed in the combined queries. For example, most databases don't allow\n``LIMIT`` or ``OFFSET`` in the combined queries.",
+      "note": "Documented contract for combined querysets: only LIMIT, OFFSET, COUNT(*), ORDER BY and specifying columns (slicing, count(), order_by(), values()/values_list()) are allowed on the resulting QuerySet, and column names must come from the first QuerySet. So values_list()/values() on a union queryset is a supported operation \u2014 the reported DatabaseError contradicts this documentation.",
+      "round": 15
+    },
+    {
+      "id": "E14",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/models/sql/compiler.py",
+      "start_line": 422,
+      "end_line": 434,
+      "content": "        parts = ()\n        for compiler in compilers:\n            try:\n                # If the columns list is limited, then all combined queries\n                # must have the same columns list. Set the selects defined on\n                # the query on all combined queries, if not already set.\n                if not compiler.query.values_select and self.query.values_select:\n                    compiler.query = compiler.query.clone()\n                    compiler.query.set_values((\n                        *self.query.extra_select,\n                        *self.query.values_select,\n                        *self.query.annotation_select,\n                    ))",
+      "note": "get_combinator_sql: when the outer combined query has a values_select, each combined sub-query is cloned and set_values() is applied so all parts share the same column list. This is where the reduced select list of the derived queryset is pushed down to the sub-queries.",
+      "round": 15
+    },
+    {
+      "id": "E15",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C35",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/repro_matrix.py",
+        "timeout": 180
+      },
+      "content": "base qs order_by=('order',) values_select=()\nbase qs select=()\nqs.values_list('pk', flat=True)                            -> DatabaseError: ORDER BY term does not match any column in the result set.\nafter derived: qs.query.select=()\nqs re-evaluated                                            -> [10, 11, 16, 17]\nqs.values('pk')                                            -> DatabaseError: ORDER BY term does not match any column in the result set.\nqs.values_list('order', flat=True)                         -> [10, 11, 16, 17]\nqs.values_list('pk', 'order')                              -> [(10, 10), (11, 11), (16, 16), (17, 17)]\nqs.order_by().values_list('pk', flat=True)                 -> [10, 11, 16, 17]\nqs.values_list('pk').order_by('pk')                        -> [(10,), (11,), (16,), (17,)]\nqs.values_list('pk').order_by()                            -> [(10,), (11,), (16,), (17,)]\nqs.values_list('pk').order_by('order')                     -> DatabaseError: ORDER BY term does not match any column in the result set.\nqs.order_by('pk').values_list('pk', flat=True)             -> [10, 11, 16, 17]\nqs.values_list('pk').count()                               -> 4\nqs.values_list('pk').filter(pk=10)                         -> DatabaseError: ORDER BY term does not match any column in the result set.\nqs.values_list('pk')[:2]                                   -> DatabaseError: ORDER BY term does not match any column in the result set.\nqs.values_list('pk').distinct()                            -> DatabaseError: ORDER BY term does not match any column in the result set.\nqs.values_list('pk').first()                               -> DatabaseError: ORDER BY term does not match any column in the result set.\nqs.annotate(o2=F('order')).values_list('pk', flat=True)    -> DatabaseError: ORDER BY term does not match any column in the result set.\nqs.values_list('pk').values_list('order', flat=True)       -> [10, 11, 16, 17]\nqs.values('pk').values('order')                            -> [{'order': 10}, {'order': 11}, {'order': 16}, {'order': 17}]\nqs.values_list('name', flat=True)                          -> DatabaseError: ORDER BY term does not match any column in the result set.\nqs.values_list('id', flat=True)                            -> DatabaseError: ORDER BY term does not match any column in the result set.",
+      "note": "Matrix of derived operations on a union queryset ordered by 'order' (real code, SQLite). Every derived queryset that drops the ordering column from the select list fails with the same DatabaseError: values_list('pk'), values('pk'), values_list('name'), values_list('id'), plus filter()/slice/distinct()/first()/annotate() on top of them. It works when the ordering column is kept (values_list('pk','order'), values_list('order')) or when the ordering is replaced/cleared (order_by('pk'), order_by()). The original qs is not mutated (select stays () and it re-evaluates to [10,11,16,17]).",
+      "round": 20,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E16",
+      "kind": "tool_result",
+      "role": "specification",
+      "result_id": "C38",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/repro_related.py",
+        "timeout": 180
+      },
+      "content": "=== non-combined queryset: ordering by a column not in values() ===\nDimension.objects.order_by('order').values_list('pk', flat=True) -> [10, 11, 12, 13, 14, 15, 16, 17, 18]\nDimension.objects.order_by('-order').values_list('pk', flat=True) -> [18, 17, 16, 15, 14, 13, 12, 11, 10]\nDimension.objects.order_by('order').values('pk')               -> [{'pk': 10}, {'pk': 11}, {'pk': 12}, {'pk': 13}, {'pk': 14}, {'pk': 15}, {'pk': 16}, {'pk': 17}, {'pk': 18}]\nDimension.objects.order_by('order').values_list('pk').filter(pk__in=[10,11]) -> [(10,), (11,)]\nDimension.objects.order_by('order').values_list('pk')[:2]      -> [(10,), (11,)]\nDimension.objects.order_by('order').values_list('pk').count()  -> 9\n\n=== SQL for the non-combined case ===\nSELECT \"dimensions_dimension\".\"id\" FROM \"dimensions_dimension\" ORDER BY \"dimensions_dimension\".\"order\" ASC\n\n=== SQL for the combined case that works (ordering column selected) ===\nSELECT \"dimensions_dimension\".\"id\", \"dimensions_dimension\".\"order\" FROM \"dimensions_dimension\" WHERE \"dimensions_dimension\".\"id\" IN (10, 11) UNION SELECT \"dimensions_dimension\".\"id\", \"dimensions_dimension\".\"order\" FROM \"dimensions_dimension\" WHERE \"dimensions_dimension\".\"id\" IN (16, 17) ORDER BY (2) ASC",
+      "note": "Established behavior of the related, non-combined code: ordering by a column that is not in the values()/values_list() select list works fine for a plain queryset (the column is added to the SQL ORDER BY by fully-qualified name). The same operation on a combined queryset raises. Also shows the working combined SQL: ORDER BY (2) ASC, i.e. the ordering column is relabelled to its position in the select list \u2014 which is why it must be present in the select list.",
+      "round": 20,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E17",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/models/sql/compiler.py",
+      "start_line": 40,
+      "end_line": 44,
+      "content": "    def setup_query(self):\n        if all(self.query.alias_refcount[a] == 0 for a in self.query.alias_map):\n            self.query.get_initial_alias()\n        self.select, self.klass_info, self.annotation_col_map = self.get_select()\n        self.col_count = len(self.select)",
+      "note": "setup_query() populates self.select (and col_count) from get_select() before get_order_by() runs; get_order_by's combined-query relabelling loop iterates over this self.select, so the reduced select list of a values()/values_list() derived queryset is what the ordering is matched against.",
+      "round": 20
+    },
+    {
+      "id": "E18",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/models/sql/compiler.py",
+      "start_line": 202,
+      "end_line": 252,
+      "content": "        select = []\n        klass_info = None\n        annotations = {}\n        select_idx = 0\n        for alias, (sql, params) in self.query.extra_select.items():\n            annotations[alias] = select_idx\n            select.append((RawSQL(sql, params), alias))\n            select_idx += 1\n        assert not (self.query.select and self.query.default_cols)\n        if self.query.default_cols:\n            cols = self.get_default_columns()\n        else:\n            # self.query.select is a special case. These columns never go to\n            # any model.\n            cols = self.query.select\n        if cols:\n            select_list = []\n            for col in cols:\n                select_list.append(select_idx)\n                select.append((col, None))\n                select_idx += 1\n            klass_info = {\n                'model': self.query.model,\n                'select_fields': select_list,\n            }\n        for alias, annotation in self.query.annotation_select.items():\n            annotations[alias] = select_idx\n            select.append((annotation, alias))\n            select_idx += 1\n\n        if self.query.select_related:\n            related_klass_infos = self.get_related_selections(select)\n            klass_info['related_klass_infos'] = related_klass_infos\n\n            def get_select_from_parent(klass_info):\n                for ki in klass_info['related_klass_infos']:\n                    if ki['from_parent']:\n                        ki['select_fields'] = (klass_info['select_fields'] +\n                                               ki['select_fields'])\n                    get_select_from_parent(ki)\n            get_select_from_parent(klass_info)\n\n        ret = []\n        for col, alias in select:\n            try:\n                sql, params = self.compile(col, select_format=True)\n            except EmptyResultSet:\n                # Select a predicate that's always False.\n                sql, params = '0', ()\n            ret.append((col, (sql, params), alias))\n        return ret, klass_info, annotations",
+      "note": "get_select() builds the select list from query.extra_select, query.select (or default columns) and query.annotation_select. For a values()/values_list() derived queryset only the requested columns are present, so the ordering column is absent from self.select \u2014 the list get_order_by matches the ORDER BY expression against.",
+      "round": 25
+    },
+    {
+      "id": "E19",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/models/sql/query.py",
+      "start_line": 520,
+      "end_line": 530,
+      "content": "    def has_results(self, using):\n        q = self.clone()\n        if not q.distinct:\n            if q.group_by is True:\n                q.add_fields((f.attname for f in self.model._meta.concrete_fields), False)\n                q.set_group_by()\n            q.clear_select_clause()\n        q.clear_ordering(True)\n        q.set_limits(high=1)\n        compiler = q.get_compiler(using=using)\n        return compiler.has_results()",
+      "note": "Query.has_results() (used by QuerySet.exists()) clones the query, clears the select clause and calls clear_ordering(True) before compiling \u2014 so exists()/count() do not hit the ordering bug. This shows the codebase already has a precedent for dropping ordering when the select list is reduced.",
+      "round": 25
+    },
+    {
+      "id": "E20",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/models/sql/query.py",
+      "start_line": 1768,
+      "end_line": 1775,
+      "content": "    def clear_select_fields(self):\n        \"\"\"\n        Clear the list of fields to select (but not extra_select columns).\n        Some queryset types completely replace any existing list of select\n        columns.\n        \"\"\"\n        self.select = ()\n        self.values_select = ()",
+      "note": "clear_select_fields() clears self.select and self.values_select but leaves ordering untouched; set_values() calls it, which is how a values()/values_list() derived queryset ends up with an ordering that no longer matches its select list.",
+      "round": 25
+    },
+    {
+      "id": "E21",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/queries/test_qs_combinators.py",
+      "start_line": 177,
+      "end_line": 181,
+      "content": "    @skipUnlessDBFeature('supports_slicing_ordering_in_compound')\n    def test_ordering_subqueries(self):\n        qs1 = Number.objects.order_by('num')[:2]\n        qs2 = Number.objects.order_by('-num')[:2]\n        self.assertNumbersEqual(qs1.union(qs2).order_by('-num')[:4], [9, 8, 1, 0])",
+      "note": "test_ordering_subqueries: ordering applied to the combined queryset must be honoured after union (qs1.union(qs2).order_by('-num')[:4] == [9, 8, 1, 0]). Skipped on SQLite (no supports_slicing_ordering_in_compound) but part of the contract on other backends.",
+      "round": 25
+    },
+    {
+      "id": "E22",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/queries/test_qs_combinators.py",
+      "start_line": 148,
+      "end_line": 154,
+      "content": "    def test_union_with_values_list_on_annotated_and_unannotated(self):\n        ReservedName.objects.create(name='rn1', order=1)\n        qs1 = Number.objects.annotate(\n            has_reserved_name=Exists(ReservedName.objects.filter(order=OuterRef('num')))\n        ).filter(has_reserved_name=True)\n        qs2 = Number.objects.filter(num=9)\n        self.assertCountEqual(qs1.union(qs2).values_list('num', flat=True), [1, 9])",
+      "note": "test_union_with_values_list_on_annotated_and_unannotated: values_list() on a union queryset must work and return the selected column values. Again the combined queryset has no ordering, so the reported case is not covered by any existing test.",
+      "round": 25
+    },
+    {
+      "id": "E23",
+      "kind": "tool_result",
+      "role": "specification",
+      "result_id": "C19",
+      "tool": "run_python",
+      "tool_args": {
+        "args": [
+          "queries.test_qs_combinators",
+          "-v",
+          "2"
+        ],
+        "script": "tests/runtests.py",
+        "timeout": 600
+      },
+      "content": "test_combining_multiple_models (queries.test_qs_combinators.QuerySetSetOperationTests) ... ok\ntest_count_difference (queries.test_qs_combinators.QuerySetSetOperationTests) ... ok\ntest_count_intersection (queries.test_qs_combinators.QuerySetSetOperationTests) ... ok\ntest_count_union (queries.test_qs_combinators.QuerySetSetOperationTests) ... ok\ntest_count_union_empty_result (queries.test_qs_combinators.QuerySetSetOperationTests) ... ok\ntest_difference_with_empty_qs (queries.test_qs_combinators.QuerySetSetOperationTests) ... ok\ntest_difference_with_values (queries.test_qs_combinators.QuerySetSetOperationTests) ... ok\ntest_intersection_with_empty_qs (queries.test_qs_combinators.QuerySetSetOperationTests) ... ok\ntest_intersection_with_values (queries.test_qs_combinators.QuerySetSetOperationTests) ... ok\ntest_limits (queries.test_qs_combinators.QuerySetSetOperationTests) ... ok\ntest_order_raises_on_non_selected_column (queries.test_qs_combinators.QuerySetSetOperationTests) ... ok\ntest_ordering (queries.test_qs_combinators.QuerySetSetOperationTests) ... ok\ntest_ordering_by_f_expression (queries.test_qs_combinators.QuerySetSetOperationTests) ... ok\ntest_ordering_subqueries (queries.test_qs_combinators.QuerySetSetOperationTests) ... skipped \"Database doesn't support feature(s): supports_slicing_ordering_in_compound\"\ntest_qs_with_subcompound_qs (queries.test_qs_combinators.QuerySetSetOperationTests) ... ok\ntest_simple_difference (queries.test_qs_combinators.QuerySetSetOperationTests) ... ok\ntest_simple_intersection (queries.test_qs_combinators.QuerySetSetOperationTests) ... ok\ntest_simple_union (queries.test_qs_combinators.QuerySetSetOperationTests) ... ok\ntest_union_distinct (queries.test_qs_combinators.QuerySetSetOperationTests) ... ok\ntest_union_with_empty_qs (queries.test_qs_combinators.QuerySetSetOperationTests) ... ok\ntest_union_with_extra_and_values_list (queries.test_qs_combinators.QuerySetSetOperationTests) ... ok\ntest_union_with_two_annotated_values_list (queries.test_qs_combinators.QuerySetSetOperationTests) ... ok\ntest_union_with_values (queries.test_qs_combinators.QuerySetSetOperationTests) ... ok\ntest_union_with_values_list_on_annotated_and_unannotated (queries.test_qs_combinators.QuerySetSetOperationTests) ... ok\ntest_unsupported_intersection_raises_db_error (queries.test_qs_combinators.QuerySetSetOperationTests) ... skipped 'Database has feature(s) supports_select_intersection'\ntest_unsupported_ordering_slicing_raises_db_error (queries.test_qs_combinators.QuerySetSetOperationTests) ... ok\n\n----------------------------------------------------------------------\nRan 26 tests in 0.025s\n\nOK (skipped=2)",
+      "note": "Baseline: the whole existing combinator test suite passes on the unpatched checkout (26 tests, 2 skipped on SQLite). So a fix must not regress any of these, and none of them currently covers the reported ordering+derived-queryset case.",
+      "round": 25,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E24",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C38",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/repro_related.py",
+        "timeout": 180
+      },
+      "content": "qs.values_list('pk').exists()                                  -> FieldError: Cannot resolve keyword 'a' into field. Choices are: id, name, order\nqs.exists()                                                    -> True\nqs.values_list('pk', 'order').exists()                         -> FieldError: Cannot resolve keyword 'a' into field. Choices are: id, name, order",
+      "note": "Side observation: exists() on a values()/values_list() derived combined queryset raises an unrelated FieldError (\"Cannot resolve keyword 'a'\") rather than the ordering DatabaseError, because has_results() clears the select clause and ordering. Not the reported bug, but shows exists() takes a different path.",
+      "round": 25,
+      "exercises": "real_code"
+    }
+  ]
+}

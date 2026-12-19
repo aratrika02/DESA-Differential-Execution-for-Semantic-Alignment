@@ -1,0 +1,59 @@
+{
+  "instance_id": "django__django-10554",
+  "report": {
+    "observed": "FACTS (all verified by running the repository's real code on in-memory SQLite; no script was provided by the reproduction agent, so I wrote my own in /tmp/sdsl_work).\n\n1. The reported failure still exists in this checkout, in a slightly different form. With `qs = Dimension.objects.filter(pk__in=[10,11]).union(Dimension.objects.filter(pk__in=[16,17])).order_by('order')`:\n   - `qs` itself evaluates fine: [10, 11, 16, 17] (E7, C21).\n   - `qs.values_list('pk', flat=True)` and `qs.values('pk')` raise `django.db.utils.DatabaseError: ORDER BY term does not match any column in the result set.` (E7, E15).\n   - The original `qs` is NOT mutated any more: `qs.query.select` stays `()` and `qs` re-evaluates to [10, 11, 16, 17] (E7, E15). So the \"re-evaluation of the original qs breaks\" half of the issue is already fixed in this checkout (consistent with the reproduction report's note about commit 14d026cccb / #30572); the ordering-with-derived-queryset half remains.\n   - The issue's literal sequence `qs.order_by().values_list('pk', flat=True)` now works and returns [10, 11, 16, 17] (E7).\n\n2. Failing code path (E11, E12, C32 trace): `QuerySet.values_list` -> `QuerySet._values` -> `Query.set_values(('pk',))` reduces the select list; then evaluating the derived queryset goes `SQLCompiler.execute_sql` -> `as_sql` -> `pre_sql_setup` -> `get_order_by`, which raises `DatabaseError` at django/db/models/sql/compiler.py:359 and propagates up through pre_sql_setup:53, as_sql:475, execute_sql:1077.\n\n3. Why it happens (E1, E17, E18, E20): `setup_query()` fills `self.select` from `get_select()`, which for a values()/values_list() queryset contains only the requested columns. `get_order_by()` then, for a combined query (`self.query.combinator`), relabels each ORDER BY expression to a raw positional number by matching it against `self.select`; if no select column matches it raises `DatabaseError('ORDER BY term does not match any column in the result set.')`. `Query.set_values()`/`clear_select_fields()` reduce the select list but never touch `self.order_by`, so the ordering inherited from the combined queryset survives while its column disappears from the select list.\n\n4. Scope of the breakage (E15): every derived queryset that drops the ordering column fails \u2014 `values_list('pk')`, `values('pk')`, `values_list('name')`, `values_list('id')`, and `filter()`, slicing `[:2]`, `distinct()`, `first()`, `annotate(...)` on top of them. It works when the ordering column is kept (`values_list('pk','order')` -> [(10,10),(11,11),(16,16),(17,17)]; `values_list('order')`), or when the ordering is replaced/cleared (`order_by('pk')`, `order_by()`), or when the ordering is set after the values call (`qs.order_by('pk').values_list('pk', flat=True)`).\n\n5. Contrast with the non-combined code (E16): `Dimension.objects.order_by('order').values_list('pk', flat=True)` works and returns rows ordered by `order`; its SQL is `SELECT ...id FROM ... ORDER BY ...order ASC` (fully-qualified column). The working combined SQL is `... UNION ... ORDER BY (2) ASC`, i.e. a positional reference \u2014 which is exactly why the ordering column must be present in the select list.\n\n6. Baseline tests (E23): the whole existing suite tests/queries/test_qs_combinators.py passes on this unpatched checkout (26 tests, 2 skipped on SQLite). No existing test covers ordering + values()/values_list() on a combined queryset.\n\n7. Side observation (E24): `qs.values_list('pk').exists()` raises an unrelated `FieldError: Cannot resolve keyword 'a' into field` because `Query.has_results()` clears the select clause and calls `clear_ordering(True)` (E19). `count()` works (returns 4).",
+    "hypotheses": [
+      {
+        "statement": "The bug is that a values()/values_list() (or otherwise select-list-reducing) derived queryset of a combined queryset keeps the combined queryset's ordering, and SQLCompiler.get_order_by then cannot map that ordering onto the reduced select list, so it raises DatabaseError instead of producing SQL. A correct fix must make such derived querysets evaluate successfully (returning the selected columns, in the combined queryset's ordering where the ordering column is still available) rather than raising.",
+        "supporting": [
+          "E1",
+          "E7",
+          "E11",
+          "E12",
+          "E15",
+          "E17",
+          "E18",
+          "E20",
+          "E13"
+        ],
+        "contradicting": [
+          "E10"
+        ]
+      },
+      {
+        "statement": "The mutation half of the original issue (re-evaluating the original qs after creating a derived queryset) is already fixed in this checkout; the remaining defect is only the DatabaseError raised when the derived queryset itself is evaluated.",
+        "supporting": [
+          "E7",
+          "E15",
+          "E3"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The behavior that must be kept: ordering applied to a combined queryset is honoured (test_ordering, test_ordering_by_f_expression, test_ordering_subqueries), values()/values_list() on a combined queryset works and may change the column list (test_union_with_values, test_union_with_values_list_on_annotated_and_unannotated), and ordering a combined queryset by a column genuinely absent from the select list still raises 'ORDER BY term does not match any column in the result set' (test_order_raises_on_non_selected_column).",
+        "supporting": [
+          "E8",
+          "E9",
+          "E10",
+          "E21",
+          "E22",
+          "E23",
+          "E13"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The established behavior of the related non-combined code is that ordering by a column not in the values() select list works (the column is added to ORDER BY by fully-qualified name); the combined-query path is the outlier, which supports treating the DatabaseError as a defect rather than intended behavior.",
+        "supporting": [
+          "E16",
+          "E19"
+        ],
+        "contradicting": [
+          "E10"
+        ]
+      }
+    ],
+    "unclear": "What the correct output of the failing derived queryset should be is not settled by the evidence: should `qs.values_list('pk', flat=True)` return [10, 11, 16, 17] (ordering preserved, ordering column implicitly added to the select list as the non-combined path does) or [16, 11, 10, 17]-style unordered results (ordering dropped, as `order_by()` does)? The issue's own example shows `qs.order_by().values_list('pk', flat=True)` returning [16, 11, 10, 17], i.e. unordered, but that is the explicit-clear case. Also unclear: whether the fix belongs in Query.set_values/clear_select_fields (drop or re-add ordering), in QuerySet._values/values_list, or in SQLCompiler.get_order_by (tolerate a missing ordering column for combined queries) \u2014 and how that interacts with test_order_raises_on_non_selected_column, which requires the error to remain for an explicitly requested non-selected ordering column. The `exists()` FieldError ('Cannot resolve keyword a') is a separate, unexplained defect. Only SQLite was exercised; PostgreSQL (where the issue was reported as ProgrammingError) and backends with supports_slicing_ordering_in_compound were not tested."
+  },
+  "note": "agent's own conclusions; not for the spec writer"
+}

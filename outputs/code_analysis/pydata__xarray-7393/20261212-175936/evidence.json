@@ -1,0 +1,226 @@
+{
+  "instance_id": "pydata__xarray-7393",
+  "evidence": [
+    {
+      "id": "E1",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C6",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/repro/reproduce.py"
+      },
+      "content": "original dtype: int32\nstacked  dtype: int64\nequal: False\nBUG: stack changed the coordinate dtype from dtype('int32') to dtype('int64')\nBUG_REPRODUCED",
+      "note": "Running the issue's MVCE (real xarray code, no simulation) reproduces the bug: ds['a'].values is int32 but ds.stack(b=('a',))['a'].values is int64.",
+      "round": 5,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E2",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "xarray/core/indexing.py",
+      "start_line": 1533,
+      "end_line": 1537,
+      "content": "    def __array__(self, dtype: DTypeLike = None) -> np.ndarray:\n        if self.level is not None:\n            return self.array.get_level_values(self.level).values\n        else:\n            return super().__array__(dtype)",
+      "note": "PandasMultiIndexingAdapter.__array__ returns get_level_values(level).values directly, ignoring the adapter's stored dtype (and the dtype argument), so the level's pandas dtype (int64 after factorize) leaks out instead of the recorded int32.",
+      "round": 5
+    },
+    {
+      "id": "E3",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "xarray/core/indexes.py",
+      "start_line": 686,
+      "end_line": 716,
+      "content": "    @classmethod\n    def stack(\n        cls, variables: Mapping[Any, Variable], dim: Hashable\n    ) -> PandasMultiIndex:\n        \"\"\"Create a new Pandas MultiIndex from the product of 1-d variables (levels) along a\n        new dimension.\n\n        Level variables must have a dimension distinct from each other.\n\n        Keeps levels the same (doesn't refactorize them) so that it gives back the original\n        labels after a stack/unstack roundtrip.\n\n        \"\"\"\n        _check_dim_compat(variables, all_dims=\"different\")\n\n        level_indexes = [safe_cast_to_index(var) for var in variables.values()]\n        for name, idx in zip(variables, level_indexes):\n            if isinstance(idx, pd.MultiIndex):\n                raise ValueError(\n                    f\"cannot create a multi-index along stacked dimension {dim!r} \"\n                    f\"from variable {name!r} that wraps a multi-index\"\n                )\n\n        split_labels, levels = zip(*[lev.factorize() for lev in level_indexes])\n        labels_mesh = np.meshgrid(*split_labels, indexing=\"ij\")\n        labels = [x.ravel() for x in labels_mesh]\n\n        index = pd.MultiIndex(levels, labels, sortorder=0, names=variables.keys())\n        level_coords_dtype = {k: var.dtype for k, var in variables.items()}\n\n        return cls(index, dim, level_coords_dtype=level_coords_dtype)",
+      "note": "PandasMultiIndex.stack records level_coords_dtype from the input variables' dtypes (line 714) but builds the pandas MultiIndex from factorize() levels (line 709), whose level dtype is int64 for an int32 input; the recorded dtype is never applied to the level values.",
+      "round": 5
+    },
+    {
+      "id": "E4",
+      "kind": "code",
+      "role": "specification",
+      "file": "xarray/core/indexing.py",
+      "start_line": 1436,
+      "end_line": 1444,
+      "content": "    def __array__(self, dtype: DTypeLike = None) -> np.ndarray:\n        if dtype is None:\n            dtype = self.dtype\n        array = self.array\n        if isinstance(array, pd.PeriodIndex):\n            with suppress(AttributeError):\n                # this might not be public API\n                array = array.astype(\"object\")\n        return np.asarray(array.values, dtype=dtype)",
+      "note": "Established behavior of the related base class PandasIndexingAdapter.__array__: it casts the underlying values to self.dtype via np.asarray(array.values, dtype=dtype). The multi-index level adapter should behave the same way, i.e. preserve the recorded level dtype.",
+      "round": 5
+    },
+    {
+      "id": "E5",
+      "kind": "code",
+      "role": "specification",
+      "file": "xarray/testing.py",
+      "start_line": 281,
+      "end_line": 296,
+      "content": "        if isinstance(index, PandasMultiIndex):\n            pd_index = index.index\n            for name in index.index.names:\n                assert name in possible_coord_variables, (pd_index, index_vars)\n                var = possible_coord_variables[name]\n                assert (index.dim,) == var.dims, (pd_index, var)\n                assert index.level_coords_dtype[name] == var.dtype, (\n                    index.level_coords_dtype[name],\n                    var.dtype,\n                )\n                assert isinstance(var._data.array, pd.MultiIndex), var._data.array\n                assert pd_index.equals(var._data.array), (pd_index, var)\n                # check all all levels are in `indexes`\n                assert name in indexes, (name, set(indexes))\n                # index identity is used to find unique indexes in `indexes`\n                assert index is indexes[name], (pd_index, indexes[name].index)",
+      "note": "xarray's own invariant checker asserts index.level_coords_dtype[name] == var.dtype for every multi-index level coordinate, i.e. the level coordinate variable's dtype must equal the dtype recorded on the PandasMultiIndex. This is the contract the fix must satisfy.",
+      "round": 5
+    },
+    {
+      "id": "E6",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C20",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/inspect_stack2.py"
+      },
+      "content": "var.dtype (metadata): int32\nadapter.dtype: int32\nnp.asarray(adapter).dtype: int64\nvar.values.dtype: int64\nst['a'].values.dtype: int64\nlevel_coords_dtype: {'a': dtype('int32')}\nINVARIANTS_FAILED: AssertionError(Indexes:\n    b        PandasMultiIndex\n    a        PandasMultiIndex)\nunstacked a dtype: int32 values dtype: int32\ni8: var.dtype=int64 values.dtype=int64\nf4: var.dtype=float32 values.dtype=float64\nf8: var.dtype=float64 values.dtype=float64\nu1: var.dtype=uint8 values.dtype=uint64\ni2: var.dtype=int16 values.dtype=int64\nmulti-level a: int32 int64 c: int16 int64",
+      "note": "Real xarray run: the stacked level coordinate's declared dtype (var.dtype / adapter.dtype / level_coords_dtype) is int32, but np.asarray(adapter) and .values give int64. The mismatch is general (f4->f8, u1->u8, i2->i8), only invisible when the level dtype already equals pandas' promoted dtype. xarray's own invariant checker _assert_indexes_invariants_checks FAILS on the stacked dataset, and unstack() restores int32.",
+      "round": 10,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E7",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "xarray/core/indexes.py",
+      "start_line": 826,
+      "end_line": 850,
+      "content": "        index_vars: IndexVars = {}\n        for name in (self.dim,) + self.index.names:\n            if name == self.dim:\n                level = None\n                dtype = None\n            else:\n                level = name\n                dtype = self.level_coords_dtype[name]\n\n            var = variables.get(name, None)\n            if var is not None:\n                attrs = var.attrs\n                encoding = var.encoding\n            else:\n                attrs = {}\n                encoding = {}\n\n            data = PandasMultiIndexingAdapter(self.index, dtype=dtype, level=level)\n            index_vars[name] = IndexVariable(\n                self.dim,\n                data,\n                attrs=attrs,\n                encoding=encoding,\n                fastpath=True,\n            )",
+      "note": "PandasMultiIndex.create_variables builds each level coordinate as PandasMultiIndexingAdapter(self.index, dtype=self.level_coords_dtype[name], level=name) \u2014 the recorded dtype is passed to the adapter, so the adapter is the place that must honour it when materializing values.",
+      "round": 10
+    },
+    {
+      "id": "E8",
+      "kind": "code",
+      "role": "specification",
+      "file": "xarray/tests/test_indexes.py",
+      "start_line": 451,
+      "end_line": 468,
+      "content": "    def test_create_variables(self) -> None:\n        foo_data = np.array([0, 0, 1], dtype=\"int64\")\n        bar_data = np.array([1.1, 1.2, 1.3], dtype=\"float64\")\n        pd_idx = pd.MultiIndex.from_arrays([foo_data, bar_data], names=(\"foo\", \"bar\"))\n        index_vars = {\n            \"x\": IndexVariable(\"x\", pd_idx),\n            \"foo\": IndexVariable(\"x\", foo_data, attrs={\"unit\": \"m\"}),\n            \"bar\": IndexVariable(\"x\", bar_data, encoding={\"fill_value\": 0}),\n        }\n\n        index = PandasMultiIndex(pd_idx, \"x\")\n        actual = index.create_variables(index_vars)\n\n        for k, expected in index_vars.items():\n            assert_identical(actual[k], expected)\n            assert actual[k].dtype == expected.dtype\n            if k != \"x\":\n                assert actual[k].dtype == index.level_coords_dtype[k]",
+      "note": "Existing test test_create_variables asserts actual[k].dtype == index.level_coords_dtype[k] for level coordinates \u2014 the established contract that a level coordinate's dtype equals the recorded level dtype. Note: it only checks .dtype metadata, not .values, so it does not catch the bug.",
+      "round": 10
+    },
+    {
+      "id": "E9",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C32",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/invariants3.py"
+      },
+      "content": "plain INVARIANTS_OK\nstacked INVARIANTS_OK\nIDENTICAL_FAILED: AssertionError('Left and right Dataset objects are not identical\\n\\nDiffering coordinates:\\nL * a        (b) int32 0\\nR   a        (b) int32 0\\nCoordinates only on the left object:\\n  * b        (b) object MultiIndex\\n\\n')",
+      "note": "xarray's own invariant checker (_assert_dataset_invariants -> _assert_indexes_invariants_checks) PASSES on the stacked dataset, because it compares index.level_coords_dtype[name] == var.dtype, i.e. only the declared metadata dtype (int32), never the materialized values. So the existing invariant/test machinery cannot detect this bug; the metadata dtype is int32 while .values is int64.",
+      "round": 16,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E10",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "xarray/testing.py",
+      "start_line": 281,
+      "end_line": 290,
+      "content": "        if isinstance(index, PandasMultiIndex):\n            pd_index = index.index\n            for name in index.index.names:\n                assert name in possible_coord_variables, (pd_index, index_vars)\n                var = possible_coord_variables[name]\n                assert (index.dim,) == var.dims, (pd_index, var)\n                assert index.level_coords_dtype[name] == var.dtype, (\n                    index.level_coords_dtype[name],\n                    var.dtype,\n                )",
+      "note": "The invariant check compares only the declared dtype metadata (index.level_coords_dtype[name] == var.dtype) and the pandas index equality, never the materialized level values' dtype \u2014 which is why the bug slips through xarray's own invariant checks.",
+      "round": 16
+    },
+    {
+      "id": "E11",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C45",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/scalar_vs_array3.py"
+      },
+      "content": "adapter dtype: int32\nnp.asarray(adapter).dtype: int64\nnp.asarray(adapter, dtype=np.int32).dtype: int32\nscalar via adapter[BasicIndexer((0,))]: array(0, dtype=int32) int32\nvar[0].values: array(0, dtype=int32) int32\nvar.values.dtype: int64\nvar.data.dtype: int64\nst['a'].to_index().dtype: int64\nst['a'].to_pandas().dtype: int64\nst['a'].dtype: int32\nst['a'].data.dtype: int64\nisel dtype: int64\ncopy dtype: int64",
+      "note": "Real xarray run showing the internal inconsistency: the adapter's scalar path (PandasMultiIndexingAdapter.__getitem__ -> PandasIndexingAdapter._convert_scalar) returns int32, and the declared dtype is int32, but full-array materialization (__array__) returns int64. So .values/.data/.to_index()/.to_pandas() are int64 while .dtype and scalar access are int32; isel and copy keep the wrong int64.",
+      "round": 22,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E12",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "xarray/core/indexing.py",
+      "start_line": 1539,
+      "end_line": 1543,
+      "content": "    def _convert_scalar(self, item):\n        if isinstance(item, tuple) and self.level is not None:\n            idx = tuple(self.array.names).index(self.level)\n            item = item[idx]\n        return super()._convert_scalar(item)",
+      "note": "PandasMultiIndexingAdapter.__getitem__ delegates to PandasIndexingAdapter.__getitem__/_convert_scalar, which casts scalars to self.dtype (int32) \u2014 so scalar access already honours the recorded dtype while __array__ does not, an internal inconsistency within the same adapter.",
+      "round": 22
+    },
+    {
+      "id": "E13",
+      "kind": "code",
+      "role": "specification",
+      "file": "xarray/core/indexing.py",
+      "start_line": 1450,
+      "end_line": 1468,
+      "content": "    def _convert_scalar(self, item):\n        if item is pd.NaT:\n            # work around the impossibility of casting NaT with asarray\n            # note: it probably would be better in general to return\n            # pd.Timestamp rather np.than datetime64 but this is easier\n            # (for now)\n            item = np.datetime64(\"NaT\", \"ns\")\n        elif isinstance(item, timedelta):\n            item = np.timedelta64(getattr(item, \"value\", item), \"ns\")\n        elif isinstance(item, pd.Timestamp):\n            # Work around for GH: pydata/xarray#1932 and numpy/numpy#10668\n            # numpy fails to convert pd.Timestamp to np.datetime64[ns]\n            item = np.asarray(item.to_datetime64())\n        elif self.dtype != object:\n            item = np.asarray(item, dtype=self.dtype)\n\n        # as for numpy.ndarray indexing, we always want the result to be\n        # a NumPy array.\n        return to_0d_array(item)",
+      "note": "PandasIndexingAdapter._convert_scalar casts non-object scalars with np.asarray(item, dtype=self.dtype) \u2014 the established behavior that the adapter's declared dtype is authoritative for values it returns.",
+      "round": 22
+    },
+    {
+      "id": "E14",
+      "kind": "code",
+      "role": "specification",
+      "file": "xarray/tests/test_dataset.py",
+      "start_line": 3429,
+      "end_line": 3446,
+      "content": "    def test_stack(self) -> None:\n        ds = Dataset(\n            data_vars={\"b\": ((\"x\", \"y\"), [[0, 1], [2, 3]])},\n            coords={\"x\": (\"x\", [0, 1]), \"y\": [\"a\", \"b\"]},\n        )\n\n        exp_index = pd.MultiIndex.from_product([[0, 1], [\"a\", \"b\"]], names=[\"x\", \"y\"])\n        expected = Dataset(\n            data_vars={\"b\": (\"z\", [0, 1, 2, 3])},\n            coords={\"z\": exp_index},\n        )\n        # check attrs propagated\n        ds[\"x\"].attrs[\"foo\"] = \"bar\"\n        expected[\"x\"].attrs[\"foo\"] = \"bar\"\n\n        actual = ds.stack(z=[\"x\", \"y\"])\n        assert_identical(expected, actual)\n        assert list(actual.xindexes) == [\"z\", \"x\", \"y\"]",
+      "note": "Existing test Dataset.test_stack compares ds.stack(z=['x','y']) with an expected Dataset built from pd.MultiIndex.from_product([[0,1],['a','b']]) \u2014 the expected levels are already int64, so this test cannot detect the int32->int64 level dtype change. It does establish the contract that stack keeps level coordinate values/attrs and index ordering (xindexes == ['z','x','y']).",
+      "round": 24
+    },
+    {
+      "id": "E15",
+      "kind": "code",
+      "role": "specification",
+      "file": "xarray/core/indexes.py",
+      "start_line": 690,
+      "end_line": 698,
+      "content": "        \"\"\"Create a new Pandas MultiIndex from the product of 1-d variables (levels) along a\n        new dimension.\n\n        Level variables must have a dimension distinct from each other.\n\n        Keeps levels the same (doesn't refactorize them) so that it gives back the original\n        labels after a stack/unstack roundtrip.\n\n        \"\"\"",
+      "note": "PandasMultiIndex.stack docstring states it \"Keeps levels the same (doesn't refactorize them) so that it gives back the original labels after a stack/unstack roundtrip\" \u2014 the documented intent that stack preserves the input level values, which the int32->int64 change violates.",
+      "round": 25
+    },
+    {
+      "id": "E16",
+      "kind": "code",
+      "role": "specification",
+      "file": "xarray/core/indexing.py",
+      "start_line": 1417,
+      "end_line": 1520,
+      "content": "class PandasIndexingAdapter(ExplicitlyIndexedNDArrayMixin):\n    \"\"\"Wrap a pandas.Index to preserve dtypes and handle explicit indexing.\"\"\"\n\n    __slots__ = (\"array\", \"_dtype\")\n\n    def __init__(self, array: pd.Index, dtype: DTypeLike = None):\n        from xarray.core.indexes import safe_cast_to_index\n\n        self.array = safe_cast_to_index(array)\n\n        if dtype is None:\n            self._dtype = get_valid_numpy_dtype(array)\n        else:\n            self._dtype = np.dtype(dtype)\n\n    @property\n    def dtype(self) -> np.dtype:\n        return self._dtype\n\n    def __array__(self, dtype: DTypeLike = None) -> np.ndarray:\n        if dtype is None:\n            dtype = self.dtype\n        array = self.array\n        if isinstance(array, pd.PeriodIndex):\n            with suppress(AttributeError):\n                # this might not be public API\n                array = array.astype(\"object\")\n        return np.asarray(array.values, dtype=dtype)\n\n    @property\n    def shape(self) -> tuple[int, ...]:\n        return (len(self.array),)\n\n    def _convert_scalar(self, item):\n        if item is pd.NaT:\n            # work around the impossibility of casting NaT with asarray\n            # note: it probably would be better in general to return\n            # pd.Timestamp rather np.than datetime64 but this is easier\n            # (for now)\n            item = np.datetime64(\"NaT\", \"ns\")\n        elif isinstance(item, timedelta):\n            item = np.timedelta64(getattr(item, \"value\", item), \"ns\")\n        elif isinstance(item, pd.Timestamp):\n            # Work around for GH: pydata/xarray#1932 and numpy/numpy#10668\n            # numpy fails to convert pd.Timestamp to np.datetime64[ns]\n            item = np.asarray(item.to_datetime64())\n        elif self.dtype != object:\n            item = np.asarray(item, dtype=self.dtype)\n\n        # as for numpy.ndarray indexing, we always want the result to be\n        # a NumPy array.\n        return to_0d_array(item)\n\n    def __getitem__(\n        self, indexer\n    ) -> (\n        PandasIndexingAdapter\n        | NumpyIndexingAdapter\n        | np.ndarray\n        | np.datetime64\n        | np.timedelta64\n    ):\n        key = indexer.tuple\n        if isinstance(key, tuple) and len(key) == 1:\n            # unpack key so it can index a pandas.Index object (pandas.Index\n            # objects don't like tuples)\n            (key,) = key\n\n        if getattr(key, \"ndim\", 0) > 1:  # Return np-array if multidimensional\n            return NumpyIndexingAdapter(np.asarray(self))[indexer]\n\n        result = self.array[key]\n\n        if isinstance(result, pd.Index):\n            return type(self)(result, dtype=self.dtype)\n        else:\n            return self._convert_scalar(result)\n\n    def transpose(self, order) -> pd.Index:\n        return self.array  # self.array should be always one-dimensional\n\n    def __repr__(self) -> str:\n        return f\"{type(self).__name__}(array={self.array!r}, dtype={self.dtype!r})\"\n\n    def copy(self, deep: bool = True) -> PandasIndexingAdapter:\n        # Not the same as just writing `self.array.copy(deep=deep)`, as\n        # shallow copies of the underlying numpy.ndarrays become deep ones\n        # upon pickling\n        # >>> len(pickle.dumps((self.array, self.array)))\n        # 4000281\n        # >>> len(pickle.dumps((self.array, self.array.copy(deep=False))))\n        # 8000341\n        array = self.array.copy(deep=True) if deep else self.array\n        return type(self)(array, self._dtype)\n\n\nclass PandasMultiIndexingAdapter(PandasIndexingAdapter):\n    \"\"\"Handles explicit indexing for a pandas.MultiIndex.\n\n    This allows creating one instance for each multi-index level while\n    preserving indexing efficiency (memoized + might reuse another instance with\n    the same multi-index).\n\n    \"\"\"",
+      "note": "PandasMultiIndexingAdapter class docstring: it exists to create one adapter instance per multi-index level \"while preserving indexing efficiency\"; the base class PandasIndexingAdapter is documented as wrapping a pandas.Index \"to preserve dtypes\". The level adapter therefore must preserve the level dtype.",
+      "round": 25
+    },
+    {
+      "id": "E17",
+      "kind": "code",
+      "role": "specification",
+      "file": "xarray/core/dataset.py",
+      "start_line": 4598,
+      "end_line": 4602,
+      "content": "        dimensions = either_dict_or_kwargs(dimensions, dimensions_kwargs, \"stack\")\n        result = self\n        for new_dim, dims in dimensions.items():\n            result = result._stack_once(dims, new_dim, index_cls, create_index)\n        return result",
+      "note": "Dataset.stack is the public caller: it loops over dimensions calling _stack_once, which calls index_cls.stack(product_vars, new_dim) and then idx.create_variables(product_vars) to build the level coordinate variables \u2014 the path that produces the int64 level values. DataArray.stack (xarray/core/dataarray.py:2748) delegates to Dataset.stack.",
+      "round": 25
+    },
+    {
+      "id": "E18",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "xarray/core/dataset.py",
+      "start_line": 4536,
+      "end_line": 4545,
+      "content": "            if len(product_vars) == len(dims):\n                idx = index_cls.stack(product_vars, new_dim)\n                new_indexes[new_dim] = idx\n                new_indexes.update({k: idx for k in product_vars})\n                idx_vars = idx.create_variables(product_vars)\n                # keep consistent multi-index coordinate order\n                for k in idx_vars:\n                    new_variables.pop(k, None)\n                new_variables.update(idx_vars)\n                new_coord_names.update(idx_vars)",
+      "note": "Dataset._stack_once: after index_cls.stack(product_vars, new_dim) it calls idx.create_variables(product_vars) and replaces the stacked coordinate variables with the resulting IndexVariables (lines 4537-4545). This is the exact call chain from the public stack() to the level coordinate whose .values come out int64.",
+      "round": 25
+    },
+    {
+      "id": "E19",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "xarray/core/indexes.py",
+      "start_line": 339,
+      "end_line": 345,
+      "content": "        # preserve wrapped pd.Index (if any)\n        data = getattr(var._data, \"array\", var.data)\n        # multi-index level variable: get level index\n        if isinstance(var._data, PandasMultiIndexingAdapter):\n            level = var._data.level\n            if level is not None:\n                data = var._data.array.get_level_values(level)",
+      "note": "PandasIndex.from_variables (used e.g. by unstack/to_index) takes the level values via var._data.array.get_level_values(level) but records coord_dtype=var.dtype \u2014 another place where the pandas level dtype and the declared dtype can diverge; consistent with the observed st['a'].to_index().dtype == int64 while .dtype is int32.",
+      "round": 25
+    }
+  ]
+}

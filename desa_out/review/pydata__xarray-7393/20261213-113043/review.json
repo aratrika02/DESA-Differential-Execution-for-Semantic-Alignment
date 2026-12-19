@@ -1,0 +1,570 @@
+{
+ "instance_id": "pydata__xarray-7393",
+ "verdict": {
+  "misaligned": "yes",
+  "confidence": 0.9,
+  "reasoning": "The issue's required behavior is that stacking must not change the dtype of the level coordinates: an int32 coordinate must stay int32 after `stack` (the MVCE should compare int32 == int32). The candidate does not implement that. Its behavioral rule is \"for integer arrays, force the pandas index dtype to the array dtype\" (safe_cast_to_index, PandasIndex.__init__, PandasIndexingAdapter.__init__, _maybe_wrap_data, as_compatible_data), but pandas 1.5.3 cannot hold an int32 index, so every such path still yields Int64Index/int64; then PandasIndex.create_variables unconditionally overrides the declared dtype with `self.index.dtype` (int64). The net effect is that integer coordinates are upcast to int64/uint64 at Dataset construction time, so the MVCE prints True only because both sides were degraded to int64 \u2014 the underlying semantics (\"creating a MultiIndex should not change the dtype of the indexes from which it is built\") is not restored, it is masked. This is a semantic conflict, not a mechanical defect: the candidate's rule contradicts the issue's requirement and also violates the preexisting preservation contract that non-int64 integer coordinate dtypes survive (buggy kept int16/int32/uint32; candidate turns int16\u2192int64, int32\u2192int64, uint32\u2192uint64, and every isel/sel/copy/rename/concat/unstack of an int32 coordinate now returns int64). Additionally, the new PandasMultiIndex.stack rule \"cast factorization codes to the level dtype\" is semantically wrong: codes are positional, not values, so an int8 level with more than 127 distinct values makes stack raise ValueError (\"code value (-128) < -1\") where the buggy version stacked fine. The test observations corroborate the regression (T1 source_dtype int32\u2192int64, T7 coord_dtype int32\u2192int64, T6 restored_dtype int32\u2192int64, T5 declared_dtype int32\u2192int64, ADV2 scalar_isel_dtype int32\u2192int64).",
+  "evidence": [
+   "I1: buggy plain int32 coord = int32/int32, stacked coord dtype int32 (values int64), equality False; candidate plain int32 coord = int64/int64, stacked int64, equality True \u2014 the MVCE passes only because the source coordinate was upcast, not because stack preserved int32",
+   "I1/E8-E9: int16 coord buggy int16 -> candidate int64; uint32 coord buggy uint32 -> candidate uint64; float32 preserved on both \u2014 integer coordinate dtypes are no longer preserved at all",
+   "E3: candidate PandasIndex.create_variables sets dtype = var.dtype for integer vars but then unconditionally overrides with `dtype = self.index.dtype` (int64), so the declared coordinate dtype is derived from the pandas index, not from the original variable",
+   "E4/E7: candidate PandasIndex.__init__ builds pd.Index(array, dtype=array.dtype) which pandas 1.5.3 still returns as int64 while coord_dtype is set to int32 \u2014 index dtype and coord_dtype disagree, and every safe_cast_to_index path returns Int64Index/int64",
+   "E5/E6: on the candidate, isel/sel/copy/reset_index/rename/concat of an int32 coordinate all return int64, whereas the buggy version returned int32 \u2014 a preservation regression",
+   "I3/E11/E14: candidate PandasMultiIndex.stack casts factorization codes to the level dtype; an int8 level with 129 or 200 distinct values makes stack raise ValueError 'On level 0, code value (-128) < -1', while the buggy version stacks fine (codes int16) \u2014 codes are positional and must not be cast to the value dtype",
+   "Test observations: T1 source_dtype int32 (buggy) -> int64 (candidate); T7 coord_dtype int32 -> int64; T6 restored_dtype int32 -> int64; T5 declared_dtype int32 -> int64; ADV2 scalar_isel_dtype int32 -> int64"
+  ]
+ },
+ "ended_by": "verdict",
+ "turns": 7,
+ "investigations": [
+  {
+   "request": "On BOTH the buggy and the candidate version, run this and report exact dtypes:\nimport xarray as xr, numpy as np\nds = xr.Dataset(coords={'a': np.array([0], dtype='i4')})\nprint('coord dtype', ds['a'].dtype, ds['a'].values.dtype)\nst = ds.stack(b=('a',))\nprint('stacked coord dtype', st['a'].dtype, st['a'].values.dtype)\nprint('stacked level dtype', st.indexes['b'].levels[0].dtype)\nprint('equality', ds['a'].values.dtype == st['a'].values.dtype)\nAlso test a plain int32 coordinate without stacking: xr.Dataset(coords={'a': np.array([1,2], dtype='i4')})['a'].dtype, and a DataArray with int32 data: xr.DataArray(np.array([1,2],dtype='i4'), dims='x').dtype. Report whether the candidate changed the dtype of a plain int32 coordinate from int32 to int64.",
+   "ended_by": "report",
+   "rounds": 15,
+   "report": {
+    "summary": "Ran the requested script on both versions (real xarray code, imported from /testbed and /tmp/sdsl_work/buggy_repo respectively; pandas 1.5.3, numpy 1.23.0).\n\nBUGGY (/tmp/sdsl_work/buggy_repo):\n- coord dtype int32 int32\n- stacked coord dtype int32 int64  (Variable dtype stays int32, but .values is int64)\n- stacked level dtype int64\n- equality False\n- plain int32 coord (no stacking): int32 int32\n- DataArray int32 data: int32 int32\n\nCANDIDATE (/testbed):\n- coord dtype int64 int64  (the coordinate itself is now int64, not int32)\n- stacked coord dtype int64 int64\n- stacked level dtype int64\n- equality True\n- plain int32 coord (no stacking): int64 int64\n- DataArray int32 data: int32 int32\n\nSo the candidate makes the MVCE print True, but it does so by upcasting the plain int32 coordinate to int64 at Dataset construction time, not by preserving int32 through stack. The candidate DID change the dtype of a plain int32 coordinate from int32 to int64 (buggy: int32; candidate: int64), and the same for the stacked coordinate (buggy .values int64 -> candidate int64, but buggy Variable dtype int32 -> candidate int64). Additional checks: int16 coord buggy int16 -> candidate int64; uint32 coord buggy uint32 -> candidate uint64; DataArray with int32 coord buggy da['x'].dtype int32 -> candidate int64. DataArray int32 *data* (non-coordinate) is int32 in both. Root cause visible in code: PandasIndex.__init__ now does pd.Index(array, dtype=array.dtype) for integer arrays, but pandas 1.5.3 still returns int64 for pd.Index(np.array([1,2],dtype='i4'), dtype='int32') (verified directly: pd.Index(arr, dtype=arr.dtype).dtype == int64), so the index dtype is int64 while coord_dtype is set to array.dtype (int32) \u2014 the two disagree, and downstream the int64 index wins.",
+    "evidence_ids": [
+     "C4",
+     "C5",
+     "C20",
+     "C21",
+     "C23",
+     "C24",
+     "C14",
+     "C15",
+     "C11",
+     "C12",
+     "C7",
+     "C8"
+    ]
+   },
+   "summary": "Ran the requested script on both versions (real xarray code, imported from /testbed and /tmp/sdsl_work/buggy_repo respectively; pandas 1.5.3, numpy 1.23.0).\n\nBUGGY (/tmp/sdsl_work/buggy_repo):\n- coord dtype int32 int32\n- stacked coord dtype int32 int64  (Variable dtype stays int32, but .values is int64)\n- stacked level dtype int64\n- equality False\n- plain int32 coord (no stacking): int32 int32\n- DataArray int32 data: int32 int32\n\nCANDIDATE (/testbed):\n- coord dtype int64 int64  (the coordinate itself is now int64, not int32)\n- stacked coord dtype int64 int64\n- stacked level dtype int64\n- equality True\n- plain int32 coord (no stacking): int64 int64\n- DataArray int32 data: int32 int32\n\nSo the candidate makes the MVCE print True, but it does so by upcasting the plain int32 coordinate to int64 at Dataset construction time, not by preserving int32 through stack. The candidate DID change the dtype of a plain int32 coordinate from int32 to int64 (buggy: int32; candidate: int64), and the same for the stacked coordinate (buggy .values int64 -> candidate int64, but buggy Variable dtype int32 -> candidate int64). Additional checks: int16 coord buggy int16 -> candidate int64; uint32 coord buggy uint32 -> candidate uint64; DataArray with int32 coord buggy da['x'].dtype int32 -> candidate int64. DataArray int32 *data* (non-coordinate) is int32 in both. Root cause visible in code: PandasIndex.__init__ now does pd.Index(array, dtype=array.dtype) for integer arrays, but pandas 1.5.3 still returns int64 for pd.Index(np.array([1,2],dtype='i4'), dtype='int32') (verified directly: pd.Index(arr, dtype=arr.dtype).dtype == int64), so the index dtype is int64 while coord_dtype is set to array.dtype (int32) \u2014 the two disagree, and downstream the int64 index wins.",
+   "unclear": null,
+   "evidence": [
+    {
+     "id": "C4",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/check_dtypes.py",
+      "args": [
+       "/testbed"
+      ]
+     },
+     "content": "$ python /tmp/sdsl_work/check_dtypes.py /testbed\nexit code: 0\n--- stdout ---\nxarray from: /testbed/xarray/__init__.py\nxarray version: 2022.12.1.dev10+g41fef6f13\ncoord dtype int64 int64\nstacked coord dtype int64 int64\nstacked level dtype int64\nequality True\nplain int32 coord dtype int64 int64\nDataArray int32 dtype int32 int32\nstacked index dtype object\nstacked level values dtype int64\nstacked coord values [0] int64\n\n--- stderr ---\n"
+    },
+    {
+     "id": "C5",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/check_dtypes.py",
+      "args": [
+       "/tmp/sdsl_work/buggy_repo"
+      ]
+     },
+     "content": "$ python /tmp/sdsl_work/check_dtypes.py /tmp/sdsl_work/buggy_repo\nexit code: 0\n--- stdout ---\nxarray from: /tmp/sdsl_work/buggy_repo/xarray/__init__.py\nxarray version: 2022.12.1.dev10+g41fef6f13\ncoord dtype int32 int32\nstacked coord dtype int32 int64\nstacked level dtype int64\nequality False\nplain int32 coord dtype int32 int32\nDataArray int32 dtype int32 int32\nstacked index dtype object\nstacked level values dtype int64\nstacked coord values [0] int64\n\n--- stderr ---\n"
+    },
+    {
+     "id": "C7",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/testbed"
+      ],
+      "script": "/tmp/sdsl_work/trace_upcast.py"
+     },
+     "content": "$ python /tmp/sdsl_work/trace_upcast.py /testbed\nexit code: 1\n--- stdout ---\nraw array dtype: int32\nsafe_cast_to_index(arr).dtype: int64\nas_compatible_data(arr).dtype: int32\n_maybe_wrap_data(pd.Index(arr)).dtype: int64\nPandasIndex(arr, 'a').index.dtype: int64\nPandasIndex(arr, 'a').coord_dtype: int32\nIndexVariable('a', arr).dtype: int32\nIndexVariable('a', arr).values.dtype: int32\nPandasIndexingAdapter(pd.Index(arr)).dtype: int64\n\n--- stderr ---\nTraceback (most recent call last):\n  File \"/tmp/sdsl_work/trace_upcast.py\", line 23, in <module>\n    print(\"PandasIndexingAdapter(pd.Index(arr))[:].dtype:\", PandasIndexingAdapter(pd.Index(arr))[:].dtype)\n  File \"/testbed/xarray/core/indexing.py\", line 1486, in __getitem__\n    key = indexer.tuple\nAttributeError: 'slice' object has no attribute 'tuple'\n"
+    },
+    {
+     "id": "C8",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/tmp/sdsl_work/buggy_repo"
+      ],
+      "script": "/tmp/sdsl_work/trace_upcast.py"
+     },
+     "content": "$ python /tmp/sdsl_work/trace_upcast.py /tmp/sdsl_work/buggy_repo\nexit code: 1\n--- stdout ---\nraw array dtype: int32\nsafe_cast_to_index(arr).dtype: int64\nas_compatible_data(arr).dtype: int32\n_maybe_wrap_data(pd.Index(arr)).dtype: int64\nPandasIndex(arr, 'a').index.dtype: int64\nPandasIndex(arr, 'a').coord_dtype: int64\nIndexVariable('a', arr).dtype: int32\nIndexVariable('a', arr).values.dtype: int32\nPandasIndexingAdapter(pd.Index(arr)).dtype: int64\n\n--- stderr ---\nTraceback (most recent call last):\n  File \"/tmp/sdsl_work/trace_upcast.py\", line 23, in <module>\n    print(\"PandasIndexingAdapter(pd.Index(arr))[:].dtype:\", PandasIndexingAdapter(pd.Index(arr))[:].dtype)\n  File \"/tmp/sdsl_work/buggy_repo/xarray/core/indexing.py\", line 1479, in __getitem__\n    key = indexer.tuple\nAttributeError: 'slice' object has no attribute 'tuple'\n"
+    },
+    {
+     "id": "C11",
+     "kind": "tool_result",
+     "tool": "get_source",
+     "tool_args": {
+      "end": 210,
+      "file": "xarray/core/indexes.py",
+      "start": 150
+     },
+     "content": "xarray/core/indexes.py:150|         try:\nxarray/core/indexes.py:151|             return CFTimeIndex(index)\nxarray/core/indexes.py:152|         except (ImportError, TypeError):\nxarray/core/indexes.py:153|             return index\nxarray/core/indexes.py:154|     else:\nxarray/core/indexes.py:155|         return index\nxarray/core/indexes.py:156| \nxarray/core/indexes.py:157| \nxarray/core/indexes.py:158| def safe_cast_to_index(array: Any) -> pd.Index:\nxarray/core/indexes.py:159|     \"\"\"Given an array, safely cast it to a pandas.Index.\nxarray/core/indexes.py:160| \nxarray/core/indexes.py:161|     If it is already a pandas.Index, return it unchanged.\nxarray/core/indexes.py:162| \nxarray/core/indexes.py:163|     Unlike pandas.Index, if the array has dtype=object or dtype=timedelta64,\nxarray/core/indexes.py:164|     this function will not attempt to do automatic type conversion but will\nxarray/core/indexes.py:165|     always return an index with dtype=object.\nxarray/core/indexes.py:166|     \"\"\"\nxarray/core/indexes.py:167|     from xarray.core.dataarray import DataArray\nxarray/core/indexes.py:168|     from xarray.core.variable import Variable\nxarray/core/indexes.py:169| \nxarray/core/indexes.py:170|     if isinstance(array, pd.Index):\nxarray/core/indexes.py:171|         # For integer types, ensure the dtype is preserved\nxarray/core/indexes.py:172|         if hasattr(array, 'dtype') and array.dtype.kind in 'iu':\nxarray/core/indexes.py:173|             index = pd.Index(array.values, dtype=array.dtype)\nxarray/core/indexes.py:174|         else:\nxarray/core/indexes.py:175|             index = array\nxarray/core/indexes.py:176|     elif isinstance(array, (DataArray, Variable)):\nxarray/core/indexes.py:177|         # returns the original multi-index for pandas.MultiIndex level coordinates\nxarray/core/indexes.py:178|         index = array._to_index()\nxarray/core/indexes.py:179|         # For integer types, ensure the dtype is preserved\nxarray/core/indexes.py:180|         if hasattr(array, 'dtype') and array.dtype.kind in 'iu':\nxarray/core/indexes.py:181|             index = pd.Index(index.values, dtype=array.dtype)\nxarray/core/indexes.py:182|     elif isinstance(array, Index):\nxarray/core/indexes.py:183|         index = array.to_pandas_index()\nxarray/core/indexes.py:184|         # For integer types, ensure the dtype is preserved\nxarray/core/indexes.py:185|         if hasattr(array, 'dtype') and array.dtype.kind in 'iu':\nxarray/core/indexes.py:186|             index = pd.Index(index.values, dtype=array.dtype)\nxarray/core/indexes.py:187|     elif isinstance(array, PandasIndexingAdapter):\nxarray/core/indexes.py:188|         index = array.array\nxarray/core/indexes.py:189|         # For integer types, ensure the dtype is preserved\nxarray/core/indexes.py:190|         if hasattr(array, 'dtype') and array.dtype.kind in 'iu':\nxarray/core/indexes.py:191|             index = pd.Index(index.values, dtype=array.dtype)\nxarray/core/indexes.py:192|     else:\nxarray/core/indexes.py:193|         kwargs = {}\nxarray/core/indexes.py:194|         if hasattr(array, \"dtype\"):\nxarray/core/indexes.py:195|             if array.dtype.kind == \"O\":\nxarray/core/indexes.py:196|                 kwargs[\"dtype\"] = object\nxarray/core/indexes.py:197|             elif array.dtype.kind in \"iu\":\nxarray/core/indexes.py:198|                 # Preserve integer dtypes\nxarray/core/indexes.py:199|                 kwargs[\"dtype\"] = array.dtype\nxarray/core/indexes.py:200|         index = pd.Index(np.asarray(array), **kwargs)\nxarray/core/indexes.py:201| \nxarray/core/indexes.py:202|     return _maybe_cast_to_cftimeindex(index)\nxarray/core/indexes.py:203| \nxarray/core/indexes.py:204| \nxarray/core/indexes.py:205| def _sanitize_slice_element(x):\nxarray/core/indexes.py:206|     from xarray.core.dataarray import DataArray\nxarray/core/indexes.py:207|     from xarray.core.variable import Variable\nxarray/core/indexes.py:208| \nxarray/core/indexes.py:209|     if not isinstance(x, tuple) and len(np.shape(x)) != 0:\nxarray/core/indexes.py:210|         raise ValueError("
+    },
+    {
+     "id": "C12",
+     "kind": "tool_result",
+     "tool": "get_source",
+     "tool_args": {
+      "end": 340,
+      "file": "xarray/core/indexes.py",
+      "start": 295
+     },
+     "content": "xarray/core/indexes.py:295| T_PandasIndex = TypeVar(\"T_PandasIndex\", bound=\"PandasIndex\")\nxarray/core/indexes.py:296| \nxarray/core/indexes.py:297| \nxarray/core/indexes.py:298| class PandasIndex(Index):\nxarray/core/indexes.py:299|     \"\"\"Wrap a pandas.Index as an xarray compatible index.\"\"\"\nxarray/core/indexes.py:300| \nxarray/core/indexes.py:301|     index: pd.Index\nxarray/core/indexes.py:302|     dim: Hashable\nxarray/core/indexes.py:303|     coord_dtype: Any\nxarray/core/indexes.py:304| \nxarray/core/indexes.py:305|     __slots__ = (\"index\", \"dim\", \"coord_dtype\")\nxarray/core/indexes.py:306| \nxarray/core/indexes.py:307|     def __init__(self, array: Any, dim: Hashable, coord_dtype: Any = None):\nxarray/core/indexes.py:308|         # make a shallow copy: cheap and because the index name may be updated\nxarray/core/indexes.py:309|         # here or in other constructors (cannot use pd.Index.rename as this\nxarray/core/indexes.py:310|         # constructor is also called from PandasMultiIndex)\nxarray/core/indexes.py:311|         if hasattr(array, 'dtype') and array.dtype.kind in 'iu':\nxarray/core/indexes.py:312|             # Preserve integer dtypes\nxarray/core/indexes.py:313|             index = pd.Index(array, dtype=array.dtype)\nxarray/core/indexes.py:314|         else:\nxarray/core/indexes.py:315|             index = safe_cast_to_index(array).copy()\nxarray/core/indexes.py:316| \nxarray/core/indexes.py:317|         if index.name is None:\nxarray/core/indexes.py:318|             index.name = dim\nxarray/core/indexes.py:319| \nxarray/core/indexes.py:320|         self.index = index\nxarray/core/indexes.py:321|         self.dim = dim\nxarray/core/indexes.py:322| \nxarray/core/indexes.py:323|         if coord_dtype is None:\nxarray/core/indexes.py:324|             if hasattr(array, 'dtype') and array.dtype.kind in 'iu':\nxarray/core/indexes.py:325|                 # Preserve integer dtypes\nxarray/core/indexes.py:326|                 coord_dtype = array.dtype\nxarray/core/indexes.py:327|             else:\nxarray/core/indexes.py:328|                 coord_dtype = get_valid_numpy_dtype(index)\nxarray/core/indexes.py:329|         self.coord_dtype = coord_dtype\nxarray/core/indexes.py:330| \nxarray/core/indexes.py:331|     def _replace(self, index, dim=None, coord_dtype=None):\nxarray/core/indexes.py:332|         if dim is None:\nxarray/core/indexes.py:333|             dim = self.dim\nxarray/core/indexes.py:334|         if coord_dtype is None:\nxarray/core/indexes.py:335|             coord_dtype = self.coord_dtype\nxarray/core/indexes.py:336|         return type(self)(index, dim, coord_dtype)\nxarray/core/indexes.py:337| \nxarray/core/indexes.py:338|     @classmethod\nxarray/core/indexes.py:339|     def from_variables(\nxarray/core/indexes.py:340|         cls,"
+    },
+    {
+     "id": "C14",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/testbed"
+      ],
+      "script": "/tmp/sdsl_work/direct_pd.py"
+     },
+     "content": "$ python /tmp/sdsl_work/direct_pd.py /testbed\nexit code: 0\n--- stdout ---\npandas 1.5.3 numpy 1.23.0\npd.Index(arr, dtype=arr.dtype).dtype: int64\npd.Index(arr).dtype: int64\n/testbed/xarray/core/indexes.py\n    def __init__(self, array: Any, dim: Hashable, coord_dtype: Any = None):\n        # make a shallow copy: cheap and because the index name may be updated\n        # here or in other constructors (cannot use pd.Index.rename as this\n        # constructor is also called from PandasMultiIndex)\n        if hasattr(array, 'dtype') and array.dtype.kind in 'iu':\n            # Preserve integer dtypes\n            index = pd.Index(array, dtype=array.dtype)\n        else:\n            index = safe_cast_to_index(array).copy()\n\n        if index.name is None:\n            index.name = dim\n\n        self.index = index\n        self.dim = dim\n\n        if coord_dtype is None:\n            if hasattr(array, 'dtype') and array.dtype.kind in 'iu':\n                # Preserve integer dtypes\n                coord_dtype = array.dtype\n            else:\n                coord_dtype = get_valid_numpy_dtype(index)\n        self.coord_dtype = coord_dtype\n\nPandasIndex(arr,'a').index.dtype: int64 coord_dtype: int32\n\n--- stderr ---\n"
+    },
+    {
+     "id": "C15",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/tmp/sdsl_work/buggy_repo"
+      ],
+      "script": "/tmp/sdsl_work/direct_pd.py"
+     },
+     "content": "$ python /tmp/sdsl_work/direct_pd.py /tmp/sdsl_work/buggy_repo\nexit code: 0\n--- stdout ---\npandas 1.5.3 numpy 1.23.0\npd.Index(arr, dtype=arr.dtype).dtype: int64\npd.Index(arr).dtype: int64\n/tmp/sdsl_work/buggy_repo/xarray/core/indexes.py\n    def __init__(self, array: Any, dim: Hashable, coord_dtype: Any = None):\n        # make a shallow copy: cheap and because the index name may be updated\n        # here or in other constructors (cannot use pd.Index.rename as this\n        # constructor is also called from PandasMultiIndex)\n        index = safe_cast_to_index(array).copy()\n\n        if index.name is None:\n            index.name = dim\n\n        self.index = index\n        self.dim = dim\n\n        if coord_dtype is None:\n            coord_dtype = get_valid_numpy_dtype(index)\n        self.coord_dtype = coord_dtype\n\nPandasIndex(arr,'a').index.dtype: int64 coord_dtype: int64\n\n--- stderr ---\n"
+    },
+    {
+     "id": "C20",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/testbed"
+      ],
+      "script": "/tmp/sdsl_work/extended_dtypes2.py"
+     },
+     "content": "$ python /tmp/sdsl_work/extended_dtypes2.py /testbed\nexit code: 0\n--- stdout ---\nplain: ds['a'].dtype = int64\nplain: ds['a'].values.dtype = int64\nplain: ds.indexes['a'].dtype = int64\nplain: ds['a'].variable._data.dtype = int64\nstacked: st['a'].dtype = int64\nstacked: st['a'].values.dtype = int64\nstacked: st.indexes['b'].levels[0].dtype = int64\nstacked: st.indexes['b'].levels[0].values.dtype = int64\nstacked: st.indexes['b'].dtype = object\nequality: True\nstack2: ds2['a'].dtype = int64 st2['a'].dtype = int64 st2['c'].dtype = int64\nstack2: levels dtypes = [dtype('int64'), dtype('int64')]\nunstack: un['a'].dtype = int64\nint64 coord dtype: int64 int64\nuint32 coord dtype: uint64 uint64\nDataArray int32 dtype: int32 int32\n\n--- stderr ---\n"
+    },
+    {
+     "id": "C21",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/tmp/sdsl_work/buggy_repo"
+      ],
+      "script": "/tmp/sdsl_work/extended_dtypes2.py"
+     },
+     "content": "$ python /tmp/sdsl_work/extended_dtypes2.py /tmp/sdsl_work/buggy_repo\nexit code: 0\n--- stdout ---\nplain: ds['a'].dtype = int32\nplain: ds['a'].values.dtype = int32\nplain: ds.indexes['a'].dtype = int64\nplain: ds['a'].variable._data.dtype = int32\nstacked: st['a'].dtype = int32\nstacked: st['a'].values.dtype = int64\nstacked: st.indexes['b'].levels[0].dtype = int64\nstacked: st.indexes['b'].levels[0].values.dtype = int64\nstacked: st.indexes['b'].dtype = object\nequality: False\nstack2: ds2['a'].dtype = int32 st2['a'].dtype = int32 st2['c'].dtype = int32\nstack2: levels dtypes = [dtype('int64'), dtype('int64')]\nunstack: un['a'].dtype = int32\nint64 coord dtype: int64 int64\nuint32 coord dtype: uint32 uint32\nDataArray int32 dtype: int32 int32\n\n--- stderr ---\n"
+    },
+    {
+     "id": "C23",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/testbed"
+      ],
+      "script": "/tmp/sdsl_work/more_dtypes.py"
+     },
+     "content": "$ python /tmp/sdsl_work/more_dtypes.py /testbed\nexit code: 0\n--- stdout ---\nda.dtype: int32 da['x'].dtype: int64\nstacked da.dtype: int32 stacked da['x'].dtype: int64 int64\nfloat32 coord: float32 float32\nint16 coord: int64 int64\nds['a'].attrs: {} encoding: {}\n\n--- stderr ---\n"
+    },
+    {
+     "id": "C24",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/tmp/sdsl_work/buggy_repo"
+      ],
+      "script": "/tmp/sdsl_work/more_dtypes.py"
+     },
+     "content": "$ python /tmp/sdsl_work/more_dtypes.py /tmp/sdsl_work/buggy_repo\nexit code: 0\n--- stdout ---\nda.dtype: int32 da['x'].dtype: int32\nstacked da.dtype: int32 stacked da['x'].dtype: int32 int64\nfloat32 coord: float32 float32\nint16 coord: int16 int16\nds['a'].attrs: {} encoding: {}\n\n--- stderr ---\n"
+    }
+   ],
+   "new_evidence_ids": [],
+   "errors": [],
+   "seconds": 62.7
+  },
+  {
+   "request": "On the candidate version only, check whether the candidate ever produces a pandas index with int32 dtype for an int32 coordinate, and whether the coordinate's declared dtype is derived from the pandas index dtype. Specifically: (1) print type/dtype of ds.indexes['a'] and ds['a'].variable._data.array for ds = xr.Dataset(coords={'a': np.array([1,2],dtype='i4')}); (2) show the candidate source of PandasIndex.create_variables lines around the integer-dtype branch; (3) test whether a non-integer, non-float dtype case regresses, e.g. a bool coordinate and a datetime64 coordinate: xr.Dataset(coords={'b': np.array([True,False])})['b'].dtype and xr.Dataset(coords={'t': np.array(['2000-01-01','2000-01-02'],dtype='datetime64[ns]')})['t'].dtype, on both buggy and candidate.",
+   "ended_by": "report",
+   "rounds": 4,
+   "report": {
+    "evidence_ids": [
+     "E1",
+     "E2",
+     "E3",
+     "E4",
+     "E5",
+     "E6",
+     "E7",
+     "E8",
+     "E9"
+    ],
+    "summary": "(1) Candidate, ds = xr.Dataset(coords={'a': np.array([1,2],dtype='i4')}): ds.indexes['a'] is pandas Int64Index with dtype int64; ds['a'].variable._data is a PandasIndexingAdapter with dtype int64 whose .array is an Int64Index (dtype int64); ds['a'].dtype is int64. So the candidate never produces an int32 pandas index for an int32 coordinate \u2014 every safe_cast_to_index path (np array, pd.Index, Variable, DataArray, PandasIndexingAdapter, PandasIndex) returns Int64Index/int64, and pandas 1.5.3 itself returns int64 even for pd.Index(arr, dtype='int32') / dtype=np.int32 / pd.array(...,'int32'). PandasIndex.coord_dtype is int32 but create_variables returns int64.\n\n(2) Candidate PandasIndex.create_variables (xarray/core/indexes.py:422-451): the integer branch at 435-439 sets dtype = var.dtype, but lines 445-447 then unconditionally override it: `if hasattr(self.index, 'dtype') and self.index.dtype.kind in 'iu': dtype = self.index.dtype`, and that dtype is passed to PandasIndexingAdapter(self.index, dtype=dtype). So the coordinate's declared dtype is derived from the pandas index dtype (int64), not from the original variable dtype. Related: PandasIndex.__init__ (307-329) builds pd.Index(array, dtype=array.dtype) (still int64 in pandas 1.5.3) while setting coord_dtype = array.dtype (int32), so index dtype and coord_dtype disagree.\n\n(3) Non-integer dtypes: bool coord -> bool/bool and datetime64[ns] coord -> datetime64[ns]/datetime64[ns] on BOTH candidate and buggy (identical, no regression). However int16 coord: buggy int16 -> candidate int64; float32 coord preserved on both. Also, on the candidate all int32-coordinate operations (isel, sel, copy, reset_index, rename, concat) return int64, whereas the buggy version returns int32 for all of them."
+   },
+   "summary": "(1) Candidate, ds = xr.Dataset(coords={'a': np.array([1,2],dtype='i4')}): ds.indexes['a'] is pandas Int64Index with dtype int64; ds['a'].variable._data is a PandasIndexingAdapter with dtype int64 whose .array is an Int64Index (dtype int64); ds['a'].dtype is int64. So the candidate never produces an int32 pandas index for an int32 coordinate \u2014 every safe_cast_to_index path (np array, pd.Index, Variable, DataArray, PandasIndexingAdapter, PandasIndex) returns Int64Index/int64, and pandas 1.5.3 itself returns int64 even for pd.Index(arr, dtype='int32') / dtype=np.int32 / pd.array(...,'int32'). PandasIndex.coord_dtype is int32 but create_variables returns int64.\n\n(2) Candidate PandasIndex.create_variables (xarray/core/indexes.py:422-451): the integer branch at 435-439 sets dtype = var.dtype, but lines 445-447 then unconditionally override it: `if hasattr(self.index, 'dtype') and self.index.dtype.kind in 'iu': dtype = self.index.dtype`, and that dtype is passed to PandasIndexingAdapter(self.index, dtype=dtype). So the coordinate's declared dtype is derived from the pandas index dtype (int64), not from the original variable dtype. Related: PandasIndex.__init__ (307-329) builds pd.Index(array, dtype=array.dtype) (still int64 in pandas 1.5.3) while setting coord_dtype = array.dtype (int32), so index dtype and coord_dtype disagree.\n\n(3) Non-integer dtypes: bool coord -> bool/bool and datetime64[ns] coord -> datetime64[ns]/datetime64[ns] on BOTH candidate and buggy (identical, no regression). However int16 coord: buggy int16 -> candidate int64; float32 coord preserved on both. Also, on the candidate all int32-coordinate operations (isel, sel, copy, reset_index, rename, concat) return int64, whereas the buggy version returns int32 for all of them.",
+   "unclear": null,
+   "evidence": [
+    {
+     "id": "E1",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C27",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/testbed"
+      ],
+      "script": "/tmp/sdsl_work/cand_index_introspect.py"
+     },
+     "content": "type(ds.indexes['a']): <class 'pandas.core.indexes.numeric.Int64Index'>\nds.indexes['a'].dtype: int64\nds.indexes['a'].values.dtype: int64\nds['a'].dtype: int64\nds['a'].values.dtype: int64\ntype(ds['a'].variable._data): <class 'xarray.core.indexing.PandasIndexingAdapter'>\nds['a'].variable._data.dtype: int64\ntype(ds['a'].variable._data.array): <class 'pandas.core.indexes.numeric.Int64Index'>\nds['a'].variable._data.array.dtype: int64\nds['a'].variable._data.array.values.dtype: int64\nds['a'].variable.dtype: int64\nxindexes['a']: <class 'xarray.core.indexes.PandasIndex'> int64 int64\nbool coord dtype: bool bool\ndatetime coord dtype: datetime64[ns] datetime64[ns]",
+     "note": "Candidate version: for ds = xr.Dataset(coords={'a': np.array([1,2],dtype='i4')}) the pandas index is Int64Index/int64, the PandasIndexingAdapter dtype is int64, and the coordinate dtype is int64. bool and datetime64[ns] coords are unchanged.",
+     "round": 4,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E2",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C28",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/tmp/sdsl_work/buggy_repo"
+      ],
+      "script": "/tmp/sdsl_work/cand_index_introspect.py"
+     },
+     "content": "ds.indexes['a'].dtype: int64\nds['a'].dtype: int32\nds['a'].values.dtype: int32\nds['a'].variable._data.dtype: int32\nds['a'].variable._data.array.dtype: int64\nds['a'].variable.dtype: int32\nxindexes['a']: <class 'xarray.core.indexes.PandasIndex'> int64 int32\nbool coord dtype: bool bool\ndatetime coord dtype: datetime64[ns] datetime64[ns]",
+     "note": "Buggy version for comparison: pandas index is int64 but the coordinate/variable/adapter dtype is int32 (coord_dtype int32); bool and datetime64[ns] coords identical to candidate.",
+     "round": 4,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E3",
+     "kind": "code",
+     "role": "specification",
+     "file": "xarray/core/indexes.py",
+     "start_line": 422,
+     "end_line": 451,
+     "content": "    def create_variables(\n        self, variables: Mapping[Any, Variable] | None = None\n    ) -> IndexVars:\n        from xarray.core.variable import IndexVariable\n\n        name = self.index.name\n        attrs: Mapping[Hashable, Any] | None\n        encoding: Mapping[Hashable, Any] | None\n\n        if variables is not None and name in variables:\n            var = variables[name]\n            attrs = var.attrs\n            encoding = var.encoding\n            # Use the original variable's dtype for integer types\n            if var.dtype.kind in 'iu':\n                dtype = var.dtype\n            else:\n                dtype = self.coord_dtype\n        else:\n            attrs = None\n            encoding = None\n            dtype = self.coord_dtype\n\n        # Preserve original dtype for integer types\n        if hasattr(self.index, 'dtype') and self.index.dtype.kind in 'iu':\n            dtype = self.index.dtype\n\n        data = PandasIndexingAdapter(self.index, dtype=dtype)\n        var = IndexVariable(self.dim, data, attrs=attrs, encoding=encoding)\n        return {name: var}",
+     "note": "Candidate source of PandasIndex.create_variables: the integer branch sets dtype from var.dtype, but then lines 445-447 unconditionally override dtype with self.index.dtype whenever the pandas index is integer, so the declared coordinate dtype is derived from the pandas index dtype (int64), not from the original variable dtype.",
+     "round": 4
+    },
+    {
+     "id": "E4",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C30",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/testbed"
+      ],
+      "script": "/tmp/sdsl_work/int32_paths.py"
+     },
+     "content": "safe_cast_to_index(np i4) -> Int64Index int64\nsafe_cast_to_index(pd.Index(i4)) -> Int64Index int64\nsafe_cast_to_index(Variable i4) -> Int64Index int64\nsafe_cast_to_index(DataArray i4) -> Int64Index int64\nsafe_cast_to_index(PandasIndexingAdapter) -> Int64Index int64\nsafe_cast_to_index(PandasIndex) -> Int64Index int64\nPandasIndex(arr,'a').index -> Int64Index int64\nPandasIndex(arr,'a').coord_dtype: int32\ncreate_variables() dtype: int64 int64\ncreate_variables({'a': Variable i4}) dtype: int64 int64\npd.Index(arr, dtype='int32').dtype: int64\npd.Index(arr, dtype=np.int32).dtype: int64\npd.Index(arr.astype('i4')).dtype: int64\npd.Index(pd.array(arr, dtype='int32')).dtype: int64",
+     "note": "Candidate version: every safe_cast_to_index path (including the new integer branches) still yields Int64Index/int64; pandas 1.5.3 cannot hold an int32 index here (pd.Index(arr, dtype='int32') is int64). PandasIndex.coord_dtype is int32 but create_variables returns int64.",
+     "round": 4,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E5",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C30",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/testbed"
+      ],
+      "script": "/tmp/sdsl_work/int32_paths.py"
+     },
+     "content": "ds.isel(a=[0])['a'].dtype: int64\nds.sel(a=1)['a'].dtype: int64\nds.isel(a=slice(0,1))['a'].dtype: int64\nds.copy()['a'].dtype: int64\nds.reset_index('a')['a'].dtype: int64\nds.rename({'a':'aa'})['aa'].dtype: int64\nxr.concat([ds, ds], dim='a')['a'].dtype: int64",
+     "note": "Candidate version: all these operations on an int32 coordinate give int64.",
+     "round": 4,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E6",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C31",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/tmp/sdsl_work/buggy_repo"
+      ],
+      "script": "/tmp/sdsl_work/int32_paths.py"
+     },
+     "content": "ds.isel(a=[0])['a'].dtype: int32\nds.sel(a=1)['a'].dtype: int32\nds.isel(a=slice(0,1))['a'].dtype: int32\nds.copy()['a'].dtype: int32\nds.reset_index('a')['a'].dtype: int32\nds.rename({'a':'aa'})['aa'].dtype: int32\nxr.concat([ds, ds], dim='a')['a'].dtype: int32",
+     "note": "Buggy version: the same operations keep int32.",
+     "round": 4,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E7",
+     "kind": "code",
+     "role": "specification",
+     "file": "xarray/core/indexes.py",
+     "start_line": 307,
+     "end_line": 329,
+     "content": "    def __init__(self, array: Any, dim: Hashable, coord_dtype: Any = None):\n        # make a shallow copy: cheap and because the index name may be updated\n        # here or in other constructors (cannot use pd.Index.rename as this\n        # constructor is also called from PandasMultiIndex)\n        if hasattr(array, 'dtype') and array.dtype.kind in 'iu':\n            # Preserve integer dtypes\n            index = pd.Index(array, dtype=array.dtype)\n        else:\n            index = safe_cast_to_index(array).copy()\n\n        if index.name is None:\n            index.name = dim\n\n        self.index = index\n        self.dim = dim\n\n        if coord_dtype is None:\n            if hasattr(array, 'dtype') and array.dtype.kind in 'iu':\n                # Preserve integer dtypes\n                coord_dtype = array.dtype\n            else:\n                coord_dtype = get_valid_numpy_dtype(index)\n        self.coord_dtype = coord_dtype",
+     "note": "Candidate PandasIndex.__init__: for integer arrays it builds pd.Index(array, dtype=array.dtype) (which pandas 1.5.3 still returns as int64) and sets coord_dtype = array.dtype (int32), so index dtype and coord_dtype disagree.",
+     "round": 4
+    },
+    {
+     "id": "E8",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C23",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/testbed"
+      ],
+      "script": "/tmp/sdsl_work/more_dtypes.py"
+     },
+     "content": "float32 coord: float32 float32\nint16 coord: int64 int64",
+     "note": "Candidate version: float32 coord preserved, but int16 coord becomes int64 (buggy version kept int16).",
+     "round": 4,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E9",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C24",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/tmp/sdsl_work/buggy_repo"
+      ],
+      "script": "/tmp/sdsl_work/more_dtypes.py"
+     },
+     "content": "float32 coord: float32 float32\nint16 coord: int16 int16",
+     "note": "Buggy version: float32 and int16 coords both preserved.",
+     "round": 4,
+     "exercises": "real_code"
+    }
+   ],
+   "new_evidence_ids": [
+    "E1",
+    "E2",
+    "E3",
+    "E4",
+    "E5",
+    "E6",
+    "E7",
+    "E8",
+    "E9"
+   ],
+   "errors": [],
+   "seconds": 25.0
+  },
+  {
+   "request": "On the candidate version, check whether the new PandasMultiIndex.stack code that casts the factorization codes (labels) to the level variable's dtype can corrupt a multi-index: build a dataset with an int8 (or int16) level coordinate having more distinct values than the dtype can hold as codes, e.g. np.arange(200, dtype='i1')? (i1 max 127) \u2014 use np.arange(200).astype('int16') is fine; instead use a level with 200 distinct values and dtype int8 impossible. Better: create a level coordinate of dtype int8 with 100 distinct values (codes 0..99 fit) and one with dtype uint8 and 200 distinct values (codes 0..199 fit in uint8). Then check whether stack/unstack round-trips values correctly, and whether the resulting MultiIndex codes dtype is the level dtype. Also check a case where codes exceed the level dtype range: a level coordinate of dtype int8 with 200 distinct values is impossible, but a level of dtype int8 with 100 values stacked twice (2 levels) gives codes up to 99 \u2014 fine. Instead test: level dtype int8 with 100 values, then stack with another level of 100 values -> codes still 0..99. So test whether codes cast to int8 can overflow when the number of levels exceeds 127: create a level coordinate of dtype int8 with 200 distinct values by using values 0..199 cast to int8 (wraps) \u2014 skip. Just report: does the candidate's labels.astype(var.dtype) change the MultiIndex codes dtype, and does unstack still return correct values for an int8 level with 100 distinct values?",
+   "ended_by": "report",
+   "rounds": 7,
+   "report": {
+    "evidence_ids": [
+     "E10",
+     "E11",
+     "E12",
+     "E13",
+     "E14",
+     "E15",
+     "E16"
+    ],
+    "summary": "Candidate PandasMultiIndex.stack (xarray/core/indexes.py:750-768) factorizes each level and, for integer level variables, does `labels = labels.astype(var.dtype)` (line 755) and again `x.ravel().astype(var.dtype)` on the meshgrid labels (line 762) before `pd.MultiIndex(levels, labels, ...)` (line 765).\n\nDoes labels.astype(var.dtype) change the MultiIndex codes dtype? Yes, but only when the level variable's dtype is narrower than what pandas would pick. Measured on the candidate:\n- int8 level coordinate with 100 distinct values (codes 0..99): codes dtype int8 (buggy: also int8, since pandas picks int8 for 100 codes); stack/unstack round-trip values equal=True; but unstack returns int64 (buggy: int8) and the stacked coordinate dtype is int64 (buggy: int8).\n- int8 with 128 distinct values: candidate codes dtype int16 (0..127), buggy int16 too; unstack candidate int64 vs buggy int8.\n- int8 with 129 distinct values (codes 0..128) and int8 with 200 distinct values (-100..99): candidate stack RAISES ValueError \"On level 0, code value (-128) < -1\" because labels.astype('int8') wraps codes >=128 to negative; buggy version stacks fine (codes int16, 0..128 / 0..199) and unstack returns int8 with values equal to the original. Direct pandas check confirms the mechanism: pd.MultiIndex with int8 codes 0..199 raises the same ValueError, while int64 codes are stored as int16.\n- uint8 with 200 and 256 distinct values, int16 with 200, int32 with 200: candidate stacks fine, codes dtype int16 (pandas' choice, not the level dtype), values round-trip equal, but unstack returns uint64/int64 instead of the original uint8/int16/int32.\n- Note: for an int8 *index* (dimension) coordinate, the candidate has already upcast it to int64 (E16), so var.dtype is int64 and no overflow occurs; the overflow reproduces with a non-index int8 coordinate (e.g. coords={'a': np.arange(n), 'lab': ('a', lab)}).\n\nSo: the cast does change codes dtype in the narrow-dtype case, unstack still returns correct values for an int8 level with 100 distinct values (but with dtype int64 instead of int8), and the cast can corrupt/abort stack when the number of distinct values exceeds the level dtype's range."
+   },
+   "summary": "Candidate PandasMultiIndex.stack (xarray/core/indexes.py:750-768) factorizes each level and, for integer level variables, does `labels = labels.astype(var.dtype)` (line 755) and again `x.ravel().astype(var.dtype)` on the meshgrid labels (line 762) before `pd.MultiIndex(levels, labels, ...)` (line 765).\n\nDoes labels.astype(var.dtype) change the MultiIndex codes dtype? Yes, but only when the level variable's dtype is narrower than what pandas would pick. Measured on the candidate:\n- int8 level coordinate with 100 distinct values (codes 0..99): codes dtype int8 (buggy: also int8, since pandas picks int8 for 100 codes); stack/unstack round-trip values equal=True; but unstack returns int64 (buggy: int8) and the stacked coordinate dtype is int64 (buggy: int8).\n- int8 with 128 distinct values: candidate codes dtype int16 (0..127), buggy int16 too; unstack candidate int64 vs buggy int8.\n- int8 with 129 distinct values (codes 0..128) and int8 with 200 distinct values (-100..99): candidate stack RAISES ValueError \"On level 0, code value (-128) < -1\" because labels.astype('int8') wraps codes >=128 to negative; buggy version stacks fine (codes int16, 0..128 / 0..199) and unstack returns int8 with values equal to the original. Direct pandas check confirms the mechanism: pd.MultiIndex with int8 codes 0..199 raises the same ValueError, while int64 codes are stored as int16.\n- uint8 with 200 and 256 distinct values, int16 with 200, int32 with 200: candidate stacks fine, codes dtype int16 (pandas' choice, not the level dtype), values round-trip equal, but unstack returns uint64/int64 instead of the original uint8/int16/int32.\n- Note: for an int8 *index* (dimension) coordinate, the candidate has already upcast it to int64 (E16), so var.dtype is int64 and no overflow occurs; the overflow reproduces with a non-index int8 coordinate (e.g. coords={'a': np.arange(n), 'lab': ('a', lab)}).\n\nSo: the cast does change codes dtype in the narrow-dtype case, unstack still returns correct values for an int8 level with 100 distinct values (but with dtype int64 instead of int8), and the cast can corrupt/abort stack when the number of distinct values exceeds the level dtype's range.",
+   "unclear": null,
+   "evidence": [
+    {
+     "id": "E10",
+     "kind": "code",
+     "role": "specification",
+     "file": "xarray/core/indexes.py",
+     "start_line": 750,
+     "end_line": 768,
+     "content": "        # Factorize each level and preserve dtypes\n        split_labels_levels = []\n        for lev, var in zip(level_indexes, variables.values()):\n            labels, levs = lev.factorize()\n            if var.dtype.kind in 'iu':\n                labels = labels.astype(var.dtype)\n                levs = pd.Index(levs, dtype=var.dtype)\n            split_labels_levels.append((labels, levs))\n        split_labels, levels = zip(*split_labels_levels)\n\n        # Create meshgrid and preserve dtypes\n        labels_mesh = np.meshgrid(*split_labels, indexing=\"ij\")\n        labels = [x.ravel().astype(var.dtype) if var.dtype.kind in 'iu' else x.ravel() \n                 for x, var in zip(labels_mesh, variables.values())]\n\n        index = pd.MultiIndex(levels, labels, sortorder=0, names=variables.keys())\n        level_coords_dtype = {k: var.dtype for k, var in variables.items()}\n\n        return cls(index, dim, level_coords_dtype=level_coords_dtype)",
+     "note": "Candidate PandasMultiIndex.stack: lines 750-757 factorize each level and, for integer level variables, do `labels = labels.astype(var.dtype)` and `levs = pd.Index(levs, dtype=var.dtype)`; lines 760-763 cast the meshgrid labels again with `x.ravel().astype(var.dtype)`; line 765 builds pd.MultiIndex(levels, labels, ...).",
+     "round": 7
+    },
+    {
+     "id": "E11",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C41",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/testbed"
+      ],
+      "script": "/tmp/sdsl_work/codes_overflow2.py"
+     },
+     "content": "--- int8, 100 distinct (codes 0..99 fit int8) | lab dtype int8 | n distinct 100\n  level dtypes: [dtype('int64')]\n  codes dtypes: [dtype('int8')]\n  codes min/max: [(0, 99)]\n  nlevels: [100]\n  st['lab'].dtype: int8\n  st['lab'].values[:5]: [0 1 2 3 4]\n  get_level_values unique count: 100\n  unstack lab dtype: int64 equal: True\n  unstack a equal: True\n--- int8, 128 distinct (codes 0..127 fit int8) | lab dtype int8 | n distinct 128\n  level dtypes: [dtype('int64')]\n  codes dtypes: [dtype('int16')]\n  codes min/max: [(0, 127)]\n  nlevels: [128]\n  st['lab'].dtype: int8\n  st['lab'].values[:5]: [0 1 2 3 4]\n  get_level_values unique count: 128\n  unstack lab dtype: int64 equal: True\n  unstack a equal: True\n--- int8, 129 distinct (codes 0..128 overflow int8) | lab dtype int8 | n distinct 129\n  stack RAISED: ValueError On level 0, code value (-128) < -1\n--- int8, 200 distinct (-100..99) | lab dtype int8 | n distinct 200\n  stack RAISED: ValueError On level 0, code value (-128) < -1",
+     "note": "Candidate version: for an int8 level coordinate, codes dtype becomes int8 when 100 distinct values (0..99) and stack/unstack round-trips values correctly, but unstack returns int64 instead of int8. With 129 or 200 distinct int8 values the codes 0..128/0..199 overflow int8 and stack raises ValueError \"On level 0, code value (-128) < -1\".",
+     "round": 7,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E12",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C42",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/tmp/sdsl_work/buggy_repo"
+      ],
+      "script": "/tmp/sdsl_work/codes_overflow2.py"
+     },
+     "content": "--- int8, 100 distinct (codes 0..99 fit int8) | lab dtype int8 | n distinct 100\n  level dtypes: [dtype('int64')]\n  codes dtypes: [dtype('int8')]\n  codes min/max: [(0, 99)]\n  nlevels: [100]\n  st['lab'].dtype: int8\n  st['lab'].values[:5]: [0 1 2 3 4]\n  get_level_values unique count: 100\n  unstack lab dtype: int8 equal: True\n  unstack a equal: True\n--- int8, 128 distinct (codes 0..127 fit int8) | lab dtype int8 | n distinct 128\n  level dtypes: [dtype('int64')]\n  codes dtypes: [dtype('int16')]\n  codes min/max: [(0, 127)]\n  nlevels: [128]\n  st['lab'].dtype: int8\n  st['lab'].values[:5]: [0 1 2 3 4]\n  get_level_values unique count: 128\n  unstack lab dtype: int8 equal: True\n  unstack a equal: True\n--- int8, 129 distinct (codes 0..128 overflow int8) | lab dtype int8 | n distinct 129\n  level dtypes: [dtype('int64')]\n  codes dtypes: [dtype('int16')]\n  codes min/max: [(0, 128)]\n  nlevels: [129]\n  st['lab'].dtype: int8\n  st['lab'].values[:5]: [0 1 2 3 4]\n  get_level_values unique count: 129\n  unstack lab dtype: int8 equal: True\n  unstack a equal: True\n--- int8, 200 distinct (-100..99) | lab dtype int8 | n distinct 200\n  level dtypes: [dtype('int64')]\n  codes dtypes: [dtype('int16')]\n  codes min/max: [(0, 199)]\n  nlevels: [200]\n  st['lab'].dtype: int8\n  st['lab'].values[:5]: [-100  -99  -98  -97  -96]\n  get_level_values unique count: 200\n  unstack lab dtype: int8 equal: True\n  unstack a equal: True",
+     "note": "Buggy version baseline: codes dtype is int16 (pandas' own choice) for 128/129/200 distinct int8 values, stack never raises, and unstack returns int8 for all cases.",
+     "round": 7,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E13",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C41",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/testbed"
+      ],
+      "script": "/tmp/sdsl_work/codes_overflow2.py"
+     },
+     "content": "--- uint8, 200 distinct (codes 0..199 fit uint8) | lab dtype uint8 | n distinct 200\n  level dtypes: [dtype('uint64')]\n  codes dtypes: [dtype('int16')]\n  codes min/max: [(0, 199)]\n  nlevels: [200]\n  st['lab'].dtype: uint8\n  st['lab'].values[:5]: [0 1 2 3 4]\n  get_level_values unique count: 200\n  unstack lab dtype: uint64 equal: True\n  unstack a equal: True\n--- uint8, 256 distinct (codes 0..255 fit uint8) | lab dtype uint8 | n distinct 256\n  level dtypes: [dtype('uint64')]\n  codes dtypes: [dtype('int16')]\n  codes min/max: [(0, 255)]\n  nlevels: [256]\n  st['lab'].dtype: uint8\n  st['lab'].values[:5]: [0 1 2 3 4]\n  get_level_values unique count: 256\n  unstack lab dtype: uint64 equal: True\n  unstack a equal: True\n--- int16, 200 distinct | lab dtype int16 | n distinct 200\n  level dtypes: [dtype('int64')]\n  codes dtypes: [dtype('int16')]\n  codes min/max: [(0, 199)]\n  nlevels: [200]\n  st['lab'].dtype: int16\n  st['lab'].values[:5]: [0 1 2 3 4]\n  get_level_values unique count: 200\n  unstack lab dtype: int64 equal: True\n  unstack a equal: True\n--- int32, 200 distinct | lab dtype int32 | n distinct 200\n  level dtypes: [dtype('int64')]\n  codes dtypes: [dtype('int16')]\n  codes min/max: [(0, 199)]\n  nlevels: [200]\n  st['lab'].dtype: int32\n  st['lab'].values[:5]: [0 1 2 3 4]\n  get_level_values unique count: 200\n  unstack lab dtype: int64 equal: True\n  unstack a equal: True",
+     "note": "Candidate version: uint8/int16/int32 levels with 200-256 distinct values stack without error and round-trip values correctly; codes dtype is int16 (pandas' choice, not the level dtype) and unstack returns int64/uint64 rather than the original uint8/int16/int32.",
+     "round": 7,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E14",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C38",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/testbed"
+      ],
+      "script": "/tmp/sdsl_work/codes_overflow.py"
+     },
+     "content": "codes_i8[:5] [0 1 2 3 4] codes_i8[128:132] [-128 -127 -126 -125]\nMultiIndex from int8 codes raised: ValueError On level 0, code value (-128) < -1\nMultiIndex from int64 codes: codes dtype int16 min/max 0 199",
+     "note": "Direct pandas 1.5.3 check: passing int8 codes 0..199 (wrapped to -128..) to pd.MultiIndex raises ValueError \"On level 0, code value (-128) < -1\", while int64 codes are stored as int16. This is the mechanism by which the candidate's labels.astype(var.dtype) can break stack.",
+     "round": 7,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E15",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C35",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/testbed"
+      ],
+      "script": "/tmp/sdsl_work/multiindex_codes.py"
+     },
+     "content": "--- int8 level, 100 distinct values\n  level dtypes: [dtype('int64')]\n  codes dtypes: [dtype('int8')]\n  codes min/max: [(0, 99)]\n  nlevels: [100]\n  n codes: [100]\n  index dtype: object\n  roundtrip a: orig dtype int64 back dtype int64 equal=True\n  stacked coord a: dtype int64 values[:10] [0 1 2 3 4 5 6 7 8 9]",
+     "note": "Candidate version, int8 index coordinate with 100 distinct values: MultiIndex codes dtype is int8 (changed from pandas' default), round-trip values equal, but the coordinate dtype is int64 (upcast) and unstack returns int64.",
+     "round": 7,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E16",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C35",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/testbed"
+      ],
+      "script": "/tmp/sdsl_work/multiindex_codes.py"
+     },
+     "content": "int8 200 distinct: dtype int8 unique 200 min/max -100 99\n--- int8 level, 200 distinct values (codes overflow int8)\n  level dtypes: [dtype('int64')]\n  codes dtypes: [dtype('int16')]\n  codes min/max: [(0, 199)]\n  nlevels: [200]\n  n codes: [200]\n  index dtype: object\n  roundtrip a: orig dtype int64 back dtype int64 equal=True\n  stacked coord a: dtype int64 values[:10] [-100  -99  -98  -97  -96  -95  -94  -93  -92  -91]",
+     "note": "Candidate version: when the int8 values are an index coordinate (dimension coordinate), the candidate has already upcast it to int64, so var.dtype is int64 and labels.astype(int64) does not overflow \u2014 codes stay int16 and stack succeeds. The overflow in E11 occurs only for a non-index int8 coordinate whose dtype is preserved as int8.",
+     "round": 7,
+     "exercises": "real_code"
+    }
+   ],
+   "new_evidence_ids": [
+    "E10",
+    "E11",
+    "E12",
+    "E13",
+    "E14",
+    "E15",
+    "E16"
+   ],
+   "errors": [],
+   "seconds": 50.3
+  }
+ ],
+ "investigator_notes": {
+  "index_build": "indexed 411 classes, 5753 functions; 0 files not parsed",
+  "index_build_patched": "indexed 411 classes, 5753 functions; 0 files not parsed",
+  "benzi_fingerprint": {
+   "same": false,
+   "only_local": [
+    "reproduce_stack_dtype.py"
+   ],
+   "only_sandbox": [],
+   "different": []
+  },
+  "benzi": "off: local candidate copy differs from the sandbox"
+ },
+ "errors": [],
+ "prompt_version": "desa-reviewer-v3",
+ "prompt_sha256": "a0938a787b59757be4ed81ec6559d3ba9fb9ae5bc66d4b28ccbe6bd2e74c4452",
+ "phase2_run": "20261212-230035",
+ "models": {
+  "reviewer": "deepseek/deepseek-v4.1-flash-1017",
+  "investigator": "deepseek/deepseek-v4.1-flash-1017"
+ },
+ "seconds": 213.3,
+ "llm_totals": {
+  "calls": 47,
+  "cached_calls": 0,
+  "prompt_tokens": 1594762,
+  "completion_tokens": 38091,
+  "reasoning_tokens": 29881,
+  "cost_usd": 0.028088428,
+  "failures": 0,
+  "retries": 0,
+  "seconds_waiting": 0.0,
+  "provider_mismatches": 0,
+  "loops_aborted": 0,
+  "loop_seconds": 0.0,
+  "served_providers": {
+   "Relace": 47
+  },
+  "by_role": {
+   "desa_reviewer": {
+    "calls": 7,
+    "cached_calls": 0,
+    "prompt_tokens": 754995,
+    "completion_tokens": 16303,
+    "cost_usd": 0.015863372
+   },
+   "desa_investigator": {
+    "calls": 40,
+    "cached_calls": 0,
+    "prompt_tokens": 839767,
+    "completion_tokens": 21788,
+    "cost_usd": 0.012225055999999998
+   }
+  }
+ },
+ "gold_free": true
+}

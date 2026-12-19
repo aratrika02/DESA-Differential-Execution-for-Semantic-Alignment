@@ -1,0 +1,230 @@
+{
+ "report": {
+  "summary": "The patch replaces `functools.partial(method.__get__(self, type(self)))` with a plain closure function `_wrapped_method` that is passed through `functools.update_wrapper(_wrapped_method, method)` before being handed to the decorators. The object a decorator receives as its `func` argument therefore changes from a `functools.partial` object (no `__name__`, `__doc__` of its own, no `__wrapped__`, no `__dict__` of the method, no `__module__`/`__annotations__`, signature `(arg, kwarg=1)`) to a real function carrying the original method's metadata (`__name__`, `__doc__`, `__qualname__`, `__module__`, `__annotations__`, `__dict__`, `__wrapped__`) and whose `inspect.signature` includes `self`. A second, independent effect: the `method.__get__(self, type(self))` lookup now happens lazily inside `_wrapped_method` at call time instead of eagerly when `_wrapper` starts, so decorators that never call `func` no longer trigger the descriptor's `__get__` (e.g. `classonlymethod`'s AttributeError). Only `django/utils/decorators.py` changed; no test files changed and the existing `decorators` + `utils_tests.test_decorators` suites pass on the patched tree.",
+  "changes": [
+   {
+    "where": "django/utils/decorators.py:40-44 (_multi_decorate._wrapper, new nested _wrapped_method)",
+    "condition": "Every call of a method decorated via method_decorator()/_multi_decorate(), i.e. any decorator that inspects the object it receives as `func` (reads __name__, __doc__, __qualname__, __module__, __annotations__, __dict__, __wrapped__, or calls inspect.signature / functools.wraps on it).",
+    "before": "bound_method = partial(method.__get__(self, type(self))) \u2014 the decorator receives a functools.partial object: func.__name__ raises AttributeError, func.__doc__ is partial's own docstring, func.__qualname__/__module__/__annotations__ are missing, func.__dict__ is empty, hasattr(func,'__wrapped__') is False, inspect.signature(func) == '(arg, kwarg=1)' (self already bound), and hasattr(func,'func'/'args'/'keywords') is True.",
+    "after": "bound_method = _wrapped_method, a real function defined as `def _wrapped_method(*args, **kwargs): return method.__get__(self, type(self))(*args, **kwargs)` and passed through update_wrapper(_wrapped_method, method): func.__name__ == 'method', func.__doc__ == the method's docstring, func.__qualname__ == 'A.method', func.__module__/__annotations__ present, func.__dict__ contains {'__wrapped__': <original function>}, hasattr(func,'__wrapped__') is True, inspect.signature(func) == '(self, arg, kwarg=1)', and the partial-specific attributes func/args/keywords are gone.",
+    "who_is_affected": "All callers of method_decorator() (django/utils/decorators.py:57) and hence _multi_decorate (django/utils/decorators.py:22), including django/contrib/admin/options.py:96 csrf_protect_m used on changeform_view/changelist_view/delete_view, django/contrib/admin/sites.py:385 login, django/contrib/admindocs/views.py:38 dispatch, django/contrib/auth/views.py, django/views/decorators/cache.py and debug.py, and any user code using @method_decorator.",
+    "evidence_ids": [
+     "C1",
+     "C2",
+     "C4",
+     "C5",
+     "C13",
+     "C14",
+     "C17",
+     "C18"
+    ]
+   },
+   {
+    "where": "django/utils/decorators.py:40-41 (method.__get__ moved into _wrapped_method body)",
+    "condition": "When a decorator applied by method_decorator() does not call the function it wraps (short-circuits, e.g. returns a constant or raises before calling func), or when the descriptor's __get__ raises.",
+    "before": "method.__get__(self, type(self)) is evaluated eagerly at the top of _wrapper, before any decorator runs, so a descriptor that raises on instance access (django.utils.decorators.classonlymethod, which raises AttributeError 'This method is available only on the class, not on instances.') makes the call fail even if the decorator never calls func: G short-circuit classonlymethod -> RAISED AttributeError.",
+    "after": "The descriptor lookup happens lazily inside _wrapped_method, so a short-circuiting decorator returns its value without ever touching the descriptor: G short-circuit classonlymethod -> 'short-circuited'. A decorator that does call through still raises the same AttributeError (H passthrough classonlymethod -> RAISED AttributeError), and a decorator that catches exceptions around func() now sees the AttributeError as a normal exception (P -> 'caught:AttributeError:...').",
+    "who_is_affected": "Methods decorated with @method_decorator(...) on top of @classonlymethod or any descriptor whose __get__ raises or has side effects; reached through method_decorator()/_multi_decorate() from any of the call sites listed above.",
+    "evidence_ids": [
+     "C1",
+     "C2",
+     "C13",
+     "C14",
+     "C17",
+     "C18"
+    ]
+   },
+   {
+    "where": "django/utils/decorators.py:43 (update_wrapper(_wrapped_method, method))",
+    "condition": "When the original method already carries custom attributes (set before decoration) or when the decorator reads func.__dict__ / uses functools.wraps(func) or inspect.unwrap(func).",
+    "before": "The partial object exposes none of the method's attributes: a custom attribute set on the raw function before decoration is invisible to the decorator (O -> '<missing>'), func.__dict__ is {} (K), inspect.unwrap(func).__name__ is '<none>' (S), and functools.wraps(func) inside the decorator copies nothing from the method (F still reports 'method'/'F doc' only because _wrapper itself is later update_wrapper'ed with method).",
+    "after": "update_wrapper copies the method's __dict__ (including pre-set custom attributes) and sets __wrapped__ on _wrapped_method: O -> 'set-before-decoration', K -> {'__wrapped__': <function K.method>}, S -> (True, 'method'), and functools.wraps(func) inside the decorator now propagates the method's __name__/__doc__.",
+    "who_is_affected": "Decorators applied through method_decorator() that rely on the wrapped callable's metadata or attributes, e.g. functools.wraps-based decorators in django/views/decorators/cache.py (never_cache, cache_control) and django/views/decorators/debug.py (sensitive_post_parameters), plus user decorators.",
+    "evidence_ids": [
+     "C1",
+     "C13",
+     "C14",
+     "C17",
+     "C18",
+     "C20",
+     "C11"
+    ]
+   },
+   {
+    "where": "django/utils/decorators.py:40-44 (unchanged behaviour for call-through decorators)",
+    "condition": "Decorators that simply call func(*args, **kwargs) and return its result, with no metadata inspection and no descriptor that raises.",
+    "before": "The partial forwards *args/**kwargs to the bound method; result is the method's return value (T identity dec -> 'T-result', U called twice -> ('U-result','U-result'), I short-circuit plain -> 'short-circuited').",
+    "after": "Identical results: T -> 'T-result', U -> ('U-result','U-result'), I -> 'short-circuited'; the only difference is that the bound method is re-created on each call of _wrapped_method rather than once per _wrapper invocation.",
+    "who_is_affected": "Ordinary @method_decorator usages such as django/contrib/admin/options.py csrf_protect_m, django/contrib/admin/sites.py login, django/contrib/admindocs/views.py dispatch \u2014 behaviour unchanged.",
+    "evidence_ids": [
+     "C13",
+     "C14",
+     "C17",
+     "C18",
+     "C26",
+     "C32"
+    ]
+   },
+   {
+    "where": "django/utils/decorators.py:3 (imports) and module scope",
+    "condition": "Module import of django.utils.decorators.",
+    "before": "from functools import partial, update_wrapper, wraps \u2014 partial was used at line 40.",
+    "after": "The import line is unchanged (partial is still imported) but `partial` is no longer referenced anywhere in the module; update_wrapper is now used in two places (line 19 and line 43). No new files, no signature or return-type changes: _multi_decorate still returns _wrapper and method_decorator still returns _dec.",
+    "who_is_affected": "Any importer of django.utils.decorators; no observable API change.",
+    "evidence_ids": [
+     "C1",
+     "C2",
+     "C24"
+    ]
+   }
+  ]
+ },
+ "evidence": [
+  {
+   "id": "C1",
+   "kind": "tool_result",
+   "tool": "get_source",
+   "tool_args": {
+    "file": "django/utils/decorators.py",
+    "start": 1,
+    "end": 80
+   },
+   "content": "django/utils/decorators.py:1| \"Functions that help with dynamically creating decorators for views.\"\ndjango/utils/decorators.py:2| \ndjango/utils/decorators.py:3| from functools import partial, update_wrapper, wraps\ndjango/utils/decorators.py:4| \ndjango/utils/decorators.py:5| \ndjango/utils/decorators.py:6| class classonlymethod(classmethod):\ndjango/utils/decorators.py:7|     def __get__(self, instance, cls=None):\ndjango/utils/decorators.py:8|         if instance is not None:\ndjango/utils/decorators.py:9|             raise AttributeError(\"This method is available only on the class, not on instances.\")\ndjango/utils/decorators.py:10|         return super().__get__(instance, cls)\ndjango/utils/decorators.py:11| \ndjango/utils/decorators.py:12| \ndjango/utils/decorators.py:13| def _update_method_wrapper(_wrapper, decorator):\ndjango/utils/decorators.py:14|     # _multi_decorate()'s bound_method isn't available in this scope. Cheat by\ndjango/utils/decorators.py:15|     # using it on a dummy function.\ndjango/utils/decorators.py:16|     @decorator\ndjango/utils/decorators.py:17|     def dummy(*args, **kwargs):\ndjango/utils/decorators.py:18|         pass\ndjango/utils/decorators.py:19|     update_wrapper(_wrapper, dummy)\ndjango/utils/decorators.py:20| \ndjango/utils/decorators.py:21| \ndjango/utils/decorators.py:22| def _multi_decorate(decorators, method):\ndjango/utils/decorators.py:23|     \"\"\"\ndjango/utils/decorators.py:24|     Decorate `method` with one or more function decorators. `decorators` can be\ndjango/utils/decorators.py:25|     a single decorator or an iterable of decorators.\ndjango/utils/decorators.py:26|     \"\"\"\ndjango/utils/decorators.py:27|     if hasattr(decorators, '__iter__'):\ndjango/utils/decorators.py:28|         # Apply a list/tuple of decorators if 'decorators' is one. Decorator\ndjango/utils/decorators.py:29|         # functions are applied so that the call order is the same as the\ndjango/utils/decorators.py:30|         # order in which they appear in the iterable.\ndjango/utils/decorators.py:31|         decorators = decorators[::-1]\ndjango/utils/decorators.py:32|     else:\ndjango/utils/decorators.py:33|         decorators = [decorators]\ndjango/utils/decorators.py:34| \ndjango/utils/decorators.py:35|     def _wrapper(self, *args, **kwargs):\ndjango/utils/decorators.py:36|         # bound_method has the signature that 'decorator' expects i.e. no\ndjango/utils/decorators.py:37|         # 'self' argument, but it's a closure over self so it can call\ndjango/utils/decorators.py:38|         # 'func'. Also, wrap method.__get__() in a function because new\ndjango/utils/decorators.py:39|         # attributes can't be set on bound method objects, only on functions.\ndjango/utils/decorators.py:40|         def _wrapped_method(*args, **kwargs):\ndjango/utils/decorators.py:41|             return method.__get__(self, type(self))(*args, **kwargs)\ndjango/utils/decorators.py:42|         # Preserve the original method attributes on the wrapper\ndjango/utils/decorators.py:43|         update_wrapper(_wrapped_method, method)\ndjango/utils/decorators.py:44|         bound_method = _wrapped_method\ndjango/utils/decorators.py:45|         for dec in decorators:\ndjango/utils/decorators.py:46|             bound_method = dec(bound_method)\ndjango/utils/decorators.py:47|         return bound_method(*args, **kwargs)\ndjango/utils/decorators.py:48| \ndjango/utils/decorators.py:49|     # Copy any attributes that a decorator adds to the function it decorates.\ndjango/utils/decorators.py:50|     for dec in decorators:\ndjango/utils/decorators.py:51|         _update_method_wrapper(_wrapper, dec)\ndjango/utils/decorators.py:52|     # Preserve any existing attributes of 'method', including the name.\ndjango/utils/decorators.py:53|     update_wrapper(_wrapper, method)\ndjango/utils/decorators.py:54|     return _wrapper\ndjango/utils/decorators.py:55| \ndjango/utils/decorators.py:56| \ndjango/utils/decorators.py:57| def method_decorator(decorator, name=''):\ndjango/utils/decorators.py:58|     \"\"\"\ndjango/utils/decorators.py:59|     Convert a function decorator into a method decorator\ndjango/utils/decorators.py:60|     \"\"\"\ndjango/utils/decorators.py:61|     # 'obj' can be a class or a function. If 'obj' is a function at the time it\ndjango/utils/decorators.py:62|     # is passed to _dec,  it will eventually be a method of the class it is\ndjango/utils/decorators.py:63|     # defined on. If 'obj' is a class, the 'name' is required to be the name\ndjango/utils/decorators.py:64|     # of the method that will be decorated.\ndjango/utils/decorators.py:65|     def _dec(obj):\ndjango/utils/decorators.py:66|         if not isinstance(obj, type):\ndjango/utils/decorators.py:67|             return _multi_decorate(decorator, obj)\ndjango/utils/decorators.py:68|         if not (name and hasattr(obj, name)):\ndjango/utils/decorators.py:69|             raise ValueError(\ndjango/utils/decorators.py:70|                 \"The keyword argument `name` must be the name of a method \"\ndjango/utils/decorators.py:71|                 \"of the decorated class: %s. Got '%s' instead.\" % (obj, name)\ndjango/utils/decorators.py:72|             )\ndjango/utils/decorators.py:73|         method = getattr(obj, name)\ndjango/utils/decorators.py:74|         if not callable(method):\ndjango/utils/decorators.py:75|             raise TypeError(\ndjango/utils/decorators.py:76|                 \"Cannot decorate '%s' as it isn't a callable attribute of \"\ndjango/utils/decorators.py:77|                 \"%s (%s).\" % (name, obj, method)\ndjango/utils/decorators.py:78|             )\ndjango/utils/decorators.py:79|         _wrapper = _multi_decorate(decorator, method)\ndjango/utils/decorators.py:80|         setattr(obj, name, _wrapper)"
+  },
+  {
+   "id": "C2",
+   "kind": "tool_result",
+   "tool": "get_source",
+   "tool_args": {
+    "file": "/tmp/sdsl_work/buggy_repo/django/utils/decorators.py",
+    "start": 1,
+    "end": 80
+   },
+   "content": "/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:1| \"Functions that help with dynamically creating decorators for views.\"\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:2| \n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:3| from functools import partial, update_wrapper, wraps\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:4| \n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:5| \n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:6| class classonlymethod(classmethod):\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:7|     def __get__(self, instance, cls=None):\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:8|         if instance is not None:\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:9|             raise AttributeError(\"This method is available only on the class, not on instances.\")\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:10|         return super().__get__(instance, cls)\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:11| \n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:12| \n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:13| def _update_method_wrapper(_wrapper, decorator):\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:14|     # _multi_decorate()'s bound_method isn't available in this scope. Cheat by\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:15|     # using it on a dummy function.\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:16|     @decorator\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:17|     def dummy(*args, **kwargs):\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:18|         pass\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:19|     update_wrapper(_wrapper, dummy)\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:20| \n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:21| \n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:22| def _multi_decorate(decorators, method):\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:23|     \"\"\"\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:24|     Decorate `method` with one or more function decorators. `decorators` can be\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:25|     a single decorator or an iterable of decorators.\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:26|     \"\"\"\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:27|     if hasattr(decorators, '__iter__'):\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:28|         # Apply a list/tuple of decorators if 'decorators' is one. Decorator\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:29|         # functions are applied so that the call order is the same as the\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:30|         # order in which they appear in the iterable.\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:31|         decorators = decorators[::-1]\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:32|     else:\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:33|         decorators = [decorators]\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:34| \n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:35|     def _wrapper(self, *args, **kwargs):\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:36|         # bound_method has the signature that 'decorator' expects i.e. no\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:37|         # 'self' argument, but it's a closure over self so it can call\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:38|         # 'func'. Also, wrap method.__get__() in a function because new\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:39|         # attributes can't be set on bound method objects, only on functions.\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:40|         bound_method = partial(method.__get__(self, type(self)))\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:41|         for dec in decorators:\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:42|             bound_method = dec(bound_method)\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:43|         return bound_method(*args, **kwargs)\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:44| \n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:45|     # Copy any attributes that a decorator adds to the function it decorates.\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:46|     for dec in decorators:\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:47|         _update_method_wrapper(_wrapper, dec)\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:48|     # Preserve any existing attributes of 'method', including the name.\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:49|     update_wrapper(_wrapper, method)\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:50|     return _wrapper\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:51| \n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:52| \n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:53| def method_decorator(decorator, name=''):\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:54|     \"\"\"\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:55|     Convert a function decorator into a method decorator\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:56|     \"\"\"\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:57|     # 'obj' can be a class or a function. If 'obj' is a function at the time it\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:58|     # is passed to _dec,  it will eventually be a method of the class it is\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:59|     # defined on. If 'obj' is a class, the 'name' is required to be the name\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:60|     # of the method that will be decorated.\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:61|     def _dec(obj):\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:62|         if not isinstance(obj, type):\n/tmp/sdsl_work/buggy_repo/django/utils/decorators.py:63| "
+  },
+  {
+   "id": "C4",
+   "kind": "tool_result",
+   "tool": "search_code",
+   "tool_args": {
+    "c": "_multi_decorate"
+   },
+   "content": "Found 4 code matches for '_multi_decorate'.\n\ndjango/utils/decorators.py:11| \ndjango/utils/decorators.py:12| \ndjango/utils/decorators.py:13| def _update_method_wrapper(_wrapper, decorator):\ndjango/utils/decorators.py:14|     # _multi_decorate()'s bound_method isn't available in this scope. Cheat by\ndjango/utils/decorators.py:15|     # using it on a dummy function.\ndjango/utils/decorators.py:16|     @decorator\ndjango/utils/decorators.py:17|     def dummy(*args, **kwargs):\n\ndjango/utils/decorators.py:19|     update_wrapper(_wrapper, dummy)\ndjango/utils/decorators.py:20| \ndjango/utils/decorators.py:21| \ndjango/utils/decorators.py:22| def _multi_decorate(decorators, method):\ndjango/utils/decorators.py:23|     \"\"\"\ndjango/utils/decorators.py:24|     Decorate `method` with one or more function decorators. `decorators` can be\ndjango/utils/decorators.py:25|     a single decorator or an iterable of decorators.\n\ndjango/utils/decorators.py:64|     # of the method that will be decorated.\ndjango/utils/decorators.py:65|     def _dec(obj):\ndjango/utils/decorators.py:66|         if not isinstance(obj, type):\ndjango/utils/decorators.py:67|             return _multi_decorate(decorator, obj)\ndjango/utils/decorators.py:68|         if not (name and hasattr(obj, name)):\ndjango/utils/decorators.py:69|             raise ValueError(\ndjango/utils/decorators.py:70|                 \"The keyword argument `name` must be the name of a method \"\n\ndjango/utils/decorators.py:76|                 \"Cannot decorate '%s' as it isn't a callable attribute of \"\ndjango/utils/decorators.py:77|                 \"%s (%s).\" % (name, obj, method)\ndjango/utils/decorators.py:78|             )\ndjango/utils/decorators.py:79|         _wrapper = _multi_decorate(decorator, method)\ndjango/utils/decorators.py:80|         setattr(obj, name, _wrapper)\ndjango/utils/decorators.py:81|         return obj\ndjango/utils/decorators.py:82|"
+  },
+  {
+   "id": "C5",
+   "kind": "tool_result",
+   "tool": "search_code",
+   "tool_args": {
+    "c": "method_decorator"
+   },
+   "content": "Found 62 code matches for 'method_decorator'.\n\ndjango/contrib/admin/options.py:39| from django.http.response import HttpResponseBase\ndjango/contrib/admin/options.py:40| from django.template.response import SimpleTemplateResponse, TemplateResponse\ndjango/contrib/admin/options.py:41| from django.urls import reverse\ndjango/contrib/admin/options.py:42| from django.utils.decorators import method_decorator\ndjango/contrib/admin/options.py:43| from django.utils.html import format_html\ndjango/contrib/admin/options.py:44| from django.utils.http import urlencode\ndjango/contrib/admin/options.py:45| from django.utils.safestring import mark_safe\n\ndjango/contrib/admin/options.py:93|     models.UUIDField: {'widget': widgets.AdminUUIDInputWidget},\ndjango/contrib/admin/options.py:94| }\ndjango/contrib/admin/options.py:95| \ndjango/contrib/admin/options.py:96| csrf_protect_m = method_decorator(csrf_protect)\ndjango/contrib/admin/options.py:97| \ndjango/contrib/admin/options.py:98| \ndjango/contrib/admin/options.py:99| class BaseModelAdmin(metaclass=forms.MediaDefiningClass):\n\ndjango/contrib/admin/sites.py:14| )\ndjango/contrib/admin/sites.py:15| from django.template.response import TemplateResponse\ndjango/contrib/admin/sites.py:16| from django.urls import NoReverseMatch, Resolver404, resolve, reverse\ndjango/contrib/admin/sites.py:17| from django.utils.decorators import method_decorator\ndjango/contrib/admin/sites.py:18| from django.utils.functional import LazyObject\ndjango/contrib/admin/sites.py:19| from django.utils.module_loading import import_string\ndjango/contrib/admin/sites.py:20| from django.utils.text import capfirst\n\ndjango/contrib/admin/sites.py:382|         request.current_app = self.name\ndjango/contrib/admin/sites.py:383|         return LogoutView.as_view(**defaults)(request)\ndjango/contrib/admin/sites.py:384| \ndjango/contrib/admin/sites.py:385|     @method_decorator(never_cache)\ndjango/contrib/admin/sites.py:386|     def login(self, request, extra_context=None):\ndjango/contrib/admin/sites.py:387|         \"\"\"\ndjango/contrib/admin/sites.py:388|         Display the login form for the given HttpRequest.\n\ndjango/contrib/admindocs/views.py:16| from django.template.engine import Engine\ndjango/contrib/admindocs/views.py:17| from django.urls import get_mod_func, get_resolver, get_urlconf\ndjango/contrib/admindocs/views.py:18| from django.utils._os import safe_join\ndjango/contrib/admindocs/views.py:19| from django.utils.decorators import method_decorator\ndjango/contrib/admindocs/views.py:20| from django.utils.functional import cached_property\ndjango/contrib/admindocs/views.py:21| from django.utils.inspect import (\ndjango/contrib/admindocs/views.py:22|     func_accepts_kwargs, func_accepts_var_args, get_func_full_args,\n\nNot shown (57): django/contrib/admindocs/views.py:38, django/contrib/auth/admin.py:15, django/contrib/auth/admin.py:21, django/contrib/auth/admin.py:22, django/contrib/auth/views.py:19, django/contrib/auth/views.py:52, django/contrib/auth/views.py:53, django/contrib/auth/views.py:54, django/contrib/auth/views.py:120, django/contrib/auth/views.py:224, django/contrib/auth/views.py:261, django/contrib/auth/views.py:262, django/contrib/auth/views.py:343, django/contrib/auth/views.py:344, django/contrib/auth/views.py:345, django/contrib/auth/views.py:366, django/utils/decorators.py:57, django/utils/decorators.py:89, django/views/decorators/cache.py:36, django/views/decorators/cache.py:54, django/views/decorators/debug.py:84, tests/decorators/tests.py:11, tests/decorators/tests.py:155, tests/decorators/tests.py:163, tests/decorators/tests.py:166, tests/decorators/tests.py:174, tests/decorators/tests.py:184, tests/decorators/tests.py:200, tests/decorators/tests.py:230, tests/decorators/tests.py:238. Narrow the search (e.g. *_in_file / *_in_class)."
+  },
+  {
+   "id": "C11",
+   "kind": "tool_result",
+   "tool": "get_source",
+   "tool_args": {
+    "file": "django/views/decorators/debug.py",
+    "start": 60,
+    "end": 100
+   },
+   "content": "django/views/decorators/debug.py:60|             cc = request.POST['credit_card']\ndjango/views/decorators/debug.py:61|             ...\ndjango/views/decorators/debug.py:62| \ndjango/views/decorators/debug.py:63|     * without any specified parameters, in which case consider all\ndjango/views/decorators/debug.py:64|       variables are sensitive:\ndjango/views/decorators/debug.py:65| \ndjango/views/decorators/debug.py:66|         @sensitive_post_parameters()\ndjango/views/decorators/debug.py:67|         def my_view(request)\ndjango/views/decorators/debug.py:68|             ...\ndjango/views/decorators/debug.py:69|     \"\"\"\ndjango/views/decorators/debug.py:70|     if len(parameters) == 1 and callable(parameters[0]):\ndjango/views/decorators/debug.py:71|         raise TypeError(\ndjango/views/decorators/debug.py:72|             'sensitive_post_parameters() must be called to use it as a '\ndjango/views/decorators/debug.py:73|             'decorator, e.g., use @sensitive_post_parameters(), not '\ndjango/views/decorators/debug.py:74|             '@sensitive_post_parameters.'\ndjango/views/decorators/debug.py:75|         )\ndjango/views/decorators/debug.py:76| \ndjango/views/decorators/debug.py:77|     def decorator(view):\ndjango/views/decorators/debug.py:78|         @functools.wraps(view)\ndjango/views/decorators/debug.py:79|         def sensitive_post_parameters_wrapper(request, *args, **kwargs):\ndjango/views/decorators/debug.py:80|             if not isinstance(request, HttpRequest):\ndjango/views/decorators/debug.py:81|                 raise TypeError(\ndjango/views/decorators/debug.py:82|                     \"sensitive_post_parameters didn't receive an HttpRequest \"\ndjango/views/decorators/debug.py:83|                     \"object. If you are decorating a classmethod, make sure \"\ndjango/views/decorators/debug.py:84|                     \"to use @method_decorator.\"\ndjango/views/decorators/debug.py:85|                 )\ndjango/views/decorators/debug.py:86|             if parameters:\ndjango/views/decorators/debug.py:87|                 request.sensitive_post_parameters = parameters\ndjango/views/decorators/debug.py:88|             else:\ndjango/views/decorators/debug.py:89|                 request.sensitive_post_parameters = '__ALL__'\ndjango/views/decorators/debug.py:90|             return view(request, *args, **kwargs)\ndjango/views/decorators/debug.py:91|         return sensitive_post_parameters_wrapper\ndjango/views/decorators/debug.py:92|     return decorator"
+  },
+  {
+   "id": "C13",
+   "kind": "tool_result",
+   "tool": "run_python",
+   "tool_args": {
+    "script": "/tmp/sdsl_work/cmp_decorators.py",
+    "args": [
+     "/testbed"
+    ]
+   },
+   "content": "$ python /tmp/sdsl_work/cmp_decorators.py /testbed\nexit code: 0\n--- stdout ---\nREPO = /testbed\ndecorators module file: /testbed/django/utils/decorators.py\nA name/doc/qualname -> ('method', 'docstring of method', 'A.method', 'A-result')\nB custom attr -> ('<missing>', 'B-result')\nC inspect.signature -> ('(self, arg, kwarg=1)', 'C-result')\nD setattr on func -> ('set-ok', 'D-result')\nE type of func -> ('function', False, True, True, 'E-result')\nF wraps(func) name/doc -> ('F-result', 'method', 'F doc')\nG short-circuit classonlymethod -> 'short-circuited'\nH passthrough classonlymethod -> RAISED AttributeError This method is available only on the class, not on instances.\nI short-circuit plain -> 'short-circuited'\nJ __self__/__func__ -> ('<missing>', False, 'J-result')\nK __dict__ -> ({'__wrapped__': <function K.method at 0x2ad482191af0>}, 'K-result')\nL two decorators -> ('outer:wrapper', ('method', 'L doc', 'L.method', 'L-result'))\n\n--- stderr ---\n"
+  },
+  {
+   "id": "C14",
+   "kind": "tool_result",
+   "tool": "run_python",
+   "tool_args": {
+    "script": "/tmp/sdsl_work/cmp_decorators.py",
+    "args": [
+     "/tmp/sdsl_work/buggy_repo"
+    ]
+   },
+   "content": "$ python /tmp/sdsl_work/cmp_decorators.py /tmp/sdsl_work/buggy_repo\nexit code: 0\n--- stdout ---\nREPO = /tmp/sdsl_work/buggy_repo\ndecorators module file: /tmp/sdsl_work/buggy_repo/django/utils/decorators.py\nA name/doc/qualname -> ('<missing>', 'partial(func, *args, **keywords) - new function with partial application\\n    of the given arguments and keywords.\\n', '<missing>', 'A-result')\nB custom attr -> ('<missing>', 'B-result')\nC inspect.signature -> ('(arg, kwarg=1)', 'C-result')\nD setattr on func -> ('set-ok', 'D-result')\nE type of func -> ('partial', True, False, False, 'E-result')\nF wraps(func) name/doc -> ('F-result', 'method', 'F doc')\nG short-circuit classonlymethod -> RAISED AttributeError This method is available only on the class, not on instances.\nH passthrough classonlymethod -> RAISED AttributeError This method is available only on the class, not on instances.\nI short-circuit plain -> 'short-circuited'\nJ __self__/__func__ -> ('<missing>', False, 'J-result')\nK __dict__ -> ({}, 'K-result')\nL two decorators -> ('outer:wrapper', ('<missing>', 'partial(func, *args, **keywords) - new function with partial application\\n    of the given arguments and keywords.\\n', '<missing>', 'L-result'))\n\n--- stderr ---\n"
+  },
+  {
+   "id": "C17",
+   "kind": "tool_result",
+   "tool": "run_python",
+   "tool_args": {
+    "script": "/tmp/sdsl_work/cmp2.py",
+    "args": [
+     "/testbed"
+    ]
+   },
+   "content": "$ python /tmp/sdsl_work/cmp2.py /testbed\nexit code: 0\n--- stdout ---\nREPO = /testbed\nM func.__name__ direct -> ('method', 'M-result')\nN partial attrs -> (False, False, False, 'N-result')\nO attr set before decoration -> ('set-before-decoration', 'O-result')\nP catching dec + classonlymethod -> ('caught:AttributeError:This method is available only on the class, not on instances.',)\nQ classmethod -> RAISED TypeError _wrapper() missing 1 required positional argument: 'self'\nR class-level signature -> ('(self, arg)', 'R-result')\nS inspect.unwrap -> (True, 'method', 'S-result')\nT identity dec -> 'T-result'\nU called twice -> ('U-result', 'U-result')\nV annotations -> ({'x': <class 'int'>, 'return': <class 'str'>}, 'V-result')\nW module -> ('__main__', 'W-result')\n\n--- stderr ---\n"
+  },
+  {
+   "id": "C18",
+   "kind": "tool_result",
+   "tool": "run_python",
+   "tool_args": {
+    "script": "/tmp/sdsl_work/cmp2.py",
+    "args": [
+     "/tmp/sdsl_work/buggy_repo"
+    ]
+   },
+   "content": "$ python /tmp/sdsl_work/cmp2.py /tmp/sdsl_work/buggy_repo\nexit code: 0\n--- stdout ---\nREPO = /tmp/sdsl_work/buggy_repo\nM func.__name__ direct -> RAISED AttributeError 'functools.partial' object has no attribute '__name__'\nN partial attrs -> (True, True, True, 'N-result')\nO attr set before decoration -> ('<missing>', 'O-result')\nP catching dec + classonlymethod -> RAISED AttributeError This method is available only on the class, not on instances.\nQ classmethod -> RAISED TypeError _wrapper() missing 1 required positional argument: 'self'\nR class-level signature -> ('(arg)', 'R-result')\nS inspect.unwrap -> (False, '<none>', 'S-result')\nT identity dec -> 'T-result'\nU called twice -> ('U-result', 'U-result')\nV annotations -> ('<missing>', 'V-result')\nW module -> ('<missing>', 'W-result')\n\n--- stderr ---\n"
+  },
+  {
+   "id": "C20",
+   "kind": "tool_result",
+   "tool": "get_source",
+   "tool_args": {
+    "file": "django/views/decorators/cache.py",
+    "start": 1,
+    "end": 70
+   },
+   "content": "django/views/decorators/cache.py:1| from functools import wraps\ndjango/views/decorators/cache.py:2| \ndjango/views/decorators/cache.py:3| from django.http import HttpRequest\ndjango/views/decorators/cache.py:4| from django.middleware.cache import CacheMiddleware\ndjango/views/decorators/cache.py:5| from django.utils.cache import add_never_cache_headers, patch_cache_control\ndjango/views/decorators/cache.py:6| from django.utils.decorators import decorator_from_middleware_with_args\ndjango/views/decorators/cache.py:7| \ndjango/views/decorators/cache.py:8| \ndjango/views/decorators/cache.py:9| def cache_page(timeout, *, cache=None, key_prefix=None):\ndjango/views/decorators/cache.py:10|     \"\"\"\ndjango/views/decorators/cache.py:11|     Decorator for views that tries getting the page from the cache and\ndjango/views/decorators/cache.py:12|     populates the cache if the page isn't in the cache yet.\ndjango/views/decorators/cache.py:13| \ndjango/views/decorators/cache.py:14|     The cache is keyed by the URL and some data from the headers.\ndjango/views/decorators/cache.py:15|     Additionally there is the key prefix that is used to distinguish different\ndjango/views/decorators/cache.py:16|     cache areas in a multi-site setup. You could use the\ndjango/views/decorators/cache.py:17|     get_current_site().domain, for example, as that is unique across a Django\ndjango/views/decorators/cache.py:18|     project.\ndjango/views/decorators/cache.py:19| \ndjango/views/decorators/cache.py:20|     Additionally, all headers from the response's Vary header will be taken\ndjango/views/decorators/cache.py:21|     into account on caching -- just like the middleware does.\ndjango/views/decorators/cache.py:22|     \"\"\"\ndjango/views/decorators/cache.py:23|     return decorator_from_middleware_with_args(CacheMiddleware)(\ndjango/views/decorators/cache.py:24|         page_timeout=timeout, cache_alias=cache, key_prefix=key_prefix,\ndjango/views/decorators/cache.py:25|     )\ndjango/views/decorators/cache.py:26| \ndjango/views/decorators/cache.py:27| \ndjango/views/decorators/cache.py:28| def cache_control(**kwargs):\ndjango/views/decorators/cache.py:29|     def _cache_controller(viewfunc):\ndjango/views/decorators/cache.py:30|         @wraps(viewfunc)\ndjango/views/decorators/cache.py:31|         def _cache_controlled(request, *args, **kw):\ndjango/views/decorators/cache.py:32|             if not isinstance(request, HttpRequest):\ndjango/views/decorators/cache.py:33|                 raise TypeError(\ndjango/views/decorators/cache.py:34|                     \"cache_control didn't receive an HttpRequest. If you are \"\ndjango/views/decorators/cache.py:35|                     \"decorating a classmethod, be sure to use \"\ndjango/views/decorators/cache.py:36|                     \"@method_decorator.\"\ndjango/views/decorators/cache.py:37|                 )\ndjango/views/decorators/cache.py:38|             response = viewfunc(request, *args, **kw)\ndjango/views/decorators/cache.py:39|             patch_cache_control(response, **kwargs)\ndjango/views/decorators/cache.py:40|             return response\ndjango/views/decorators/cache.py:41|         return _cache_controlled\ndjango/views/decorators/cache.py:42|     return _cache_controller\ndjango/views/decorators/cache.py:43| \ndjango/views/decorators/cache.py:44| \ndjango/views/decorators/cache.py:45| def never_cache(view_func):\ndjango/views/decorators/cache.py:46|     \"\"\"\ndjango/views/decorators/cache.py:47|     Decorator that adds headers to a response so that it will never be cached.\ndjango/views/decorators/cache.py:48|     \"\"\"\ndjango/views/decorators/cache.py:49|     @wraps(view_func)\ndjango/views/decorators/cache.py:50|     def _wrapped_view_func(request, *args, **kwargs):\ndjango/views/decorators/cache.py:51|         if not isinstance(request, HttpRequest):\ndjango/views/decorators/cache.py:52|             raise TypeError(\ndjango/views/decorators/cache.py:53|                 \"never_cache didn't receive an HttpRequest. If you are \"\ndjango/views/decorators/cache.py:54|                 \"decorating a classmethod, be sure to use @method_decorator.\"\ndjango/views/decorators/cache.py:55|             )\ndjango/views/decorators/cache.py:56|         response = view_func(request, *args, **kwargs)\ndjango/views/decorators/cache.py:57|         add_never_cache_headers(response)\ndjango/views/decorators/cache.py:58|         return response\ndjango/views/decorators/cache.py:59|     return _wrapped_view_func"
+  },
+  {
+   "id": "C24",
+   "kind": "tool_result",
+   "tool": "run_python",
+   "tool_args": {
+    "script": "/tmp/sdsl_work/treediff.py"
+   },
+   "content": "$ python /tmp/sdsl_work/treediff.py \nexit code: 0\n--- stdout ---\nFiles /tmp/sdsl_work/buggy_repo/django/utils/decorators.py and /testbed/django/utils/decorators.py differ\n\nSTDERR \n\n--- stderr ---\n"
+  },
+  {
+   "id": "C26",
+   "kind": "tool_result",
+   "tool": "search_code_in_file",
+   "tool_args": {
+    "c": "csrf_protect_m",
+    "file": "django/contrib/admin/options.py"
+   },
+   "content": "Found 4 code matches for 'csrf_protect_m' in 'django/contrib/admin/options.py'.\n\ndjango/contrib/admin/options.py:93|     models.UUIDField: {'widget': widgets.AdminUUIDInputWidget},\ndjango/contrib/admin/options.py:94| }\ndjango/contrib/admin/options.py:95| \ndjango/contrib/admin/options.py:96| csrf_protect_m = method_decorator(csrf_protect)\ndjango/contrib/admin/options.py:97| \ndjango/contrib/admin/options.py:98| \ndjango/contrib/admin/options.py:99| class BaseModelAdmin(metaclass=forms.MediaDefiningClass):\n\ndjango/contrib/admin/options.py:1543|         url = reverse('admin:index', current_app=self.admin_site.name)\ndjango/contrib/admin/options.py:1544|         return HttpResponseRedirect(url)\ndjango/contrib/admin/options.py:1545| \ndjango/contrib/admin/options.py:1546|     @csrf_protect_m\ndjango/contrib/admin/options.py:1547|     def changeform_view(self, request, object_id=None, form_url='', extra_context=None):\ndjango/contrib/admin/options.py:1548|         with transaction.atomic(using=router.db_for_write(self.model)):\ndjango/contrib/admin/options.py:1549|             return self._changeform_view(request, object_id, form_url, extra_context)\n\ndjango/contrib/admin/options.py:1695|             return queryset\ndjango/contrib/admin/options.py:1696|         return queryset.filter(pk__in=object_pks)\ndjango/contrib/admin/options.py:1697| \ndjango/contrib/admin/options.py:1698|     @csrf_protect_m\ndjango/contrib/admin/options.py:1699|     def changelist_view(self, request, extra_context=None):\ndjango/contrib/admin/options.py:1700|         \"\"\"\ndjango/contrib/admin/options.py:1701|         The 'change list' admin view for this model.\n\ndjango/contrib/admin/options.py:1858|         \"\"\"\ndjango/contrib/admin/options.py:1859|         return get_deleted_objects(objs, request, self.admin_site)\ndjango/contrib/admin/options.py:1860| \ndjango/contrib/admin/options.py:1861|     @csrf_protect_m\ndjango/contrib/admin/options.py:1862|     def delete_view(self, request, object_id, extra_context=None):\ndjango/contrib/admin/options.py:1863|         with transaction.atomic(using=router.db_for_write(self.model)):\ndjango/contrib/admin/options.py:1864|             return self._delete_view(request, object_id, extra_context)"
+  },
+  {
+   "id": "C32",
+   "kind": "tool_result",
+   "tool": "run_python",
+   "tool_args": {
+    "args": [
+     "/testbed"
+    ],
+    "script": "/tmp/sdsl_work/run_tests.py",
+    "timeout": 300
+   },
+   "content": "$ python /tmp/sdsl_work/run_tests.py /testbed\nexit code: 0\n--- stdout ---\nTesting against Django installed in '/testbed/django' with up to 18 processes\nFound 24 test(s).\nSystem check identified no issues (0 silenced).\n\n--- stderr ---\n........................\n----------------------------------------------------------------------\nRan 24 tests in 0.132s\n\nOK\n"
+  }
+ ],
+ "ended_by": "report",
+ "rounds": 20,
+ "error": null,
+ "prompt_version": "desa-patch-analysis-v1"
+}

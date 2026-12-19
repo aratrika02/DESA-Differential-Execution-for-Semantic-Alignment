@@ -1,0 +1,83 @@
+{
+ "report": {
+  "summary": "The patch touches four functions in Django's ORM aggregation path. (1) `Aggregate.resolve_expression` gains a branch that, when the query it is resolved against has `subquery=True` and the aggregate has a `default`, mutates `query.select` and possibly rewrites the matching `query.annotation_select` entry. (2) `SQLAggregateCompiler.as_sql` now iterates `annotation_select.items()` and emits `\"<expr> AS <alias>\"` for every outer column (previously bare expressions with no alias), adds a branch that rewrites a Coalesce-wrapping-aggregate annotation into `COALESCE((SELECT ... FROM <inner alias>), <default>)` while mutating many attributes of `self.query.inner_query`, and adds a `sql = '1'` fallback when the outer SELECT list is empty. (3) `Query.get_aggregation` appends the inner aggregate of Coalesce-wrapped annotations to `inner_query.select`, and replaces the final `dict(zip(...))` with a loop that substitutes `source_expressions[1].value` for any `None` result of a Coalesce-wrapped annotation. (4) `AggregateQuery.__init__` now copies `inner_query.select` into `self.select`. Runtime comparison (sqlite, in-memory) shows: the non-subquery aggregate path is unchanged; the subquery path (sliced / distinct / existing-annotation) with an aggregate `default` changed from `OperationalError: near \"FROM\": syntax error` to a valid `SELECT 1 FROM (...) subquery` returning an empty dict `{}` (the requested key is missing); the outer aggregate columns now carry aliases; and an explicit `Coalesce(Sum(...), 0)` in a sliced aggregate changed from returning `{'v': 30}` to raising `IndexError: list index out of range`. The `tests/aggregation` suite (109 tests) still passes on sqlite.",
+  "changes": [
+   {
+    "where": "django/db/models/sql/compiler.py::SQLAggregateCompiler.as_sql (lines 1714, 1723-1726)",
+    "condition": "Every query compiled by SQLAggregateCompiler, i.e. every `get_aggregation()` call that takes the subquery branch (group_by tuple, sliced queryset, existing annotations, distinct, or combinator). The `sql = '1'` fallback applies when `self.query.annotation_select` is empty, which is exactly the case for an aggregate with `default=` in that branch (the auto-generated Coalesce has `is_summary=False`, so it is not moved to the outer query).",
+    "before": "Outer columns were emitted as bare expressions (`sql.append(ann_sql)`), and an empty annotation_select produced the invalid SQL `SELECT  FROM (...) subquery`, which raised `django.db.utils.OperationalError: near \"FROM\": syntax error`.",
+    "after": "Each outer column is emitted as `'%s AS %s' % (ann_sql, self.quote_name_unless_alias(alias))`, and an empty SELECT list becomes `SELECT 1 FROM (...) subquery`, which executes and yields no columns. Observed: `Author.objects.all()[:1].aggregate(v=Sum('age', default=0))` -> before `OperationalError near \"FROM\"`, after `{}` (no 'v' key); same for `filter(age__gt=100)[:1]`, `distinct()`, and `annotate(x=F('age')+1)` variants. Non-default aggregates keep their values but gain an alias: before `SELECT SUM(\"__col1\") FROM (...)`, after `SELECT SUM(\"__col1\") AS \"v\" FROM (...)` (result `{'v': 30}` in both).",
+    "who_is_affected": "QuerySet.aggregate()/count()/exists() callers whose query is sliced, distinct, has existing annotations, a group_by tuple or a combinator, and that use an aggregate with `default=`; also any such caller reading the generated SQL text (aliases now present).",
+    "evidence_ids": [
+     "E1",
+     "E2",
+     "E3",
+     "E4",
+     "E5"
+    ]
+   },
+   {
+    "where": "django/db/models/sql/compiler.py::SQLAggregateCompiler.as_sql (lines 1677-1713)",
+    "condition": "An outer annotation in `self.query.annotation_select` that has `source_expressions` whose first element itself has `source_expressions` \u2014 i.e. a Coalesce (or other Func) wrapping an aggregate, with `is_summary=True` so it was moved to the outer AggregateQuery. Reached e.g. by `Author.objects.all()[:1].aggregate(v=Coalesce(Sum('age'), 0))`. Not reached for plain `Sum(...)`/`Count(...)` annotations (their first source expression is a Col with no source_expressions) nor for the auto-generated Coalesce of `Sum(default=...)` (is_summary False, so it stays in the inner query).",
+    "before": "The annotation was compiled normally and emitted as-is; `Author.objects.all()[:1].aggregate(v=Coalesce(Sum('age'), 0))` returned `{'v': 30}` with SQL `SELECT COALESCE(SUM(\"__col1\"), 0) FROM (SELECT \"probe_author\".\"age\" AS \"__col1\" FROM \"probe_author\" LIMIT 1) subquery`.",
+    "after": "The annotation SQL is replaced by `COALESCE((SELECT <inner expr> FROM <inner_query.get_initial_alias()>), <default>)` with params `inner_params + default_params`, and the inner query is mutated in place: `select` is appended to and then overwritten with `(source.source_expressions[0],)`, `annotation_select[alias]`, `annotations[alias]`, `annotation_select_mask = {alias}`, `values_select`, `group_by = None`, `default_cols = True`, `extra_select = {}`, `combinator = None`, `combined_queries = ()`. Observed: the same call now raises `IndexError: list index out of range` instead of returning `{'v': 30}`.",
+    "who_is_affected": "Callers of QuerySet.aggregate() that pass an explicit Coalesce (or any Func) around an aggregate together with a sliced/distinct/annotated/combinator queryset; also anything that inspects the inner query object after compilation, since its select/annotations/group_by/combinator attributes are overwritten.",
+    "evidence_ids": [
+     "E1",
+     "E2",
+     "E6",
+     "E7"
+    ]
+   },
+   {
+    "where": "django/db/models/sql/query.py::Query.get_aggregation (lines 488-494)",
+    "condition": "The subquery branch is taken (group_by tuple, is_sliced, existing_annotations, distinct or combinator) AND an entry of `outer_query.annotation_select` has `source_expressions` whose first element itself has `source_expressions` (a Coalesce/Func wrapping an aggregate).",
+    "before": "`inner_query.select` was left as computed by the preceding logic (possibly `()` or the pk fallback at line 487).",
+    "after": "`inner_query.select = inner_query.select + (source.source_expressions[0],)` appends the inner aggregate expression to the inner query's select tuple, so the inner subquery selects an extra column. In the runs performed the condition was not met for the auto-generated Coalesce of `Sum(default=...)` (is_summary False, so it is not in `outer_query.annotation_select`), so the generated inner SQL was unchanged in those cases.",
+    "who_is_affected": "QuerySet.aggregate()/count() on sliced, distinct, annotated or combinator querysets that aggregate a Coalesce-wrapped aggregate; the inner subquery's column list changes.",
+    "evidence_ids": [
+     "E3",
+     "E8"
+    ]
+   },
+   {
+    "where": "django/db/models/sql/query.py::Query.get_aggregation (lines 518-530)",
+    "condition": "Any call to get_aggregation() where a result value is `None` and the corresponding `outer_query.annotation_select[alias]` has `source_expressions` whose first element itself has `source_expressions` (Coalesce/Func wrapping an aggregate).",
+    "before": "`return dict(zip(outer_query.annotation_select, result))` \u2014 the converted DB values were returned unchanged, so a `None` result stayed `None`.",
+    "after": "A `final_result` dict is built; for each alias whose value is `None` and whose annotation is a Coalesce-wrapped aggregate, the value is replaced by `source.source_expressions[1].value` (the Python attribute of the second source expression). This assumes the second source expression is a `Value`; for a non-Value default (e.g. `Now()`, `RawSQL`, `Value(5)*Value(7)`) the `.value` attribute does not exist and an AttributeError would be raised. Keys and ordering are unchanged; the return type is still a dict.",
+    "who_is_affected": "Callers of QuerySet.aggregate() that pass an explicit Coalesce around an aggregate and get a NULL result; the returned dict value is now the Python-side default instead of None.",
+    "evidence_ids": [
+     "E3",
+     "E9"
+    ]
+   },
+   {
+    "where": "django/db/models/aggregates.py::Aggregate.resolve_expression (lines 68-78)",
+    "condition": "The aggregate has a non-None `default` (so the code reaches the wrapping step) AND the `query` argument is truthy with `query.subquery` True. In the `QuerySet.aggregate()` path the query is a plain clone with `subquery=False`, so this branch is not taken there; it is taken when an aggregate with a default is resolved against a query marked as a subquery (e.g. `Query.resolve_expression`, which sets `clone.subquery = True` before resolving annotations, as used by Subquery/Exists/`__in` subqueries).",
+    "before": "The method always ended with `return Coalesce(c, default, output_field=c._output_field_or_none)` and never touched the query object.",
+    "after": "When `query.subquery` is true it first sets `query.select = query.select or (c,)` (mutating the query's select list when it is empty), then, if `query.annotation_select` is non-empty, iterates it and for the entry whose value `is c` (identity check on the freshly copied aggregate) replaces it with a new `Coalesce(c, default, output_field=...)` and returns that object; otherwise it still returns `Coalesce(c, default, ...)`. Because `c` is a fresh copy from `super().resolve_expression`, the identity match normally fails, so the observable effect is the `query.select` mutation.",
+    "who_is_affected": "Code that resolves an aggregate with `default=` against a subquery-marked Query (subquery expressions, nested querysets); the query's select list and possibly its annotation_select entry are modified as a side effect of resolution.",
+    "evidence_ids": [
+     "E10",
+     "E11"
+    ]
+   },
+   {
+    "where": "django/db/models/sql/subqueries.py::AggregateQuery.__init__ (lines 166-167)",
+    "condition": "Every construction of an AggregateQuery, i.e. every `get_aggregation()` call that takes the subquery branch (line 447 of query.py).",
+    "before": "`self.select` kept the value set by `Query.__init__`, i.e. the empty tuple `()`.",
+    "after": "`self.select = inner_query.select` \u2014 the outer aggregate query's select tuple is set to the inner query's select tuple as it was at construction time (before get_aggregation later modifies `inner_query.select`). SQLAggregateCompiler.as_sql does not read `self.query.select`, so the generated outer SQL is unchanged by this line in the runs performed; the attribute value on the AggregateQuery object differs.",
+    "who_is_affected": "All aggregate()/count() calls that go through the subquery branch; code that inspects the AggregateQuery object's `select` attribute.",
+    "evidence_ids": [
+     "E12",
+     "E13"
+    ]
+   }
+  ]
+ },
+ "evidence": [],
+ "ended_by": "report",
+ "rounds": 20,
+ "error": null,
+ "prompt_version": "desa-patch-analysis-v1"
+}

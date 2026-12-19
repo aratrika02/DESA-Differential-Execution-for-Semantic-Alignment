@@ -1,0 +1,50 @@
+{
+  "instance_id": "django__django-16493",
+  "report": {
+    "observed": "WHAT THE CODE DOES (facts, all verified by running the real code):\n\n1. `FileField.__init__` (django/db/models/fields/files.py:235-257) sets `self.storage = storage or default_storage`. If that value is callable, it stashes the callable in `self._storage_callable` and replaces `self.storage` with the call result (validating it is a `Storage` instance, else TypeError). So after construction `self.storage` is always an evaluated Storage instance, never the callable.\n\n2. `FileField.deconstruct` (files.py:293-300) does:\n   `if self.storage is not default_storage: kwargs[\"storage\"] = getattr(self, \"_storage_callable\", self.storage)`.\n   The guard tests the EVALUATED storage. Therefore a callable that returns `default_storage` is treated as \"the default\" and the `storage` kwarg is dropped, even though `_storage_callable` holds the callable that should be emitted.\n\n3. Runtime confirmation (E3, run of /tmp/repro/reproduce.py against the real Django):\n   - callable returning default_storage -> deconstruct kwargs keys ['upload_to'], 'storage' in kwargs: False\n   - callable returning other_storage -> ['storage', 'upload_to'], 'storage' in kwargs: True\n   - the issue's random.choice callable (seed 0) -> [True, True, False, True, True, True] across six deconstruct() calls.\n\n4. The loss is permanent, not just cosmetic (E11): `Field.clone()` (fields/__init__.py:607-613) re-instantiates the field from deconstruct() kwargs. Cloning a FileField whose storage is a callable returning default_storage yields a clone with NO `_storage_callable` attribute and whose own deconstruct() also omits `storage`. `ModelState.from_model()` (state.py:767-779) clones every field this way, so migration state loses the callable.\n\n5. Downstream consumers of deconstruct() that make the instability visible: `MigrationAutodetector.deep_deconstruct()` (autodetector.py:52-88) recurses into field kwargs, and `_detect_changes` compares `old_field_dec != new_field_dec` (autodetector.py:1175-1180) to decide whether to emit an AlterField; `ModelState.__eq__` (state.py:973-984) compares `f1.deconstruct()[1:] == f2.deconstruct()[1:]`. A run of the real `MigrationAutodetector._detect_changes()` over states built with `ModelState.from_model()` from the random.choice callable (seed 0) showed the `storage` kwarg flipping True/True/True/False/False/False across runs (E14).\n\n6. Existing tests: `tests/file_storage/tests.py::FieldCallableFileStorageTests.test_deconstruction` (1012-1019) asserts deconstruction returns the ORIGINAL callable, not the evaluated value \u2014 but only for `callable_storage`, which returns the non-default `temp_storage` (tests/file_storage/models.py:26-27, 59-64). No test model uses a callable returning `default_storage`, so the bug is uncovered. Related tests at 973-1010 pin the behavior that the callable is evaluated once at __init__ and that a non-Storage return raises TypeError.\n\n7. Documentation: docs/ref/models/fields.txt:858-862 states `FileField.storage` is \"A storage object, or a callable which returns a storage object.\" `Field.deconstruct`'s docstring (fields/__init__.py:515-545) says kwargs must be serializable (top-level functions referenced by import path; Storage instances have their own deconstruct()) and that only parameters with their DEFAULT values should be omitted \u2014 the default for `storage` is None, not default_storage.",
+    "hypotheses": [
+      {
+        "statement": "The bug is the guard in FileField.deconstruct() at files.py:298: it compares the already-evaluated `self.storage` against `default_storage` instead of checking whether a storage callable was supplied (e.g. via `_storage_callable`). A callable returning default_storage is therefore misclassified as 'default' and its `storage` kwarg is dropped.",
+        "supporting": [
+          "E1",
+          "E2",
+          "E3",
+          "E11"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "Because Field.clone() and ModelState.from_model() round-trip fields through deconstruct(), the dropped kwarg is not merely hidden: the callable is permanently lost from migration state, and the resulting field no longer knows it had a callable storage.",
+        "supporting": [
+          "E11",
+          "E12",
+          "E13"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The instability of deconstruct() output (kwarg present or absent depending on what the callable returned at __init__ time) is what makes makemigrations alternate between including and omitting storage=... on the FileField, via the deep_deconstruct comparison in the autodetector.",
+        "supporting": [
+          "E8",
+          "E9",
+          "E14",
+          "E3"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "A correct fix must make deconstruct() emit the original callable whenever one was supplied, regardless of what it returns, while keeping the existing behavior that a plain (non-callable) default_storage is omitted and that a non-default Storage instance is emitted as itself.",
+        "supporting": [
+          "E4",
+          "E5",
+          "E6",
+          "E7",
+          "E15"
+        ],
+        "contradicting": []
+      }
+    ],
+    "unclear": "1) The exact expected output for the plain `FileField()` / `storage=None` case: the current code omits `storage` when `self.storage is default_storage`, and the existing test `test_file_field_storage_none_uses_default_storage` (tests/file_storage/tests.py:986-987) only checks `.storage`, not deconstruct(). Whether a fix should keep omitting `storage` for `storage=None` (and for an explicitly passed `default_storage` instance) is not pinned by any test I found. 2) In my autodetector run (E14) the printed operations were only the top-level 'Migration' container; I did not expand the per-app operation list, so the AlterField emission itself is inferred from the kwarg flip plus autodetector.py:1175-1180 rather than directly observed. 3) I found no release note or documentation text describing the #31941 fix or the callable-storage deconstruction contract beyond the `FileField.storage` attribute docs, so there is no doc statement about what deconstruct() should emit for a callable."
+  },
+  "note": "agent's own conclusions; not for the spec writer"
+}

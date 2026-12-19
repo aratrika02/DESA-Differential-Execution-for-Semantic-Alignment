@@ -1,0 +1,59 @@
+{
+  "instance_id": "pydata__xarray-6721",
+  "report": {
+    "observed": "FACTS (all verified by running the real code in this repo, offline, with a dict-backed zarr store that logs every key read):\n\n1. The bug reproduces exactly as reported. With `ds = xr.open_dataset(store, engine=\"zarr\", chunks=None, consolidated=False)` (lazy, non-dask), `ds.chunks` returns `{}` (the correct value) but reads all 12 chunk keys of the 200x300 array (13 store reads incl. metadata) \u2014 the whole array is loaded (E6, E12, E16).\n\n2. The failing path is: `Dataset.chunks` (dataset.py:2138) -> `get_chunksizes(self.variables.values())` (common.py:2020-2034) -> line 2026 `if hasattr(v.data, \"chunks\")` -> `Variable.data` (variable.py:337-342) -> since `_data` is a `MemoryCachedArray` and `is_duck_array(_data)` is False, falls through to `Variable.values` (512-515) -> `_as_array_or_item` -> `np.asarray` -> `MemoryCachedArray.__array__` -> `_ensure_cached()` which replaces the lazy array with `NumpyIndexingAdapter(np.asarray(...))`, reading every chunk (E1, E2, E3, E14, E21, E22, E23).\n\n3. Runtime state confirms the side effect: before the access `type(_data) == MemoryCachedArray`, `hasattr(_data, \"chunks\") == False`, `variable._in_memory == False`; after `ds.chunks`, `_in_memory == True` (E12). So the access permanently materializes the variable, not just transiently.\n\n4. `Dataset.chunksizes` (dataset.py:2141-2155) and `DataArray.chunksizes` (dataarray.py:1126-1143) call the same `get_chunksizes`, so they are affected too; in the lazy case all three returned `{}` while performing 13 store reads (E5, E7, E16).\n\n5. Behavior that must be kept (measured): for a dask-chunked zarr dataset, `ds.chunks`, `ds.chunksizes` and `ds['data'].chunksizes` all return `{'y': (50,50,50,50), 'x': (100,100,100)}` with 0 store reads, inside `raise_if_dask_computes()`; inconsistent chunks still raise `ValueError: Object has inconsistent chunks along dimension y. This can be fixed by calling unify_chunks().` (E16, E8).\n\n6. The chunk metadata is already available without reading data: `ZarrStore.open_store_variable` puts `\"chunks\": zarr_array.chunks` and `\"preferred_chunks\"` into the variable's encoding (zarr.py:440-458), and the repro shows `ds['data'].encoding['chunks'] == (50, 100)` on the lazy variable (E19, E6).\n\n7. Established metadata-only patterns in related code: `Variable.chunks` uses `getattr(self._data, \"chunks\", None)` (variable.py:999); `Variable.chunksizes` tests `hasattr(self._data, \"chunks\")` on the raw `_data` (1017); `unify_chunks` uses `v.chunks is not None` and passes `v._data` to dask (computation.py:2105-2138); `Variable._in_memory` inspects wrapper types only (variable.py:328-335) (E4, E13, E15).\n\n8. Existing tests that pin the contract: test_dask.py:97-112 and 342-372 (chunksizes mapping after .chunk()), test_dask.py:1079-1089 (inconsistent-chunks ValueError + `raise_if_dask_computes`), test_dataset.py:995-1017 (`data.chunks == {}` for non-dask data), test_backends.py:1745-1776 (chunks=None leaves variables lazy, `v.chunks is None`), test_backends.py:3760-3772 (dask vs numpy data distinction), test_backends.py:1810-1856 (only index variables in memory) (E8, E9, E10, E17, E20). Docs: doc/user-guide/dask.rst:253-262 describes .chunks as viewing chunk sizes and raising only on inconsistency (E11). Internal consumer: `map_blocks` uses `dict(npargs[0].chunks)` / `dict(template.chunks)` (parallel.py:355-388) (E18).\n\n9. Note on existing code that itself carries the bug pattern: `Variable.chunksizes` (variable.py:1001-1020) tests `hasattr(self._data, \"chunks\")` but then reads `self.data.chunks`, and its docstring says \"or None\" while it returns `{}`; `get_chunksizes` has no docstring and its documented \"or None\" contract (from the .chunks docstrings) does not match the actual `{}` return (E24, E5, E17).",
+    "hypotheses": [
+      {
+        "statement": "The eager load is caused solely by `hasattr(v.data, \"chunks\")` in get_chunksizes: it forces Variable.data -> values -> np.asarray on the lazy MemoryCachedArray, which reads every chunk and caches it. A correct fix must determine chunk presence from metadata (e.g. `v.chunks`/`v._data`) without touching `v.data`/`v.values`.",
+        "supporting": [
+          "E1",
+          "E2",
+          "E3",
+          "E14",
+          "E12",
+          "E21",
+          "E22",
+          "E23",
+          "E4",
+          "E15"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The fix must keep returning an empty mapping (not None) for non-dask data, keep the dask chunk mapping for dask-backed variables, and keep raising ValueError on inconsistent chunks along a dimension.",
+        "supporting": [
+          "E16",
+          "E8",
+          "E17",
+          "E9",
+          "E5",
+          "E11",
+          "E18"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "After the fix, accessing .chunks/.chunksizes on a lazily opened (chunks=None) zarr dataset must leave every variable lazy (variable._in_memory unchanged, no chunk-data keys read from the store).",
+        "supporting": [
+          "E12",
+          "E10",
+          "E20",
+          "E19",
+          "E6"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "DataArray.chunksizes is affected by the same defect because it routes through get_chunksizes with the data variable plus all coordinate variables, so a fix in get_chunksizes covers it; a fix only in Dataset.chunks would not.",
+        "supporting": [
+          "E7",
+          "E16",
+          "E1"
+        ],
+        "contradicting": []
+      }
+    ],
+    "unclear": "Whether the intended fix should also change `Variable.chunksizes` (variable.py:1017-1018) to avoid `self.data.chunks` and to align its docstring (\"or None\") with the actual `{}` return; the issue only mentions Dataset.chunks, and no test in the repo asserts a None return for .chunksizes. Also unclear whether the expected result for a non-dask zarr dataset should remain `{}` (current behavior, asserted by test_dataset.py:1000 for numpy data) or should report the on-disk chunking from `encoding['chunks']` \u2014 the issue text only says accessing .chunks \"should simply inspect the encoding attribute\", which is a statement about not loading data, not necessarily about the returned value. No test in the repo currently asserts that accessing .chunks on a lazy backend variable performs no I/O, so a regression test would be new."
+  },
+  "note": "agent's own conclusions; not for the spec writer"
+}

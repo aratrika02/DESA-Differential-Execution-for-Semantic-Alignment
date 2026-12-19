@@ -1,0 +1,67 @@
+{
+  "instance_id": "django__django-13810",
+  "problem_statement": "MiddlewareNotUsed leaves undesired side effects when loading middleware in ASGI context\nDescription\n\t\nI experienced strange issues when working with \u200bASGI , \u200bdjango-debug-toolbar and my own small middleware. It was hard problem to debug, I uploaded an example project here: \u200bhttps://github.com/hbielenia/asgi-djangotoolbar-bug (the name is misleading - I initially thought it's a bug with django-debug-toolbar).\nThe SESSION_FILE_PATH setting is intentionally broken to cause a 500 error. When starting the application and accessing /admin (any location really, but I wanted to leave it at a minimum and didn't add any views) it gives TypeError: object HttpResponse can't be used in 'await' expression. Commenting out asgi_djangotoolbar_bug.middleware.DummyMiddleware fixes the issue (in that I receive a 500 ImproperlyConfigured exception). I'm not sure about the overall role of django-debug-toolbar here - removing it causes Daphne to return a 500 error page but without debug information and there's no traceback in console either. I decided to leave it since it helped me approximate the causes of issue.\nI notice that in \u200bhttps://github.com/django/django/blob/3.1.4/django/core/handlers/base.py#L58 while MiddlewareNotUsed causes the loop to skip futher processing and go to next middleware, it does leave handler variable overwritten with output of self.adapt_method_mode(). On next pass, this handler is passed to next middleware instance, disregarding all the previous checks for (lack of) async support. This likely causes the middleware chain to be \"poisoned\" from this point onwards, resulting in last middleware in response cycle to return an HttpResponse as a synchronous middleware would, instead of coroutine that is expected.\nThis is probably avoided by adding async support to my middleware, but unless I'm missing something \u200bdocs indicate it should work as it is. It is my intention that it's applied only on synchronous requests, so I didn't make it async compatible on purpose. If it's intentional in Django that every middleware needs to support async if the application is run as ASGI app, the documentation should probably state that clearly. Though it kinda defeats the purpose of having async_capable = False flag in the first place.\n",
+  "checklist": [
+    {
+      "id": "FIX-1",
+      "type": "FIX",
+      "weight": 2,
+      "expects": "change",
+      "statement": "In an ASGI application, when a middleware earlier in the chain is skipped because it raised MiddlewareNotUsed, a sync-only middleware loaded after it must still be treated as synchronous, so a request it handles returns the application's actual response (for example the 500 ImproperlyConfigured error caused by the broken SESSION_FILE_PATH setting) instead of failing.",
+      "scored_in_b": true
+    },
+    {
+      "id": "RULE-1",
+      "type": "RULE",
+      "weight": 2,
+      "expects": "change",
+      "statement": "A middleware without async support (async_capable = False) remains usable unchanged in an ASGI application, applied only on synchronous requests, without its author having to add async compatibility.",
+      "scored_in_b": true
+    },
+    {
+      "id": "PRES-1",
+      "type": "PRES",
+      "weight": 1,
+      "expects": "keep",
+      "statement": "A middleware that raises MiddlewareNotUsed is still skipped during middleware loading and takes no part in request handling, as before the fix.",
+      "scored_in_b": true
+    },
+    {
+      "id": "PRES-2",
+      "type": "PRES",
+      "weight": 1,
+      "expects": "keep",
+      "statement": "An async-capable middleware continues to be loaded and to handle requests asynchronously in an ASGI application, as it did before the fix.",
+      "scored_in_b": true
+    },
+    {
+      "id": "AMB-1",
+      "type": "AMB",
+      "weight": 1,
+      "expects": "compare",
+      "statement": "Does the resolution also change the documentation about middleware async requirements when running as an ASGI application?",
+      "scored_in_b": false,
+      "options": [
+        "The documentation is updated to state that middleware without async support (async_capable = False) works in ASGI applications for synchronous requests.",
+        "The documentation is updated to explain that a middleware skipped via MiddlewareNotUsed does not change how the rest of the middleware chain is adapted for sync or async.",
+        "No documentation change is made; only the middleware-loading behavior is fixed."
+      ]
+    }
+  ],
+  "candidate_intent": "This patch modifies a single production symbol, django.core.handlers.base.BaseHandler.load_middleware (django/core/handlers/base.py), by reordering two operations inside the per-middleware loop: the instantiation of the middleware (`mw_instance = middleware(handler)`) and the adaptation of the handler (`self.adapt_method_mode(middleware_is_async, handler, handler_is_async, ...)`).\n\nProblem being addressed. In the base code, the handler was adapted BEFORE the middleware instance was created, and both steps sat inside the same `try:` block whose `except MiddlewareNotUsed:` clause does `continue`. A middleware signals that it is not used by raising MiddlewareNotUsed from its constructor (this is a documented, expected control-flow mechanism in this codebase, as shown by the dedicated except clause and the DEBUG logging of the event). The defect is a state-corruption bug in that path: when a middleware raises MiddlewareNotUsed, the local variable `handler` has already been reassigned to the adapted (possibly wrapped) callable, but `handler_is_async` is only updated later (after the MiddlewareNotUsed check can no longer be reached), so it keeps its old value while `handler` now has the opposite execution mode. On the next loop iteration the next middleware receives a handler whose actual mode contradicts the recorded `handler_is_async`, and `adapt_method_mode` may wrap it a second time (e.g. async_to_sync followed by sync_to_async), so subsequent middleware and the final `self._middleware_chain` get a doubly-wrapped, mode-mislabeled callable. This is most visible in ASGI mode (is_async=True) when a sync-only middleware (sync_capable defaults True, async_capable False, so middleware_is_async becomes False) raises MiddlewareNotUsed: the base code would convert the async handler to a sync one and leave `handler_is_async` stale at True.\n\nBehavioral rule the patch establishes. Adaptation of the handler for a given middleware must happen only if that middleware is actually used. Concretely: instantiate the middleware first (inside the try, so MiddlewareNotUsed still triggers the skip-and-continue path); only after the middleware has been successfully created, adapt the handler to the middleware's mode and let the subsequent code update `handler_is_async = middleware_is_async`. When a middleware is skipped via MiddlewareNotUsed, neither `handler` nor `handler_is_async` is modified, so the next middleware in the reversed settings.MIDDLEWARE order sees exactly the same handler state the skipped middleware would have passed on. The added comments state this rule directly: \"Create middleware instance first to check if it will be used\" (DOC-17d9f2fc49) and \"Only adapt the handler if the middleware will be used\" (DOC-04b77e63e9), replacing the removed comment \"Adapt handler, if needed.\" (DOC-43f8cdcbd8). The comments are consistent with the code: the adaptation call is verbatim identical to the base version, only its position relative to `mw_instance = middleware(handler)` and the except/continue block changed.\n\nWhere it intervenes. The change is entirely local to the loop body of load_middleware, between computation of `middleware_is_async` and the `hasattr(mw_instance, ...)` hooks. It does not change the method signature (params `self,is_async`, default `is_async=False` unchanged per DEF-4334b07374/DEF-8afcf39489), the MiddlewareNotUsed handling/logging, the ImproperlyConfigured check for factories returning None, or the final top-of-stack adaptation. One minor reordering side effect visible in the diff: the `mw_instance is None` / ImproperlyConfigured check now runs after the adaptation call instead of before it, but since a factory returning None does not raise MiddlewareNotUsed, both orders reach the same exception; this is a reasonable inference from the code, not separately exercised.\n\nReach of the edit (unchanged code, not changes made by the patch). load_middleware is called directly by django.core.handlers.wsgi.WSGIHandler.__init__ (CL-761202f0e2), django.core.handlers.asgi.ASGIHandler.__init__ with is_async=True (CL-f6fc451ed6), and the test clients django.test.client.ClientHandler.__call__ (CL-4fda0979db) and django.test.client.AsyncClientHandler.__call__ (CL-87d240899e), and is statically reachable from get_wsgi_application, get_asgi_application, the staticfiles runserver command, and the live-server test thread. So the fix affects every WSGI/ASGI handler construction and test-client request path where any configured middleware raises MiddlewareNotUsed.\n\nSupporting evidence and its status. The patch also adds a non-production file, reproduce_bug.py (AF-aab6abfd97), which configures settings with a DummyMiddleware (async_capable=False) that prints the type and `asyncio.iscoroutinefunction` status of the get_response it receives and then raises MiddlewareNotUsed, followed by SessionMiddleware, and drives a request through an ASGIHandler. This script encodes the author's claim about the misadapted-handler symptom, but per the packet it was not executed (verification_status: not_executed, evidence_role: author_claim_not_observed_behavior), so it demonstrates intent, not observed behavior. The demonstrated behavior comes from reading the base and patched sources against the linked callee adapt_method_mode (which wraps sync methods with sync_to_async when is_async is true, and async methods with async_to_sync when is_async is false) and convert_exception_to_response (which branches on asyncio.iscoroutinefunction of the handler it wraps): in the base code the reassignment of `handler` before the MiddlewareNotUsed continue demonstrably leaves `handler` and `handler_is_async` inconsistent for the remainder of the loop, and the patch demonstrably removes that inconsistency.\n\nLimits and uncertainties. The reproduction script was never run, so the runtime symptom is inferred from source, not observed. Only code one step from the edit was examined; deeper callers and any overriding definitions of load_middleware were not checked, though none appear in the evidence. The analysis cannot prove the patched and base versions compute identical results in all cases (a stated blind spot), and dynamic dispatch is invisible to the analyzers. No tests were added or run for the production change itself.",
+  "provenance": {
+    "problem_statement_sha256": "56e9927b1d405bb6be5bd7a327cea4ed7a83858f705590310391df2fd2066379",
+    "checklist_source": "outputs/intent_scoring/django__django-13810/intent_spec.json",
+    "checklist_prompt_version": "intent-spec-v6",
+    "checklist_sha256": "967799710477169d84b2f9651dc09aded2ebca40648133fc0c73946ace66646b",
+    "amb_items": 1,
+    "intent_source": "outputs/packs/django__django-13810/intent_b_z-ai_glm-5.3_high.json",
+    "intent_prompt_version": "intent-extract-v5",
+    "intent_model": "z-ai/glm-5.3",
+    "intent_pack_sha256": "9ff2e15408b0657c4253601bcd164af4871e57f9c03321edf18b0c1650b577d5",
+    "intent_sha256": "8e3850df63fd4542fad8db53f9c46f383508a5ebcb8e7b38a2ef07bd54c135d5"
+  },
+  "batch": "batch_01",
+  "role": "eval",
+  "y": 1
+}

@@ -1,0 +1,106 @@
+{
+  "instance_id": "django__django-13810",
+  "status": "reproduced",
+  "agent_status": "reproduced",
+  "ended_by": "finish",
+  "script": "\"\"\"Reproduce: MiddlewareNotUsed poisons the middleware chain in ASGI context.\n\nA sync-only middleware (``async_capable = False``) that raises\n``MiddlewareNotUsed`` in its ``__init__`` makes ``BaseHandler.load_middleware()``\noverwrite ``handler`` with the *sync* adapted version of the chain\n(``async_to_sync(...)``) and then ``continue``, leaving ``handler_is_async``\nstill ``True``.  The next iteration / the final adaptation therefore treats a\nsynchronous callable as if it were asynchronous, so the ASGI handler ends up\nawaiting a synchronous callable instead of a coroutine.\n\"\"\"\nimport asyncio\nimport sys\nimport types\n\nfrom django.conf import settings\n\nsettings.configure(\n    DEBUG=False,\n    SECRET_KEY='repro',\n    ALLOWED_HOSTS=['*'],\n    ROOT_URLCONF='repro_urls',\n    MIDDLEWARE=[],\n    DATABASES={},\n    INSTALLED_APPS=[],\n)\nimport django  # noqa: E402\ndjango.setup()\n\nfrom django.core.exceptions import MiddlewareNotUsed  # noqa: E402\nfrom django.http import HttpResponse  # noqa: E402\nfrom django.urls import path  # noqa: E402\n\n\ndef index(request):\n    return HttpResponse('OK')\n\n\nurls = types.ModuleType('repro_urls')\nurls.urlpatterns = [path('', index)]\nsys.modules['repro_urls'] = urls\n\nmw = types.ModuleType('repro_mw')\n\n\nclass SyncOnlyNotUsedMiddleware:\n    \"\"\"Sync-only middleware that opts out of the stack (as in the issue).\"\"\"\n    sync_capable = True\n    async_capable = False\n\n    def __init__(self, get_response):\n        raise MiddlewareNotUsed('not used in this configuration')\n\n\nclass SyncAndAsyncMiddleware:\n    \"\"\"Ordinary middleware that supports both modes.\"\"\"\n    sync_capable = True\n    async_capable = True\n\n    def __init__(self, get_response):\n        self.get_response = get_response\n\n    async def __call__(self, request):\n        return await self.get_response(request)\n\n\nmw.SyncOnlyNotUsedMiddleware = SyncOnlyNotUsedMiddleware\nmw.SyncAndAsyncMiddleware = SyncAndAsyncMiddleware\nsys.modules['repro_mw'] = mw\n\nfrom django.test import AsyncClient  # noqa: E402\n\n\ndef run_scenario(middleware):\n    \"\"\"Load the middleware in async mode and issue one ASGI request.\"\"\"\n    settings.MIDDLEWARE = middleware\n    client = AsyncClient()\n\n    async def main():\n        return await client.get('/')\n\n    loop = asyncio.new_event_loop()\n    asyncio.set_event_loop(loop)\n    try:\n        response = loop.run_until_complete(main())\n    except TypeError as exc:\n        # The exception reported in the issue.\n        return client.handler, None, exc\n    except RuntimeError as exc:\n        # Same poisoned chain, but this asgiref version refuses to run\n        # async_to_sync() inside a running event loop instead of returning\n        # the HttpResponse that then cannot be awaited.\n        return client.handler, None, exc\n    finally:\n        loop.close()\n    return client.handler, response, None\n\n\nprint('--- control: the same middleware stack without the unused middleware ---')\nhandler, response, exc = run_scenario(['repro_mw.SyncAndAsyncMiddleware'])\nprint('request result: %r' % (\n    'status %s' % response.status_code if response is not None else exc,\n))\nprint('top of chain is a coroutine function: %s' % (\n    asyncio.iscoroutinefunction(handler._middleware_chain),\n))\n\nprint()\nprint('--- bug: sync-only middleware raising MiddlewareNotUsed, then the same '\n      'middleware ---')\nhandler, response, exc = run_scenario([\n    'repro_mw.SyncOnlyNotUsedMiddleware',\n    'repro_mw.SyncAndAsyncMiddleware',\n])\nchain = handler._middleware_chain\nchain_is_async = asyncio.iscoroutinefunction(chain)\nprint('top of chain: %r' % (chain,))\nprint('top of chain is a coroutine function: %s' % chain_is_async)\nif exc is not None:\n    print('request raised %s: %s' % (type(exc).__name__, exc))\nelse:\n    print('request returned status %s with content %r' % (\n        response.status_code, response.content[:20],\n    ))\n\nreproduced = False\nif not chain_is_async:\n    print('The async middleware chain is a synchronous callable: it was '\n          'poisoned by MiddlewareNotUsed.')\n    reproduced = True\nif isinstance(exc, TypeError) and \"can't be used in 'await' expression\" in str(exc):\n    reproduced = True\nif isinstance(exc, RuntimeError) and 'AsyncToSync' in str(exc):\n    reproduced = True\n\nprint('BUG_REPRODUCED' if reproduced else 'BUG_NOT_REPRODUCED')\n",
+  "script_path": "/tmp/sdsl_work/repro_middleware_not_used_asgi.py",
+  "summary": "The script configures Django with in-memory/no DB settings, defines two middlewares in a synthetic module (a sync-only middleware with async_capable = False that raises MiddlewareNotUsed in __init__, and an ordinary sync+async middleware), and issues one request through django.test.AsyncClient, which loads the middleware with load_middleware(is_async=True) exactly like ASGIHandler does.\n\nControl run (only the sync+async middleware): the request succeeds with status 200.\n\nBug run (the sync-only MiddlewareNotUsed middleware placed first, i.e. processed last by load_middleware, followed by the sync+async middleware): the top of the middleware chain is an asgiref.sync.AsyncToSync object instead of an async callable, because django/core/handlers/base.py:54-65 overwrites `handler` with the sync-adapted version before `continue`-ing on MiddlewareNotUsed, while `handler_is_async` stays True. The request then fails with \"RuntimeError: You cannot use AsyncToSync in the same thread as an async event loop - just await the async function directly.\" (the installed asgiref 3.4.1 refuses to run async_to_sync inside a running loop; with the asgiref version from the report the same poisoned chain yields the issue's \"TypeError: object HttpResponse can't be used in 'await' expression\"). The script prints the observed chain object and error, then BUG_REPRODUCED.",
+  "observed": "--- control: the same middleware stack without the unused middleware ---\nrequest result: 'status 200'\ntop of chain is a coroutine function: False\n\n--- bug: sync-only middleware raising MiddlewareNotUsed, then the same middleware ---\ntop of chain: <asgiref.sync.AsyncToSync object at 0x2b023d6f3dd8>\ntop of chain is a coroutine function: False\nrequest raised RuntimeError: You cannot use AsyncToSync in the same thread as an async event loop - just await the async function directly.\nThe async middleware chain is a synchronous callable: it was poisoned by MiddlewareNotUsed.\nBUG_REPRODUCED",
+  "checks": [
+    {
+      "script": "/tmp/sdsl_work/repro_middleware_not_used_asgi.py",
+      "copied_to": "/tmp/repro/reproduce.py",
+      "script_text": "\"\"\"Reproduce: MiddlewareNotUsed poisons the middleware chain in ASGI context.\n\nA sync-only middleware (``async_capable = False``) that raises\n``MiddlewareNotUsed`` in its ``__init__`` makes ``BaseHandler.load_middleware()``\noverwrite ``handler`` with the *sync* adapted version of the chain\n(``async_to_sync(...)``) and then ``continue``, leaving ``handler_is_async``\nstill ``True``.  The next iteration / the final adaptation therefore treats a\nsynchronous callable as if it were asynchronous, so the ASGI handler ends up\nawaiting a synchronous callable instead of a coroutine.\n\"\"\"\nimport asyncio\nimport sys\nimport types\n\nfrom django.conf import settings\n\nsettings.configure(\n    DEBUG=False,\n    SECRET_KEY='repro',\n    ALLOWED_HOSTS=['*'],\n    ROOT_URLCONF='repro_urls',\n    MIDDLEWARE=[],\n    DATABASES={},\n    INSTALLED_APPS=[],\n)\nimport django  # noqa: E402\ndjango.setup()\n\nfrom django.core.exceptions import MiddlewareNotUsed  # noqa: E402\nfrom django.http import HttpResponse  # noqa: E402\nfrom django.urls import path  # noqa: E402\n\n\ndef index(request):\n    return HttpResponse('OK')\n\n\nurls = types.ModuleType('repro_urls')\nurls.urlpatterns = [path('', index)]\nsys.modules['repro_urls'] = urls\n\nmw = types.ModuleType('repro_mw')\n\n\nclass SyncOnlyNotUsedMiddleware:\n    \"\"\"Sync-only middleware that opts out of the stack (as in the issue).\"\"\"\n    sync_capable = True\n    async_capable = False\n\n    def __init__(self, get_response):\n        raise MiddlewareNotUsed('not used in this configuration')\n\n\nclass SyncAndAsyncMiddleware:\n    \"\"\"Ordinary middleware that supports both modes.\"\"\"\n    sync_capable = True\n    async_capable = True\n\n    def __init__(self, get_response):\n        self.get_response = get_response\n\n    async def __call__(self, request):\n        return await self.get_response(request)\n\n\nmw.SyncOnlyNotUsedMiddleware = SyncOnlyNotUsedMiddleware\nmw.SyncAndAsyncMiddleware = SyncAndAsyncMiddleware\nsys.modules['repro_mw'] = mw\n\nfrom django.test import AsyncClient  # noqa: E402\n\n\ndef run_scenario(middleware):\n    \"\"\"Load the middleware in async mode and issue one ASGI request.\"\"\"\n    settings.MIDDLEWARE = middleware\n    client = AsyncClient()\n\n    async def main():\n        return await client.get('/')\n\n    loop = asyncio.new_event_loop()\n    asyncio.set_event_loop(loop)\n    try:\n        response = loop.run_until_complete(main())\n    except TypeError as exc:\n        # The exception reported in the issue.\n        return client.handler, None, exc\n    except RuntimeError as exc:\n        # Same poisoned chain, but this asgiref version refuses to run\n        # async_to_sync() inside a running event loop instead of returning\n        # the HttpResponse that then cannot be awaited.\n        return client.handler, None, exc\n    finally:\n        loop.close()\n    return client.handler, response, None\n\n\nprint('--- control: the same middleware stack without the unused middleware ---')\nhandler, response, exc = run_scenario(['repro_mw.SyncAndAsyncMiddleware'])\nprint('request result: %r' % (\n    'status %s' % response.status_code if response is not None else exc,\n))\nprint('top of chain is a coroutine function: %s' % (\n    asyncio.iscoroutinefunction(handler._middleware_chain),\n))\n\nprint()\nprint('--- bug: sync-only middleware raising MiddlewareNotUsed, then the same '\n      'middleware ---')\nhandler, response, exc = run_scenario([\n    'repro_mw.SyncOnlyNotUsedMiddleware',\n    'repro_mw.SyncAndAsyncMiddleware',\n])\nchain = handler._middleware_chain\nchain_is_async = asyncio.iscoroutinefunction(chain)\nprint('top of chain: %r' % (chain,))\nprint('top of chain is a coroutine function: %s' % chain_is_async)\nif exc is not None:\n    print('request raised %s: %s' % (type(exc).__name__, exc))\nelse:\n    print('request returned status %s with content %r' % (\n        response.status_code, response.content[:20],\n    ))\n\nreproduced = False\nif not chain_is_async:\n    print('The async middleware chain is a synchronous callable: it was '\n          'poisoned by MiddlewareNotUsed.')\n    reproduced = True\nif isinstance(exc, TypeError) and \"can't be used in 'await' expression\" in str(exc):\n    reproduced = True\nif isinstance(exc, RuntimeError) and 'AsyncToSync' in str(exc):\n    reproduced = True\n\nprint('BUG_REPRODUCED' if reproduced else 'BUG_NOT_REPRODUCED')\n",
+      "runs": [
+        {
+          "exit_code": 0,
+          "timed_out": false,
+          "marker": "BUG_REPRODUCED",
+          "last_line": "BUG_REPRODUCED",
+          "markers_elsewhere": 0,
+          "stdout_tail": "--- control: the same middleware stack without the unused middleware ---\nrequest result: 'status 200'\ntop of chain is a coroutine function: False\n\n--- bug: sync-only middleware raising MiddlewareNotUsed, then the same middleware ---\ntop of chain: <asgiref.sync.AsyncToSync object at 0x2b17a44dfb70>\ntop of chain is a coroutine function: False\nrequest raised RuntimeError: You cannot use AsyncToSync in the same thread as an async event loop - just await the async function directly.\nThe async middleware chain is a synchronous callable: it was poisoned by MiddlewareNotUsed.\nBUG_REPRODUCED\n",
+          "stderr_tail": "/opt/miniconda3/envs/testbed/lib/python3.6/site-packages/asgiref/sync.py:125: UserWarning: async_to_sync was passed a non-async-marked callable\n  warnings.warn(\"async_to_sync was passed a non-async-marked callable\")\n",
+          "seconds": 0.8
+        },
+        {
+          "exit_code": 0,
+          "timed_out": false,
+          "marker": "BUG_REPRODUCED",
+          "last_line": "BUG_REPRODUCED",
+          "markers_elsewhere": 0,
+          "stdout_tail": "--- control: the same middleware stack without the unused middleware ---\nrequest result: 'status 200'\ntop of chain is a coroutine function: False\n\n--- bug: sync-only middleware raising MiddlewareNotUsed, then the same middleware ---\ntop of chain: <asgiref.sync.AsyncToSync object at 0x2b7398c32dd8>\ntop of chain is a coroutine function: False\nrequest raised RuntimeError: You cannot use AsyncToSync in the same thread as an async event loop - just await the async function directly.\nThe async middleware chain is a synchronous callable: it was poisoned by MiddlewareNotUsed.\nBUG_REPRODUCED\n",
+          "stderr_tail": "/opt/miniconda3/envs/testbed/lib/python3.6/site-packages/asgiref/sync.py:125: UserWarning: async_to_sync was passed a non-async-marked callable\n  warnings.warn(\"async_to_sync was passed a non-async-marked callable\")\n",
+          "seconds": 0.7
+        },
+        {
+          "exit_code": 0,
+          "timed_out": false,
+          "marker": "BUG_REPRODUCED",
+          "last_line": "BUG_REPRODUCED",
+          "markers_elsewhere": 0,
+          "stdout_tail": "--- control: the same middleware stack without the unused middleware ---\nrequest result: 'status 200'\ntop of chain is a coroutine function: False\n\n--- bug: sync-only middleware raising MiddlewareNotUsed, then the same middleware ---\ntop of chain: <asgiref.sync.AsyncToSync object at 0x2b598ef9fb00>\ntop of chain is a coroutine function: False\nrequest raised RuntimeError: You cannot use AsyncToSync in the same thread as an async event loop - just await the async function directly.\nThe async middleware chain is a synchronous callable: it was poisoned by MiddlewareNotUsed.\nBUG_REPRODUCED\n",
+          "stderr_tail": "/opt/miniconda3/envs/testbed/lib/python3.6/site-packages/asgiref/sync.py:125: UserWarning: async_to_sync was passed a non-async-marked callable\n  warnings.warn(\"async_to_sync was passed a non-async-marked callable\")\n",
+          "seconds": 0.8
+        }
+      ],
+      "passed": true,
+      "consistent": true,
+      "repo_changes_undone": [],
+      "attempt": 1,
+      "agent_status": "reproduced"
+    }
+  ],
+  "retries_used": 0,
+  "turns_used": 25,
+  "max_turns": 25,
+  "seconds": 225.7,
+  "time_limit_seconds": 600,
+  "repo_changes_undone_at_end": [],
+  "llm_errors": [],
+  "llm_totals": {
+    "calls": 26,
+    "cached_calls": 0,
+    "prompt_tokens": 637475,
+    "completion_tokens": 55088,
+    "reasoning_tokens": 50222,
+    "cost_usd": 0.023857513,
+    "failures": 0,
+    "retries": 0,
+    "seconds_waiting": 0.0,
+    "provider_mismatches": 0,
+    "loops_aborted": 0,
+    "loop_seconds": 0.0,
+    "served_providers": {
+      "Morph": 3,
+      "Relace": 23
+    },
+    "by_role": {
+      "reproducer": {
+        "calls": 26,
+        "cached_calls": 0,
+        "prompt_tokens": 637475,
+        "completion_tokens": 55088,
+        "cost_usd": 0.023857513
+      }
+    }
+  },
+  "prompt_version": "reproduce-v2",
+  "prompt_sha256": "044be6d5afe32d73eaa5a7bb57b4cd0eb484cef9b0ab82cf09b7762417599c57",
+  "model": {
+    "model": "deepseek/deepseek-v4.1-flash-1017",
+    "reasoning": "high",
+    "max_tokens": 32000,
+    "temperature": 0,
+    "seed": null,
+    "provider": null,
+    "timeout_seconds": 300
+  },
+  "setup": {
+    "sandbox_start_seconds": 1.3,
+    "git_problems": [],
+    "index_build": "indexed 7028 classes, 24258 functions; 0 files not parsed",
+    "repo_status_after": []
+  },
+  "finished_at": "2026-12-12 11:42:08"
+}

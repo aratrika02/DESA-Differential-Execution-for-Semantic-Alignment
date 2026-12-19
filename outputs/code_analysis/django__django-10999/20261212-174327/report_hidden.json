@@ -1,0 +1,69 @@
+{
+  "instance_id": "django__django-10999",
+  "report": {
+    "observed": "FACTS (all from real runs of the repository's own code):\n\n1. The regex. django/utils/dateparse.py:29-37 defines standard_duration_re. Its hours branch is `((?:(?P<hours>-?\\d+):)(?=\\d+:\\d+))?` \u2014 the hours group itself allows a sign, but the lookahead that decides whether the leading `N:` is hours (rather than minutes) is `(?=\\d+:\\d+)`, with no `-?` (E1).\n\n2. parse_duration (dateparse.py:124-146) tries standard_duration_re, then iso8601_duration_re, then postgres_interval_re, and returns None implicitly when none match (E2). Its docstring says the preferred format is '%d %H:%M:%S.%f' plus ISO 8601 and PostgreSQL day-time interval (E2).\n\n3. Runtime failure (real parse_duration, E8/C11): '-1:-15:-30' -> None, '-1:-15:30' -> None, while '-1:15:30' -> timedelta(-1, 83730), '-15:30' -> timedelta(-1, 85530), '-4 15:30' -> timedelta(-4, 930), '10:15:30' -> timedelta(0, 36930) all parse correctly. The repro script prints BUG_REPRODUCED.\n\n4. Root cause isolated (E20/C35): the hours branch alone, `((?:(?P<hours>-?\\d+):)(?=\\d+:\\d+))?`, matches '-1:-15:-30' with hours=None (it declines to consume '-1:'), and the full regex then fails; a fallback regex without the hours group also fails. With the issue's proposed lookahead `(?=-?\\d+:-?\\d+)` the same branch captures hours='-1'.\n\n5. Downstream symptom (real callers, E13/C24): forms.DurationField.to_python('-1:-15:-30') and ('-1:-15:30') raise ValidationError('Enter a valid duration.', code='invalid'); models.DurationField.to_python raises ValidationError(\"'-1:-15:-30' value has an invalid format. It must be in [DD] [HH:[MM:]]ss[.uuuuuu] format.\"). The other negative forms are accepted by both.\n\n6. With the issue's proposed lookahead monkeypatched into the real parse_duration (E9/C17): '-1:-15:-30' -> timedelta(-1, 81870) and '-1:-15:30' -> timedelta(-1, 81930) (the expected values), and every other probed case is byte-identical: '-1:15:30', '-15:30', '-4 15:30', '10:15:30', '1:15:30', '100:200:300', '4 15:30', '4 10:15:30', '15:30', '5:30', '30', '-172800', '-30.1', '15:30.1', '-4 days -15:00:30', '1 day -0:00:01', '-1 day -0:00:01', 'P4DT1H15M20S', '-P1DT01H03M05S', '3 days 04:05:06'.\n\n7. Group decomposition with the proposed lookahead (E10/C17): '-1:-15:-30' -> hours '-1', minutes '-15', seconds '-30'; '-1:-15:30' -> hours '-1', minutes '-15', seconds '30'; '15:30' still binds minutes/seconds with hours None \u2014 the H:M vs M:S disambiguation the lookahead exists for is preserved.\n\n8. Edge sweep (E17, E18 / C29): with the proposed lookahead, three further mixed-sign H:M:S forms that currently return None would start parsing: '1:-15:30' -> timedelta(0, 2730), '-1:15:-30' -> timedelta(-1, 83670), '1:15:-30' -> timedelta(0, 4470). Unchanged: '15:-30', '-15:-30', '1:-15', '-1:-15', '0:0:0', '-0:0:0', day-prefixed forms with/without 'days,' and with fractions, malformed inputs ('1:2:3:4', '::', '-') still None, and '1000000000 00:00:00' / '-1000000000 00:00:00' still raise OverflowError.\n\n9. Existing tests (E3, E4, E7, E14, E15, E19, E22): tests/utils_tests/test_dateparse.py DurationParseTests covers python format, PostgreSQL format, seconds, minutes:seconds, hours:minutes:seconds, days, fractions, negative ('-4 15:30', '-172800', '-15:30', '-1:15:30', '-30.1') and ISO 8601 \u2014 but no negative-hours case. tests/utils_tests/test_duration.py has roundtrip tests including negative durations. tests/forms_tests/field_tests/test_durationfield.py covers '30', '15:30', '1:15:30', '1 1:15:30.3', overflow with '-1000000000 00:00:00' (expects the overflow message, not 'invalid'), rendering and prepare_value. tests/model_fields/test_durationfield.py serializes '1 01:00:00'. Baseline: all 35 of these tests pass on the unpatched repo (E11/C18 for the two utils suites, E22/C41 for all three via tests/runtests.py), so the bug is invisible to the current suite.\n\n10. Documentation (E12, E21, E23): docs/ref/utils.txt:138-144 documents parse_duration as returning a timedelta for \"DD HH:MM:SS.uuuuuu\", ISO 8601 and PostgreSQL day-time interval; docs/ref/forms/fields.txt:563-577 says forms.DurationField \"Accepts any format understood by parse_duration\"; models.DurationField's error message documents the accepted format as '[DD] [HH:[MM:]]ss[.uuuuuu]'. None of these documents any restriction on negative components.",
+    "hypotheses": [
+      {
+        "statement": "The bug is exactly the missing `-?` in the hours lookahead of standard_duration_re: because the lookahead requires `\\d+:\\d+` after the hours colon, a negative minutes field makes the engine refuse to treat the leading '-1:' as hours, so the whole regex fails and parse_duration returns None.",
+        "supporting": [
+          "E1",
+          "E2",
+          "E8",
+          "E20"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "A correct fix must make parse_duration return the expected timedeltas for negative-hours durations: '-1:-15:-30' -> timedelta(-1, 81870) and '-1:-15:30' -> timedelta(-1, 81930), with each component keeping its own sign (hours '-1', minutes '-15', seconds '-30'/'30').",
+        "supporting": [
+          "E9",
+          "E10",
+          "E3"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "A correct fix must not change any currently-working input: positive H:M:S, M:S, seconds-only, day-prefixed forms (with/without 'days,'), fractional seconds, ISO 8601 and PostgreSQL interval strings, malformed inputs still returning None, and out-of-range day counts still raising OverflowError (which forms.DurationField maps to its 'overflow' error).",
+        "supporting": [
+          "E9",
+          "E18",
+          "E15",
+          "E7",
+          "E14",
+          "E19"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The lookahead must keep disambiguating H:M:S from M:S: '15:30' must still parse as minutes/seconds (hours None), not as hours/minutes.",
+        "supporting": [
+          "E10",
+          "E4",
+          "E14"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The user-visible consequence of the bug is that forms.DurationField and models.DurationField reject negative-hours duration strings with a ValidationError, even though the documented accepted format '[DD] [HH:[MM:]]ss[.uuuuuu]' and 'Accepts any format understood by parse_duration' imply they should be accepted.",
+        "supporting": [
+          "E13",
+          "E16",
+          "E21",
+          "E23",
+          "E12"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The issue's proposed lookahead also makes three mixed-sign H:M:S forms parse that currently return None ('1:-15:30', '-1:15:-30', '1:15:-30'). This is a side effect of the proposed pattern, not something the issue asks for; whether it is acceptable is a judgement for the fix author.",
+        "supporting": [
+          "E17"
+        ],
+        "contradicting": []
+      }
+    ],
+    "unclear": "1) Whether the fix should be exactly the issue's `(?=-?\\d+:-?\\d+)` or a different formulation (e.g. restructuring the hours/minutes groups) \u2014 the evidence shows the proposed pattern produces the expected results and preserves all probed behavior, but I did not evaluate alternative implementations. 2) Whether the three extra mixed-sign H:M:S forms ('1:-15:30', '-1:15:-30', '1:15:-30') that the proposed pattern newly accepts are considered desirable or a regression; no test or doc states an expectation for them. 3) Whether any test elsewhere (e.g. serialization/validation suites) depends on negative-hours strings being rejected \u2014 I only ran the three duration-related suites (35 tests) plus targeted probes, not the full test suite. 4) The exact expected values for the newly-accepted mixed-sign forms are only what the current parse_duration arithmetic produces with the patched regex; no specification states them.",
+    "inconclusive": false
+  },
+  "note": "agent's own conclusions; not for the spec writer"
+}

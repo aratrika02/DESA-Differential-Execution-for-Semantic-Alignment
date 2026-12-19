@@ -1,0 +1,60 @@
+{
+  "instance_id": "pydata__xarray-6461",
+  "problem_statement": "xr.where with scalar as second argument fails with keep_attrs=True\n### What happened?\n\n``` python\r\nimport xarray as xr\r\n\r\nxr.where(xr.DataArray([1, 2, 3]) > 0, 1, 0)\r\n```\r\n\r\nfails with\r\n\r\n```\r\n   1809 if keep_attrs is True:\r\n   1810     # keep the attributes of x, the second parameter, by default to\r\n   1811     # be consistent with the `where` method of `DataArray` and `Dataset`\r\n-> 1812     keep_attrs = lambda attrs, context: attrs[1]\r\n   1814 # alignment for three arguments is complicated, so don't support it yet\r\n   1815 return apply_ufunc(\r\n   1816     duck_array_ops.where,\r\n   1817     cond,\r\n   (...)\r\n   1823     keep_attrs=keep_attrs,\r\n   1824 )\r\n\r\nIndexError: list index out of range\r\n```\r\n\r\nThe workaround is to pass `keep_attrs=False`\n\n### What did you expect to happen?\n\n_No response_\n\n### Minimal Complete Verifiable Example\n\n_No response_\n\n### Relevant log output\n\n_No response_\n\n### Anything else we need to know?\n\n_No response_\n\n### Environment\n\nxarray 2022.3.0\n",
+  "checklist": [
+    {
+      "id": "FIX-1",
+      "type": "FIX",
+      "weight": 2,
+      "expects": "change",
+      "statement": "Calling xr.where with a scalar as the second argument while keep_attrs is True returns the correct where-result instead of raising IndexError.",
+      "scored_in_b": true
+    },
+    {
+      "id": "STATE-1",
+      "type": "STATE",
+      "weight": 1,
+      "expects": "keep",
+      "statement": "Passing keep_attrs=False to xr.where with a scalar second argument still works and produces the result without keeping attributes.",
+      "scored_in_b": true
+    },
+    {
+      "id": "PRES-1",
+      "type": "PRES",
+      "weight": 1,
+      "expects": "keep",
+      "statement": "With keep_attrs=True and a second argument that carries attributes (e.g. a DataArray), the result still keeps the attributes of the second argument, consistent with the where method of DataArray and Dataset.",
+      "scored_in_b": true
+    },
+    {
+      "id": "AMB-1",
+      "type": "AMB",
+      "weight": 1,
+      "expects": "compare",
+      "statement": "When keep_attrs=True and the second argument is a scalar, it is left open which attributes the result carries.",
+      "scored_in_b": false,
+      "options": [
+        "the result has no attributes at all",
+        "the result carries the attributes of the condition DataArray",
+        "the result carries the attributes of the first (x) argument when it is a DataArray",
+        "the result carries empty attributes but the operation succeeds"
+      ]
+    }
+  ],
+  "candidate_intent": "This patch fixes a crash in `xarray.core.computation.where` (xarray/core/computation.py) when it is called with `keep_attrs=True` and the second argument `x` is a scalar (or otherwise contributes no attributes).\n\nBackground and mechanism: `where(cond, x, y, keep_attrs=None)` resolves `keep_attrs` via `xarray.core.options._get_keep_attrs(default=False)` when it is None (evidence CL-1880a25fd9, CO-a9bfd658e3), and when the user passes `keep_attrs=True` it replaces the flag with a callable, `keep_attrs = lambda attrs, context: ...`. That callable is forwarded to `xarray.core.computation.apply_ufunc` as the `keep_attrs` argument (evidence CL-0bb5ffc974, PS-eda252287f, DF-85fc69710b/DF-7d25b477d7/DF-2bc8eb2ae0 for cond/x/y flow). Downstream, `xarray.core.merge.merge_attrs` invokes any callable `combine_attrs` as `combine_attrs(variable_attrs, context=context)` (linked_code body, merge.py line 604; call edge CL-cb030d9832, PS-f6ef63e5f8), so the lambda receives the list of attribute dicts collected from the inputs and must return the attrs to attach to the result.\n\nThe behavioral rule the code establishes is: with `keep_attrs=True`, the output keeps the attributes of `x` (the second parameter), indexed positionally as `attrs[1]`, consistent with the `where` method of DataArray/Dataset per the pre-existing comment. The problem: when `x` is a scalar it contributes no entry to the attrs list, so the list can have fewer than two elements and the unconditional `attrs[1]` indexing fails (an IndexError, by reasonable inference from the indexing expression; the packet does not show the code that builds the list, so the exact exception is inferred, not demonstrated). The added reproduction script `reproduce_error.py` (evidence AF-94bfd29aaf, not executed, so it is an author claim rather than observed behavior) exercises exactly this shape: `xr.where(xr.DataArray([1, 2, 3]) > 0, 1, 0, keep_attrs=True)` and variants where `x` and/or `y` are scalars or attribute-bearing DataArrays.\n\nThe change (unified diff in source_changes, DEF-f4ac1a7e99 -> DEF-78d654e285, DEF-4e64e0b564 -> DEF-ee4dfd9898) is a single guarded expression plus a comment:\n\n- Before: `keep_attrs = lambda attrs, context: attrs[1]`\n- After: `keep_attrs = lambda attrs, context: attrs[1] if len(attrs) > 1 else {}`\n\nwith the added comment \"if x is a scalar, it has no attributes, so return an empty dict\" (DOC-830b1b88e2). LibCST confirms one new branch, an `ifexp` on the condition `len(attrs)>1` (BR-42dc9bd232), and CodeQL records the new read of `len` (RD-5f51b5cfa4). So the rule becomes: keep `attrs[1]` (x's attributes) when a second entry exists; otherwise return an empty dict, i.e. drop attributes, instead of raising. The comment matches the code's fallback value (`{}`).\n\nWhere it intervenes in the data structure: at the attribute-merging step of `apply_ufunc`'s pipeline, inside the `keep_attrs` callback that `merge_attrs` dispatches to; the patch does not touch data selection, alignment, or broadcasting \u2014 only the attrs-handling callback.\n\nScope of effect: the edit is confined to `xarray.core.computation.where` and its lambda; no other production code is changed. The lambda is called from `xarray.core.merge.merge_attrs`, and the affected_symbols list shows the edit can influence the standard apply_ufunc/concat/merge machinery (e.g. `apply_dataarray_vfunc`, `apply_dataset_vfunc`, `xarray.core.concat.concat`, `xarray.core.merge.merge_core`) only insofar as those paths route through `where`'s callback; direct callers of `where` include tests such as `xarray.tests.test_computation.test_where`, `test_where_attrs`, `xarray.tests.test_units.test_where_dataarray`/`test_where_dataset`, `xarray.tests.test_dataarray.TestReduce3D.test_argmax_dim`/`test_argmin_dim`, and `xarray.tests.test_groupby.TestDatasetResample.test_resample_min_count`. None of these tests were modified by the patch, and the reproduction script was not executed, so no runtime behavior is demonstrated by the evidence; the fix's effect is established by reading the code, not by observed test results.\n\nLimits and uncertainties visible in the evidence: (1) The guard is on `len(attrs) > 1`, not on whether `x` itself is a scalar. The packet does not show how the attrs list is assembled, so if `x` is scalar while both `cond` and `y` carry attributes, the list could still have two entries and `attrs[1]` would then be some other argument's attributes rather than an empty dict \u2014 the comment's claim (\"if x is a scalar ... return an empty dict\") is therefore accurate for the crash case but is a positional-length heuristic, not a direct check of `x`'s type; this is an inference from the code, since the list-construction code is not in the packet. (2) When the fallback fires, the result carries no attributes at all, even if `cond` (the first entry) had attributes \u2014 consistent with the stated policy of keeping `x`'s attrs, but worth noting as the established behavior. (3) The patch only changes the `keep_attrs is True` path; `keep_attrs=None` (global-option default False) and other values are untouched.",
+  "provenance": {
+    "problem_statement_sha256": "20d71a31e8ed14106420d0641e413897539ac72fd6b4b6ad62270f5ba780de6e",
+    "checklist_source": "outputs/intent_scoring/pydata__xarray-6461/intent_spec.json",
+    "checklist_prompt_version": "intent-spec-v6",
+    "checklist_sha256": "c9a6a6ed8cbe72d09f125051b3fab9f3fafe10c366288ef4448f31f08ec4f25f",
+    "amb_items": 1,
+    "intent_source": "outputs/packs/pydata__xarray-6461/intent_b_z-ai_glm-5.3_high.json",
+    "intent_prompt_version": "intent-extract-v5",
+    "intent_model": "z-ai/glm-5.3",
+    "intent_pack_sha256": "cc165870bc4c45fb9ef556ed176ed39acbc437003c1b39d28cfb154ce05d7deb",
+    "intent_sha256": "38c2b66870d0f6f55da117c230ad1d86389612b4e3ebbd7487ce9cb4dc9d9e26"
+  },
+  "batch": "batch_00",
+  "role": "dev",
+  "y": 1
+}

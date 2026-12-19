@@ -1,0 +1,71 @@
+{
+  "instance_id": "django__django-15731",
+  "report": {
+    "observed": "FACTS (all verified by running the real, unpatched code):\n\n1. The bug reproduces exactly as reported. Running /tmp/repro/reproduce.py prints `inspect.signature(Person.objects.bulk_create) = (*args, **kwargs)` and BUG_REPRODUCED (E2). The real QuerySet.bulk_create signature is `(self, objs, batch_size=None, ignore_conflicts=False, update_conflicts=False, update_fields=None, unique_fields=None)` (E3).\n\n2. The defect is in BaseManager._get_queryset_methods.create_method (django/db/models/manager.py:83-89, E17): it defines `manager_method(self, *args, **kwargs)` and then copies only `__name__` and `__doc__` from the QuerySet method. Runtime inspection of the proxy (E6) shows: __name__ = 'bulk_create' and __doc__ copied correctly, but __qualname__ = 'BaseManager._get_queryset_methods.<locals>.create_method.<locals>.manager_method', __module__ = 'django.db.models.manager', no __wrapped__, and an empty function __dict__. inspect.signature() therefore reports the wrapper's own (*args, **kwargs), even with follow_wrapped=False.\n\n3. The defect is general, not bulk_create-specific: filter, get, create, values_list, update_or_create, count all report (*args, **kwargs) on the manager (E10). It affects both entry points, Manager.from_queryset() and QuerySet.as_manager() (E11). Manager itself is `BaseManager.from_queryset(QuerySet)` (E19), so every model's default `objects` manager is affected.\n\n4. Call forwarding still works: calls through the proxy return correct results and the underlying TypeError message is correct (\"public_method() takes from 2 to 3 positional arguments but 8 were given\") (E11). So only introspectable metadata is wrong.\n\n5. Two further metadata losses on the proxy: QuerySet.update.alters_data is True but MISSING on the manager proxy (E10), and QuerySet.abulk_create (an async def) is not recognized as a coroutine function through the proxy (E10).\n\n6. Django itself consumes inspect.signature() on these objects: django/template/base.py:907-927 (E8) calls inspect.signature(current) and signature.bind() to decide whether a callable can be called with no args. Running the real template engine with `{{ m.get }}` where m is a manager (E16) shows the proxy's (*args, **kwargs) binds successfully, so the engine calls it with zero arguments and forwards to QuerySet.get() \u2014 instead of rendering string_if_invalid as it would for a real signature.\n\n7. Expected behavior measured by building the same wrapper shape with functools.wraps outside the repo (E14, E15): the bound manager method then reports `(objs, batch_size=None, ignore_conflicts=False, update_conflicts=False, update_fields=None, unique_fields=None)`, __qualname__/__module__ point at QuerySet.bulk_create, __wrapped__ exists, and extra attributes (alters_data, queryset_only) are carried over. Note wraps does NOT make the async proxy a coroutine function.\n\n8. Existing tests/contracts that must keep passing: tests/basic/tests.py:659-737 test_manager_methods asserts the exact set of names returned by _get_queryset_methods equals QUERYSET_PROXY_METHODS (E12); tests/custom_managers/tests.py:50-77 asserts public methods copied, private not, queryset_only=False copied, queryset_only=True not (E5), using the fixtures in tests/custom_managers/models.py:35-55 (E13); docs/topics/db/managers.txt:281-307 documents the same rules and from_queryset() (E9). from_queryset() splats the returned dict into the class namespace (E18), so the dict must stay keyed by method name.",
+    "hypotheses": [
+      {
+        "statement": "The wrong signature is caused solely by create_method copying only __name__/__doc__ instead of using functools.wraps, so inspect.signature() has no __wrapped__ to follow and falls back to the wrapper's (*args, **kwargs).",
+        "supporting": [
+          "E1",
+          "E2",
+          "E6",
+          "E14",
+          "E17"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "A correct fix must make inspect.signature() on a manager-proxied QuerySet method return the QuerySet method's real signature (minus self when bound), e.g. (objs, batch_size=None, ignore_conflicts=False, ...) for bulk_create.",
+        "supporting": [
+          "E2",
+          "E3",
+          "E6",
+          "E14"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "A correct fix must not change which methods are proxied or how calls are forwarded: the returned dict keys, the public/private/queryset_only rules, and the forwarding to get_queryset() must stay as they are.",
+        "supporting": [
+          "E4",
+          "E5",
+          "E9",
+          "E11",
+          "E12",
+          "E13",
+          "E18",
+          "E20"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "Using functools.wraps would additionally restore alters_data/queryset_only on the proxy, which matters because django/template/base.py:910 refuses to call data-altering methods from templates; today a proxied manager method loses that flag.",
+        "supporting": [
+          "E7",
+          "E8",
+          "E10",
+          "E15"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The wrong signature has a real behavioral consequence inside Django itself: the template engine's signature.bind() check passes for the proxy, so {{ m.get }} calls the method with no arguments instead of rendering string_if_invalid.",
+        "supporting": [
+          "E8",
+          "E16"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "functools.wraps alone would not fix the async proxy: inspect.iscoroutinefunction(Person.objects.abulk_create) is False both before and after a wraps-based wrapper, so that separate metadata loss is out of scope for a wraps-only fix.",
+        "supporting": [
+          "E10",
+          "E14"
+        ],
+        "contradicting": []
+      }
+    ],
+    "unclear": "1) The issue text says the expected signature is `(objs, batch_size=None, ignore_conflicts=False)`, but the actual QuerySet.bulk_create in this checkout has three more parameters (update_conflicts, update_fields, unique_fields). So the exact expected string in the issue is stale; the real expectation is whatever the QuerySet method's signature is. 2) Whether a fix is expected to also address the async-proxy coroutine-function loss and the alters_data loss, or only the signature, is not stated anywhere I could find; no existing test asserts signature, __qualname__, __module__, alters_data or iscoroutinefunction on manager proxies (search of tests/custom_managers and tests/basic found none). 3) I could not complete the template-engine control experiment: rendering {{ qs.in_bulk }} on a real QuerySet hit the database (no such table) before the signature check could be observed, so the \"real signature renders string_if_invalid\" side is inferred from reading base.py:915-927 rather than measured. 4) I did not run the Django test suite, so I have no direct confirmation that the existing tests still pass under any particular fix."
+  },
+  "note": "agent's own conclusions; not for the spec writer"
+}

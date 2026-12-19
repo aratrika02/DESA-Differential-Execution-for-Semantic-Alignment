@@ -1,0 +1,182 @@
+{
+  "instance_id": "django__django-13344",
+  "evidence": [
+    {
+      "id": "E1",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/utils/deprecation.py",
+      "start_line": 88,
+      "end_line": 139,
+      "content": "class MiddlewareMixin:\n    sync_capable = True\n    async_capable = True\n\n    # RemovedInDjango40Warning: when the deprecation ends, replace with:\n    #   def __init__(self, get_response):\n    def __init__(self, get_response=None):\n        self._get_response_none_deprecation(get_response)\n        self.get_response = get_response\n        self._async_check()\n        super().__init__()\n\n    def _async_check(self):\n        \"\"\"\n        If get_response is a coroutine function, turns us into async mode so\n        a thread is not consumed during a whole request.\n        \"\"\"\n        if asyncio.iscoroutinefunction(self.get_response):\n            # Mark the class as async-capable, but do the actual switch\n            # inside __call__ to avoid swapping out dunder methods\n            self._is_coroutine = asyncio.coroutines._is_coroutine\n\n    def __call__(self, request):\n        # Exit out to async mode, if needed\n        if asyncio.iscoroutinefunction(self.get_response):\n            return self.__acall__(request)\n        response = None\n        if hasattr(self, 'process_request'):\n            response = self.process_request(request)\n        response = response or self.get_response(request)\n        if hasattr(self, 'process_response'):\n            response = self.process_response(request, response)\n        return response\n\n    async def __acall__(self, request):\n        \"\"\"\n        Async version of __call__ that is swapped in when an async request\n        is running.\n        \"\"\"\n        response = None\n        if hasattr(self, 'process_request'):\n            response = await sync_to_async(\n                self.process_request,\n                thread_sensitive=True,\n            )(request)\n        response = response or await self.get_response(request)\n        if hasattr(self, 'process_response'):\n            response = await sync_to_async(\n                self.process_response,\n                thread_sensitive=True,\n            )(request, response)\n        return response",
+      "note": "MiddlewareMixin: sync_capable/async_capable both True; _async_check() marks the instance as a coroutine function when get_response is async; __call__ dispatches to __acall__ only based on asyncio.iscoroutinefunction(self.get_response); __acall__ awaits self.get_response(request) then passes the awaited result to process_response. This is the code the issue points at.",
+      "round": 6
+    },
+    {
+      "id": "E2",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/core/handlers/base.py",
+      "start_line": 26,
+      "end_line": 95,
+      "content": "    def load_middleware(self, is_async=False):\n        \"\"\"\n        Populate middleware lists from settings.MIDDLEWARE.\n\n        Must be called after the environment is fixed (see __call__ in subclasses).\n        \"\"\"\n        self._view_middleware = []\n        self._template_response_middleware = []\n        self._exception_middleware = []\n\n        get_response = self._get_response_async if is_async else self._get_response\n        handler = convert_exception_to_response(get_response)\n        handler_is_async = is_async\n        for middleware_path in reversed(settings.MIDDLEWARE):\n            middleware = import_string(middleware_path)\n            middleware_can_sync = getattr(middleware, 'sync_capable', True)\n            middleware_can_async = getattr(middleware, 'async_capable', False)\n            if not middleware_can_sync and not middleware_can_async:\n                raise RuntimeError(\n                    'Middleware %s must have at least one of '\n                    'sync_capable/async_capable set to True.' % middleware_path\n                )\n            elif not handler_is_async and middleware_can_sync:\n                middleware_is_async = False\n            else:\n                middleware_is_async = middleware_can_async\n            try:\n                # Adapt handler, if needed.\n                handler = self.adapt_method_mode(\n                    middleware_is_async, handler, handler_is_async,\n                    debug=settings.DEBUG, name='middleware %s' % middleware_path,\n                )\n                mw_instance = middleware(handler)\n            except MiddlewareNotUsed as exc:\n                if settings.DEBUG:\n                    if str(exc):\n                        logger.debug('MiddlewareNotUsed(%r): %s', middleware_path, exc)\n                    else:\n                        logger.debug('MiddlewareNotUsed: %r', middleware_path)\n                continue\n\n            if mw_instance is None:\n                raise ImproperlyConfigured(\n                    'Middleware factory %s returned None.' % middleware_path\n                )\n\n            if hasattr(mw_instance, 'process_view'):\n                self._view_middleware.insert(\n                    0,\n                    self.adapt_method_mode(is_async, mw_instance.process_view),\n                )\n            if hasattr(mw_instance, 'process_template_response'):\n                self._template_response_middleware.append(\n                    self.adapt_method_mode(is_async, mw_instance.process_template_response),\n                )\n            if hasattr(mw_instance, 'process_exception'):\n                # The exception-handling stack is still always synchronous for\n                # now, so adapt that way.\n                self._exception_middleware.append(\n                    self.adapt_method_mode(False, mw_instance.process_exception),\n                )\n\n            handler = convert_exception_to_response(mw_instance)\n            handler_is_async = middleware_is_async\n\n        # Adapt the top of the stack, if needed.\n        handler = self.adapt_method_mode(is_async, handler, handler_is_async)\n        # We only assign to this when initialization is complete as it is used\n        # as a flag for initialization being complete.\n        self._middleware_chain = handler",
+      "note": "BaseHandler.load_middleware: per-middleware sync/async decision and adapt_method_mode of the *next* handler; MiddlewareMixin reports async_capable=True so under an ASGI handler every mixin gets middleware_is_async=True and an async handler is passed in as get_response.",
+      "round": 6
+    },
+    {
+      "id": "E3",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/core/handlers/base.py",
+      "start_line": 97,
+      "end_line": 122,
+      "content": "    def adapt_method_mode(\n        self, is_async, method, method_is_async=None, debug=False, name=None,\n    ):\n        \"\"\"\n        Adapt a method to be in the correct \"mode\":\n        - If is_async is False:\n          - Synchronous methods are left alone\n          - Asynchronous methods are wrapped with async_to_sync\n        - If is_async is True:\n          - Synchronous methods are wrapped with sync_to_async()\n          - Asynchronous methods are left alone\n        \"\"\"\n        if method_is_async is None:\n            method_is_async = asyncio.iscoroutinefunction(method)\n        if debug and not name:\n            name = name or 'method %s()' % method.__qualname__\n        if is_async:\n            if not method_is_async:\n                if debug:\n                    logger.debug('Synchronous %s adapted.', name)\n                return sync_to_async(method, thread_sensitive=True)\n        elif method_is_async:\n            if debug:\n                logger.debug('Asynchronous %s adapted.', name)\n            return async_to_sync(method)\n        return method",
+      "note": "adapt_method_mode contract: in async mode a sync callable must be wrapped in sync_to_async and async callables left alone; the wrapped callable must return an awaitable producing the real value.",
+      "round": 6
+    },
+    {
+      "id": "E4",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/core/handlers/exception.py",
+      "start_line": 21,
+      "end_line": 50,
+      "content": "def convert_exception_to_response(get_response):\n    \"\"\"\n    Wrap the given get_response callable in exception-to-response conversion.\n\n    All exceptions will be converted. All known 4xx exceptions (Http404,\n    PermissionDenied, MultiPartParserError, SuspiciousOperation) will be\n    converted to the appropriate response, and all other exceptions will be\n    converted to 500 responses.\n\n    This decorator is automatically applied to all middleware to ensure that\n    no middleware leaks an exception and that the next middleware in the stack\n    can rely on getting a response instead of an exception.\n    \"\"\"\n    if asyncio.iscoroutinefunction(get_response):\n        @wraps(get_response)\n        async def inner(request):\n            try:\n                response = await get_response(request)\n            except Exception as exc:\n                response = await sync_to_async(response_for_exception)(request, exc)\n            return response\n        return inner\n    else:\n        @wraps(get_response)\n        def inner(request):\n            try:\n                response = get_response(request)\n            except Exception as exc:\n                response = response_for_exception(request, exc)\n            return response",
+      "note": "convert_exception_to_response: chooses the async wrapper via asyncio.iscoroutinefunction(get_response) and awaits it, so a middleware instance that is *marked* async (MiddlewareMixin._async_check) is treated as an async callable by the surrounding stack.",
+      "round": 6
+    },
+    {
+      "id": "E5",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/deprecation/test_middleware_mixin.py",
+      "start_line": 48,
+      "end_line": 80,
+      "content": "    def test_sync_to_async_uses_base_thread_and_connection(self):\n        \"\"\"\n        The process_request() and process_response() hooks must be called with\n        the sync_to_async thread_sensitive flag enabled, so that database\n        operations use the correct thread and connection.\n        \"\"\"\n        def request_lifecycle():\n            \"\"\"Fake request_started/request_finished.\"\"\"\n            return (threading.get_ident(), id(connection))\n\n        async def get_response(self):\n            return HttpResponse()\n\n        class SimpleMiddleWare(MiddlewareMixin):\n            def process_request(self, request):\n                request.thread_and_connection = request_lifecycle()\n\n            def process_response(self, request, response):\n                response.thread_and_connection = request_lifecycle()\n                return response\n\n        threads_and_connections = []\n        threads_and_connections.append(request_lifecycle())\n\n        request = HttpRequest()\n        response = async_to_sync(SimpleMiddleWare(get_response))(request)\n        threads_and_connections.append(request.thread_and_connection)\n        threads_and_connections.append(response.thread_and_connection)\n\n        threads_and_connections.append(request_lifecycle())\n\n        self.assertEqual(len(threads_and_connections), 4)\n        self.assertEqual(len(set(threads_and_connections)), 1)",
+      "note": "Existing test for MiddlewareMixin in async mode: process_request()/process_response() must run thread-sensitively in the base thread; the middleware is invoked through async_to_sync(SimpleMiddleWare(get_response))(request) and process_response must receive a real response object it can set attributes on.",
+      "round": 6
+    },
+    {
+      "id": "E6",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/core/handlers/asgi.py",
+      "start_line": 132,
+      "end_line": 168,
+      "content": "    def __init__(self):\n        super().__init__()\n        self.load_middleware(is_async=True)\n\n    async def __call__(self, scope, receive, send):\n        \"\"\"\n        Async entrypoint - parses the request and hands off to get_response.\n        \"\"\"\n        # Serve only HTTP connections.\n        # FIXME: Allow to override this.\n        if scope['type'] != 'http':\n            raise ValueError(\n                'Django can only handle ASGI/HTTP connections, not %s.'\n                % scope['type']\n            )\n        # Receive the HTTP request body as a stream object.\n        try:\n            body_file = await self.read_body(receive)\n        except RequestAborted:\n            return\n        # Request is complete and can be served.\n        set_script_prefix(self.get_script_prefix(scope))\n        await sync_to_async(signals.request_started.send, thread_sensitive=True)(sender=self.__class__, scope=scope)\n        # Get the request and check for basic issues.\n        request, error_response = self.create_request(scope, body_file)\n        if request is None:\n            await self.send_response(error_response, send)\n            return\n        # Get the response, using the async mode of BaseHandler.\n        response = await self.get_response_async(request)\n        response._handler_class = self.__class__\n        # Increase chunk size on file responses (ASGI servers handles low-level\n        # chunking).\n        if isinstance(response, FileResponse):\n            response.block_size = self.chunk_size\n        # Send the response.\n        await self.send_response(response, send)",
+      "note": "ASGIHandler.__init__ calls load_middleware(is_async=True) and __call__ awaits get_response_async(request); the response object returned to send_response() is used as a real HttpResponse (response._handler_class, FileResponse check), so the chain must yield an HttpResponse, not a coroutine.",
+      "round": 11
+    },
+    {
+      "id": "E7",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C17",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/repro_asgi_mw2.py",
+        "timeout": 120
+      },
+      "content": "G mixin+security           [('Dummy', 'ASGIRequest', 'coroutine')]  status=200\nA mixin+common             [('Dummy', 'ASGIRequest', 'HttpResponse')]  status=200\nB mixin+asynconly          [('Dummy', 'ASGIRequest', 'coroutine'), ('AsyncOnly', 'ASGIRequest', 'HttpResponse')]  status=200\nC mixin+synconly           [('SyncOnly', 'ASGIRequest', 'HttpResponse'), ('Dummy', 'ASGIRequest', 'HttpResponse')]  status=200\nF mixin+request+security   [('DummyWithRequest.process_request', 'ASGIRequest', None), ('DummyWithRequest', 'ASGIRequest', 'coroutine')]  status=200\nH mixin only               [('Dummy', 'ASGIRequest', 'HttpResponse')]  status=200\nI mixin+security+common    [('Dummy', 'ASGIRequest', 'coroutine')]  status=200",
+      "note": "Real ASGIHandler (django 3.2, asgiref 3.4.1, py3.6) driving a real request: when a MiddlewareMixin middleware is first and the next middleware in MIDDLEWARE is SecurityMiddleware (which overrides __init__ and never calls _async_check), the outer mixin's process_response() receives a coroutine. With CommonMiddleware next, or with an async-only middleware next, or with the mixin alone, it receives a real HttpResponse. process_request() still receives the ASGIRequest normally in the failing case.",
+      "round": 15,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E8",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C19",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/diag_chain.py",
+        "timeout": 120
+      },
+      "content": "  django.middleware.security.SecurityMiddleware           can_sync=True can_async=True mw_is_async=True handler_is_async=True\n  __main__.DummyMiddleware                                can_sync=True can_async=True mw_is_async=True handler_is_async=True\n    ('django.middleware.security.SecurityMiddleware', 'get_response=<function BaseHandler._get_response_async at 0x2b2b3c17d8c8>', 'iscoroutinefunction=True', 'self._is_coroutine=False', 'iscoroutinefunction(instance)=False')\n    ('__main__.DummyMiddleware', 'get_response=<function convert_exception_to_response.<locals>.inner at 0x2b2b3c17d950>', 'iscoroutinefunction=False', 'self._is_coroutine=False', 'iscoroutinefunction(instance)=False')\n---- stack: ['__main__.DummyMiddleware', 'django.middleware.common.CommonMiddleware']\n    ('django.middleware.common.CommonMiddleware', 'get_response=<function BaseHandler._get_response_async at 0x2b2b3c17dea0>', 'iscoroutinefunction=True', 'self._is_coroutine=True', 'iscoroutinefunction(instance)=True')\n    ('__main__.DummyMiddleware', 'get_response=<function convert_exception_to_response.<locals>.inner at 0x2b2b3c17df28>', 'iscoroutinefunction=True', 'self._is_coroutine=True', 'iscoroutinefunction(instance)=True')",
+      "note": "Chain diagnosis: load_middleware marks every MiddlewareMixin async (async_capable=True, handler_is_async=True), but whether the *instance* is treated as a coroutine function depends on MiddlewareMixin._async_check() having run. SecurityMiddleware.__init__ overrides MiddlewareMixin.__init__ without calling it, so _async_check() never runs, the instance is NOT marked async, and convert_exception_to_response wraps it in the SYNC inner() -> the coroutine it returns is never awaited by the caller and is handed on. CommonMiddleware (which does not override __init__) gets _is_coroutine=True and is correctly awaited.",
+      "round": 15,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E9",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/middleware/security.py",
+      "start_line": 8,
+      "end_line": 23,
+      "content": "class SecurityMiddleware(MiddlewareMixin):\n    # RemovedInDjango40Warning: when the deprecation ends, replace with:\n    #   def __init__(self, get_response):\n    def __init__(self, get_response=None):\n        self._get_response_none_deprecation(get_response)\n        self.sts_seconds = settings.SECURE_HSTS_SECONDS\n        self.sts_include_subdomains = settings.SECURE_HSTS_INCLUDE_SUBDOMAINS\n        self.sts_preload = settings.SECURE_HSTS_PRELOAD\n        self.content_type_nosniff = settings.SECURE_CONTENT_TYPE_NOSNIFF\n        self.xss_filter = settings.SECURE_BROWSER_XSS_FILTER\n        self.redirect = settings.SECURE_SSL_REDIRECT\n        self.redirect_host = settings.SECURE_SSL_HOST\n        self.redirect_exempt = [re.compile(r) for r in settings.SECURE_REDIRECT_EXEMPT]\n        self.referrer_policy = settings.SECURE_REFERRER_POLICY\n        self.get_response = get_response\n",
+      "note": "SecurityMiddleware.__init__ replaces MiddlewareMixin.__init__ and does NOT call self._async_check() (it only calls _get_response_none_deprecation and sets self.get_response). This is the built-in middleware the issue's MIDDLEWARE list puts right after the user's mixin, and it is why the inner instance is not marked async. Note: this code itself may be the buggy part (missing _async_check call).",
+      "round": 15
+    },
+    {
+      "id": "E10",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/contrib/sessions/middleware.py",
+      "start_line": 12,
+      "end_line": 18,
+      "content": "class SessionMiddleware(MiddlewareMixin):\n    # RemovedInDjango40Warning: when the deprecation ends, replace with:\n    #   def __init__(self, get_response):\n    def __init__(self, get_response=None):\n        self._get_response_none_deprecation(get_response)\n        self.get_response = get_response\n        self._async_check()",
+      "note": "Contrast case: SessionMiddleware also overrides __init__, but it calls self._async_check() (line 18). It is therefore correctly marked async and does not exhibit the bug - establishing the expected pattern for a mixin subclass with a custom __init__.",
+      "round": 20
+    },
+    {
+      "id": "E11",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/middleware/cache.py",
+      "start_line": 55,
+      "end_line": 203,
+      "content": "class UpdateCacheMiddleware(MiddlewareMixin):\n    \"\"\"\n    Response-phase cache middleware that updates the cache if the response is\n    cacheable.\n\n    Must be used as part of the two-part update/fetch cache middleware.\n    UpdateCacheMiddleware must be the first piece of middleware in MIDDLEWARE\n    so that it'll get called last during the response phase.\n    \"\"\"\n    # RemovedInDjango40Warning: when the deprecation ends, replace with:\n    #   def __init__(self, get_response):\n    def __init__(self, get_response=None):\n        self._get_response_none_deprecation(get_response)\n        self.cache_timeout = settings.CACHE_MIDDLEWARE_SECONDS\n        self.page_timeout = None\n        self.key_prefix = settings.CACHE_MIDDLEWARE_KEY_PREFIX\n        self.cache_alias = settings.CACHE_MIDDLEWARE_ALIAS\n        self.cache = caches[self.cache_alias]\n        self.get_response = get_response\n\n    def _should_update_cache(self, request, response):\n        return hasattr(request, '_cache_update_cache') and request._cache_update_cache\n\n    def process_response(self, request, response):\n        \"\"\"Set the cache, if needed.\"\"\"\n        if not self._should_update_cache(request, response):\n            # We don't need to update the cache, just return.\n            return response\n\n        if response.streaming or response.status_code not in (200, 304):\n            return response\n\n        # Don't cache responses that set a user-specific (and maybe security\n        # sensitive) cookie in response to a cookie-less request.\n        if not request.COOKIES and response.cookies and has_vary_header(response, 'Cookie'):\n            return response\n\n        # Don't cache a response with 'Cache-Control: private'\n        if 'private' in response.get('Cache-Control', ()):\n            return response\n\n        # Page timeout takes precedence over the \"max-age\" and the default\n        # cache timeout.\n        timeout = self.page_timeout\n        if timeout is None:\n            # The timeout from the \"max-age\" section of the \"Cache-Control\"\n            # header takes precedence over the default cache timeout.\n            timeout = get_max_age(response)\n            if timeout is None:\n                timeout = self.cache_timeout\n            elif timeout == 0:\n                # max-age was set to 0, don't cache.\n                return response\n        patch_response_headers(response, timeout)\n        if timeout and response.status_code == 200:\n            cache_key = learn_cache_key(request, response, timeout, self.key_prefix, cache=self.cache)\n            if hasattr(response, 'render') and callable(response.render):\n                response.add_post_render_callback(\n                    lambda r: self.cache.set(cache_key, r, timeout)\n                )\n            else:\n                self.cache.set(cache_key, response, timeout)\n        return response\n\n\nclass FetchFromCacheMiddleware(MiddlewareMixin):\n    \"\"\"\n    Request-phase cache middleware that fetches a page from the cache.\n\n    Must be used as part of the two-part update/fetch cache middleware.\n    FetchFromCacheMiddleware must be the last piece of middleware in MIDDLEWARE\n    so that it'll get called last during the request phase.\n    \"\"\"\n    # RemovedInDjango40Warning: when the deprecation ends, replace with:\n    #   def __init__(self, get_response):\n    def __init__(self, get_response=None):\n        self._get_response_none_deprecation(get_response)\n        self.key_prefix = settings.CACHE_MIDDLEWARE_KEY_PREFIX\n        self.cache_alias = settings.CACHE_MIDDLEWARE_ALIAS\n        self.cache = caches[self.cache_alias]\n        self.get_response = get_response\n\n    def process_request(self, request):\n        \"\"\"\n        Check whether the page is already cached and return the cached\n        version if available.\n        \"\"\"\n        if request.method not in ('GET', 'HEAD'):\n            request._cache_update_cache = False\n            return None  # Don't bother checking the cache.\n\n        # try and get the cached GET response\n        cache_key = get_cache_key(request, self.key_prefix, 'GET', cache=self.cache)\n        if cache_key is None:\n            request._cache_update_cache = True\n            return None  # No cache information available, need to rebuild.\n        response = self.cache.get(cache_key)\n        # if it wasn't found and we are looking for a HEAD, try looking just for that\n        if response is None and request.method == 'HEAD':\n            cache_key = get_cache_key(request, self.key_prefix, 'HEAD', cache=self.cache)\n            response = self.cache.get(cache_key)\n\n        if response is None:\n            request._cache_update_cache = True\n            return None  # No cache information available, need to rebuild.\n\n        # hit, return cached response\n        request._cache_update_cache = False\n        return response\n\n\nclass CacheMiddleware(UpdateCacheMiddleware, FetchFromCacheMiddleware):\n    \"\"\"\n    Cache middleware that provides basic behavior for many simple sites.\n\n    Also used as the hook point for the cache decorator, which is generated\n    using the decorator-from-middleware utility.\n    \"\"\"\n    # RemovedInDjango40Warning: when the deprecation ends, replace with:\n    #   def __init__(self, get_response, cache_timeout=None, page_timeout=None, **kwargs):\n    def __init__(self, get_response=None, cache_timeout=None, page_timeout=None, **kwargs):\n        self._get_response_none_deprecation(get_response)\n        self.get_response = get_response\n        # We need to differentiate between \"provided, but using default value\",\n        # and \"not provided\". If the value is provided using a default, then\n        # we fall back to system defaults. If it is not provided at all,\n        # we need to use middleware defaults.\n\n        try:\n            key_prefix = kwargs['key_prefix']\n            if key_prefix is None:\n                key_prefix = ''\n        except KeyError:\n            key_prefix = settings.CACHE_MIDDLEWARE_KEY_PREFIX\n        self.key_prefix = key_prefix\n\n        try:\n            cache_alias = kwargs['cache_alias']\n            if cache_alias is None:\n                cache_alias = DEFAULT_CACHE_ALIAS\n        except KeyError:\n            cache_alias = settings.CACHE_MIDDLEWARE_ALIAS\n        self.cache_alias = cache_alias\n\n        if cache_timeout is None:\n            cache_timeout = settings.CACHE_MIDDLEWARE_SECONDS\n        self.cache_timeout = cache_timeout\n        self.page_timeout = page_timeout\n        self.cache = caches[self.cache_alias]",
+      "note": "UpdateCacheMiddleware.__init__ (66-73), FetchFromCacheMiddleware.__init__ (130-135) and CacheMiddleware.__init__ (175-203) all override MiddlewareMixin.__init__ and set self.get_response without ever calling self._async_check(). Same defect pattern as SecurityMiddleware, so the same coroutine leak applies when one of these is placed directly after a MiddlewareMixin middleware under ASGI.",
+      "round": 20
+    },
+    {
+      "id": "E12",
+      "kind": "code",
+      "role": "specification",
+      "file": "docs/topics/http/middleware.txt",
+      "start_line": 368,
+      "end_line": 385,
+      "content": ".. class:: django.utils.deprecation.MiddlewareMixin\n    :module:\n\nDjango provides ``django.utils.deprecation.MiddlewareMixin`` to ease creating\nmiddleware classes that are compatible with both :setting:`MIDDLEWARE` and the\nold ``MIDDLEWARE_CLASSES``, and support synchronous and asynchronous requests.\nAll middleware classes included with Django are compatible with both settings.\n\nThe mixin provides an ``__init__()`` method that requires a ``get_response``\nargument and stores it in ``self.get_response``.\n\nThe ``__call__()`` method:\n\n#. Calls ``self.process_request(request)`` (if defined).\n#. Calls ``self.get_response(request)`` to get the response from later\n   middleware and the view.\n#. Calls ``self.process_response(request, response)`` (if defined).\n#. Returns the response.",
+      "note": "Documented contract for MiddlewareMixin.__call__: process_request(request) -> self.get_response(request) -> process_response(request, response) -> return the response. process_response must therefore receive the actual response object returned by later middleware/the view, never an un-awaited coroutine. Docs also state all bundled middleware support sync and async requests (line 373-374).",
+      "round": 20
+    },
+    {
+      "id": "E13",
+      "kind": "code",
+      "role": "specification",
+      "file": "docs/topics/http/middleware.txt",
+      "start_line": 427,
+      "end_line": 429,
+      "content": ".. versionchanged:: 3.1\n\n    Support for asynchronous requests was added to the ``MiddlewareMixin``.",
+      "note": "versionchanged 3.1: asynchronous request support was added to MiddlewareMixin - the feature the issue says is broken.",
+      "round": 20
+    },
+    {
+      "id": "E14",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/handlers/tests.py",
+      "start_line": 244,
+      "end_line": 278,
+      "content": "@override_settings(ROOT_URLCONF='handlers.urls')\nclass AsyncHandlerRequestTests(SimpleTestCase):\n    \"\"\"Async variants of the normal handler request tests.\"\"\"\n\n    async def test_sync_view(self):\n        \"\"\"Calling a sync view down the asynchronous path.\"\"\"\n        response = await self.async_client.get('/regular/')\n        self.assertEqual(response.status_code, 200)\n\n    async def test_async_view(self):\n        \"\"\"Calling an async view down the asynchronous path.\"\"\"\n        response = await self.async_client.get('/async_regular/')\n        self.assertEqual(response.status_code, 200)\n\n    async def test_suspiciousop_in_view_returns_400(self):\n        response = await self.async_client.get('/suspicious/')\n        self.assertEqual(response.status_code, 400)\n\n    async def test_no_response(self):\n        msg = (\n            \"The view handlers.views.no_response didn't return an \"\n            \"HttpResponse object. It returned None instead.\"\n        )\n        with self.assertRaisesMessage(ValueError, msg):\n            await self.async_client.get('/no_response_fbv/')\n\n    async def test_unawaited_response(self):\n        msg = (\n            \"The view handlers.views.CoroutineClearingView.__call__ didn't\"\n            \" return an HttpResponse object. It returned an unawaited\"\n            \" coroutine instead. You may need to add an 'await'\"\n            \" into your view.\"\n        )\n        with self.assertRaisesMessage(ValueError, msg):\n            await self.async_client.get('/unawaited/')",
+      "note": "Existing async-handler tests: the async path must yield a real response (200/400) and Django explicitly raises a ValueError when a view returns an unawaited coroutine (\"returned an unawaited coroutine instead\") - showing the framework treats an un-awaited coroutine where an HttpResponse is expected as an error condition, not a valid response.",
+      "round": 25
+    },
+    {
+      "id": "E15",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C41",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/consequence.py",
+        "timeout": 120
+      },
+      "content": "cors-like first, security second         [('FAILED', 'coroutine', 'TypeError', \"'coroutine' object does not support item assignment\")]\n    status=200  ACAO-header=None  warnings=[]\ncors-like first, common second           [('ok', 'HttpResponse')]\nrecording first, security second         [('outer', 'coroutine', '<coroutine object MiddlewareMixin.__acall__ at 0x2ac40db607d'), ('last', 'HttpResponse')]\nrecording first, common second           [('last', 'HttpResponse'), ('outer', 'HttpResponse', '<HttpResponse status_code=200, \"text/html; charset=utf-8\">')]",
+      "note": "Consequence of the bug, with the real ASGIHandler: a django-cors-headers-shaped process_response() that does response['Access-Control-Allow-Origin'] = '*' raises TypeError: 'coroutine' object does not support item assignment when SecurityMiddleware is the next middleware, while the same code works when CommonMiddleware is next. The recording outer middleware shows the object is literally the coroutine object returned by MiddlewareMixin.__acall__ (never awaited), whereas in the CommonMiddleware case it receives a real HttpResponse.",
+      "round": 25,
+      "exercises": "real_code"
+    }
+  ]
+}

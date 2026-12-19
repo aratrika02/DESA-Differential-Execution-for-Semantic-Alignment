@@ -1,0 +1,91 @@
+{
+ "report": {
+  "changes": [
+   {
+    "after": "The guard is gone. First, `if not queryset._fields and query.values_select: queryset._fields = query.values_select` (lines 126-128) mutates the queryset in place. Then `names` and `fields` are always computed and compared; if `fields != names` the rowfactory reorder map is returned, otherwise `compiler.results_iter(tuple_expected=True, ...)`.",
+    "before": "The whole reorder block was inside `if queryset._fields:` (line 126). When `_fields` was falsy the method skipped straight to `return compiler.results_iter(tuple_expected=True, ...)` (line 142), i.e. rows were returned in raw query column order as tuples, and `queryset._fields` was never written.",
+    "condition": "Reached whenever a `ValuesListIterable` is iterated (i.e. `values_list(...)` without `flat=True`/`named=True`, and `NamedValuesListIterable`/`FlatValuesListIterable` inherit the method). The new branch `not queryset._fields and query.values_select` fires when the queryset's `_fields` is None/empty but the query has a non-empty `values_select` \u2014 e.g. a queryset whose `query` was replaced by a values/values_list query (see the `query` setter change), or a queryset built with `_fields = ()`. When `_fields` is truthy the computed `names`/`fields` and the comparison are identical to before, so behaviour is unchanged.",
+    "evidence_ids": [
+     "E1",
+     "E2",
+     "E18",
+     "E19"
+    ],
+    "where": "django/db/models/query.py::ValuesListIterable.__iter__ (lines 121-145)",
+    "who_is_affected": "Every `QuerySet.values_list()` evaluation (including `NamedValuesListIterable.__iter__`, which calls `super().__iter__()` at line 170, and `FlatValuesListIterable` is unaffected because it overrides `__iter__`). Also any code that assigns a values/values_list `Query` to a queryset and then iterates it."
+   },
+   {
+    "after": "The setter also inspects `value.values_query_type`: if it is `'values'` it sets `self._iterable_class = ValuesIterable` and `self._fields = value.values_select` (lines 218-220); if it is `'values_list'` it sets `_iterable_class` from `value._iterable_class` or from `value.values_list_flat`/`values_list_named` (Flat/Named/plain ValuesListIterable) and `_fields` from `value._fields` or `value.values_select` (lines 221-233).",
+    "before": "The setter only did `self._query = value` (line 213); `_iterable_class` and `_fields` were left untouched (so a plain queryset kept `ModelIterable` and `_fields = None`).",
+    "condition": "Any assignment `qs.query = <Query object>`. The new code requires the assigned object to have `values_query_type` (and, for the `'values_list'` branch, `_iterable_class`, `values_list_flat`, `values_list_named`, `_fields`, `values_select`); a `Query` created before this patch (e.g. unpickled from an older pickle) or any other object without those attributes raises `AttributeError`. When `values_query_type` is `None` (a fresh `Query`, or a query that never had `set_values()` called) the setter behaves exactly as before.",
+    "evidence_ids": [
+     "E3",
+     "E4",
+     "E9",
+     "E15",
+     "E20"
+    ],
+    "where": "django/db/models/query.py::QuerySet.query setter (lines 214-233)",
+    "who_is_affected": "Explicit `qs.query = ...` assignments: `tests/queryset_pickle/tests.py:284` and `:297` (`reloaded_events.query = reloaded`), and any user/library code that swaps a queryset's query. Note `QuerySet.__init__` (line 194) and `QuerySet._clone` (line 1333) assign `self._query` / pass `query=` to the constructor, so they do NOT go through this setter."
+   },
+   {
+    "after": "`clone.query.values_select = fields` is assigned before `clone.query.set_values(fields)` (line 845). Because `set_values` immediately re-assigns `self.values_select = fields` (line 2193) and then `self.values_select = tuple(field_names)` (line 2234), the added line is overwritten within the same call, so the final `values_select` value is unchanged; the only difference is a transient assignment (and a list rather than tuple value if `fields` is a list).",
+    "before": "`clone._fields = fields` then `clone.query.set_values(fields)` (lines 824-825); `values_select` was only ever set inside `set_values`.",
+    "condition": "Every call to `_values()`, i.e. from `values()` (line 851) and from `values_list()` (line 896).",
+    "evidence_ids": [
+     "E5",
+     "E6",
+     "E11",
+     "E12"
+    ],
+    "where": "django/db/models/query.py::QuerySet._values (lines 840-847)",
+    "who_is_affected": "`QuerySet.values()` and `QuerySet.values_list()` callers; no observable change in the resulting `query.values_select`."
+   },
+   {
+    "after": "Before the existing field/expression normalisation, `values_list` builds a clone, sets `clone._fields`, `clone.query.values_select`, calls `clone.query.set_values(fields)`, then sets `clone.query.values_query_type = 'values_list'`, `values_list_flat`, `values_list_named`, `tuple_expected = not flat and not named`, picks `_iterable_class` (Flat/Named/plain ValuesListIterable) and stores `clone.query._fields` and `clone.query._iterable_class` (lines 860-877). However, that clone is then discarded: line 896 reassigns `clone = self._values(*_fields, **expressions)`, which chains from `self`, so the returned queryset's `query` has `values_query_type == 'values'` (set by `set_values`), `values_list_flat == False`, `values_list_named == False`, `tuple_expected == False`, and `query._fields`/`query._iterable_class` inherited from `self.query` (normally `None`). The queryset-level `_fields` and `_iterable_class` are still set correctly (lines 844 and 897-901).",
+    "before": "`values_list` validated `flat`/`named`, normalised expression fields into aliases, called `self._values(*_fields, **expressions)` and set `clone._iterable_class` (lines 834-863). No query-level metadata was written.",
+    "condition": "Every `values_list()` call that passes the two `TypeError` checks (i.e. not both `flat` and `named`, and not `flat` with more than one field). The `TypeError` paths are unchanged.",
+    "evidence_ids": [
+     "E7",
+     "E8",
+     "E11",
+     "E14"
+    ],
+    "where": "django/db/models/query.py::QuerySet.values_list (lines 855-902)",
+    "who_is_affected": "All `values_list()` callers (e.g. `django/contrib/auth/backends.py:82`, `django/contrib/admin/filters.py:391,427`, `django/db/models/base.py:2058`, `QuerySet.dates()`/`datetimes()` at lines 916/943). The extra work is performed and then thrown away, so the returned queryset's query-level flags do not reflect `values_list`."
+   },
+   {
+    "after": "Seven new instance attributes are initialised: `values_query_type = None`, `values_select = ()`, `values_list_flat = False`, `values_list_named = False`, `tuple_expected = False`, `_fields = None`, `_iterable_class = None` (lines 155-162). They are part of `Query.__dict__`, so `Query.clone()`/`chain()` copy them to every clone (line 304 `obj.__dict__ = self.__dict__.copy()`) and they are included in the pickled state of a `Query`.",
+    "before": "None of these attributes existed on `Query`; `values_select` was first created later in `__init__` (line 208 in the patched file, `self.values_select = ()` under the 'Holds the selects defined by a call to values() or values_list()' comment).",
+    "condition": "Every `Query` construction (all querysets, subqueries, combined queries, `where.py` subquery conditions).",
+    "evidence_ids": [
+     "E9",
+     "E10",
+     "E13",
+     "E20"
+    ],
+    "where": "django/db/models/sql/query.py::Query.__init__ (lines 144-162)",
+    "who_is_affected": "All code constructing or cloning a `Query`; pickled `Query` objects now carry the extra keys, and unpickling a `Query` pickled by the pre-patch code yields an object without them (which the new `QuerySet.query` setter then reads)."
+   },
+   {
+    "after": "`set_values` first records `self.values_query_type = 'values'` and `self.values_select = fields` (lines 2192-2193) before the existing `if fields:` logic. `values_select` is later overwritten with `tuple(field_names)` (line 2234), so its final value is unchanged, but `values_query_type` stays `'values'` for every query that has had `set_values()` called \u2014 including queries that are not user-facing values queries.",
+    "before": "`set_values` only did `select_related = False`, `clear_deferred_loading()`, `clear_select_fields()` and then computed `field_names`/`values_select` (lines 2180-2225). No `values_query_type` attribute was set.",
+    "condition": "Every `set_values(fields)` call, with or without fields: from `QuerySet._values` (query.py:846), from `QuerySet.values_list` (query.py:863), from `SQLCompiler.get_combinator_sql` for combined queries (compiler.py:453), and from `SubqueryConstraint.as_sql` in `django/db/models/sql/where.py:243` (`query.set_values(self.targets)`).",
+    "evidence_ids": [
+     "E11",
+     "E12",
+     "E16",
+     "E17"
+    ],
+    "where": "django/db/models/sql/query.py::Query.set_values (lines 2188-2193)",
+    "who_is_affected": "`values()`/`values_list()` callers, `union()`/`intersection()`/`difference()` combined queries, and `__in` subquery constraints; any of these queries later assigned to a queryset via the `query` setter is now treated as a `'values'` query."
+   }
+  ],
+  "summary": "The patch adds query-level bookkeeping for values/values_list queries and makes the QuerySet.query setter and ValuesListIterable.__iter__ consult it. Concretely: (1) `Query.__init__` gains seven new attributes (`values_query_type`, `values_select`, `values_list_flat`, `values_list_named`, `tuple_expected`, `_fields`, `_iterable_class`), which are copied by `Query.clone()` and included in pickles; (2) `Query.set_values` now stamps `values_query_type = 'values'` on every query it is called for (values(), values_list(), combined-query compilation, `__in` subquery constraints); (3) `QuerySet._values` adds a `clone.query.values_select = fields` line that `set_values` immediately overwrites; (4) `QuerySet.values_list` now writes a block of query-level metadata (`values_query_type='values_list'`, flat/named flags, `tuple_expected`, `_fields`, `_iterable_class`) on a clone that is discarded at line 896, so the returned queryset's query keeps `values_query_type == 'values'` and `None` `_fields`/`_iterable_class`; (5) the `QuerySet.query` setter, previously a bare `self._query = value`, now also sets `_iterable_class` and `_fields` from the assigned query's `values_query_type`/`values_select`/`_fields`/flat/named flags, and will raise AttributeError for query objects lacking those attributes; (6) `ValuesListIterable.__iter__` no longer guards the column-reordering logic with `if queryset._fields:` \u2014 it now back-fills `queryset._fields` from `query.values_select` (mutating the queryset) and always computes/compares `names` vs `fields`, so a queryset with empty `_fields` but non-empty `values_select` now goes through the itemgetter reorder path (and `results_iter` without `tuple_expected=True`) instead of returning raw tuples in query order."
+ },
+ "evidence": [],
+ "ended_by": "report",
+ "rounds": 20,
+ "error": null,
+ "prompt_version": "desa-patch-analysis-v1"
+}

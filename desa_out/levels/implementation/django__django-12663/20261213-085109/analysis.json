@@ -1,0 +1,106 @@
+{
+ "report": {
+  "summary": "The patch rewrites `Field.get_prep_value()` (django/db/models/fields/__init__.py:803-818). Before, it only unwrapped `Promise` instances (`value._proxy____cast()`) and returned the value unchanged. After, it additionally (a) dereferences anything with a `_wrapped` attribute by calling `str(value)` on it and then replacing `value` with `value._wrapped` when that is not `empty`, and (b) replaces any object having a `_meta` attribute with `value.pk`. Everything downstream of `Field.get_prep_value()` \u2014 `get_db_prep_value`, `get_db_prep_save`, `AutoFieldMixin.get_db_prep_value`, lookups (`Lookup.get_prep_lookup`, `In.get_prep_lookup`), related lookups and related descriptors \u2014 therefore sees different values. Empirically (same probe script run against /testbed and /tmp/sdsl_work/buggy_repo) the change turns many previously-raising paths into succeeding ones (SimpleLazyObject and model instances passed to non-relational fields, filtering/saving with lazy or model values) and changes CharField results from the lazy wrapper's repr to its stringified value. The patch adds no new files, no signature changes and no removed branches; only the body of the one method changed, plus the `empty` import.",
+  "changes": [
+   {
+    "where": "django/db/models/fields/__init__.py:806-811 (Field.get_prep_value)",
+    "condition": "value has a `_wrapped` attribute (LazyObject/SimpleLazyObject instances, and any other object exposing `_wrapped`), regardless of whether the wrapper has been evaluated",
+    "before": "No `_wrapped` handling existed; only the Promise branch ran, so the wrapper object itself was returned unchanged (e.g. CharField.get_prep_value(SimpleLazyObject(lambda: 'hello')) -> `<SimpleLazyObject: 'hello'>`, an object, not a str)",
+    "after": "`str(value)` is called (forcing evaluation, so `_setup()` runs and side effects/failures happen inside get_prep_value) and then `value = value._wrapped` when `_wrapped is not empty`; CharField.get_prep_value(SimpleLazyObject('hello')) now returns 'hello' (str), and a LazyObject whose `_setup` raises propagates that exception from get_prep_value",
+    "who_is_affected": "All code passing lazy objects into field preparation: Lookup.get_prep_lookup (django/db/models/lookups.py:73-74), In.get_prep_lookup (:224-225), RelatedLookupMixin/RelatedIn (django/db/models/fields/related_lookups.py:59,115), Field.get_db_prep_value (:826-827), Field.get_db_prep_save, AutoFieldMixin.get_db_prep_value (:2387-2390), related descriptors (related_descriptors.py:1007,1073), FileField.get_prep_value (files.py:287-292)",
+    "evidence_ids": [
+     "C1",
+     "C2",
+     "C12",
+     "C23",
+     "C24"
+    ]
+   },
+   {
+    "where": "django/db/models/fields/__init__.py:810-811 (Field.get_prep_value)",
+    "condition": "value has `_wrapped` and `_wrapped is empty` (an unevaluated LazyObject whose `_setup` did not set `_wrapped`, or a plain object with `_wrapped = empty`)",
+    "before": "The object was returned as-is (no change to the value)",
+    "after": "`str(value)` is still invoked (side effect / possible exception) but the value is NOT replaced, so the original wrapper object is returned; observed: CharField.get_prep_value(Wrapped(_wrapped=empty)) -> '<__main__.WrappedEmpty object at ...>' in both versions (only the extra str() call is new)",
+    "who_is_affected": "Same callers as above; for real LazyObjects `str()` triggers `_setup()` so `_wrapped` is normally no longer empty afterwards",
+    "evidence_ids": [
+     "C1",
+     "C12",
+     "C23",
+     "C24"
+    ]
+   },
+   {
+    "where": "django/db/models/fields/__init__.py:815-817 (Field.get_prep_value)",
+    "condition": "value has a `_meta` attribute (all Django model instances, and any object with a `_meta` attribute), after the Promise/_wrapped handling",
+    "before": "Model instances fell through unchanged; e.g. IntegerField.get_prep_value(author) raised `TypeError: Field 'None' expected a number but got <Author: Author object (1)>`, FK.get_prep_value(author) raised `TypeError: Field 'id' expected a number ...`, CharField.get_prep_value(author) returned the instance's str() 'Author object (1)'",
+    "after": "`value = value.pk` is applied first, so IntegerField/FK get_prep_value(author) return 1, an unsaved instance yields None (pk None), CharField.get_prep_value(author) returns '1', and an object with `_meta` but no `pk` attribute raises AttributeError: 'FakeObjNoPk' object has no attribute 'pk'",
+    "who_is_affected": "Any get_prep_value call receiving a model instance: related_descriptors.py:1007/1073, contenttypes/fields.py:207, gis conversion fields, and user code calling field.get_prep_value(instance); also reached via get_db_prep_value/get_db_prep_save and query lookups",
+    "evidence_ids": [
+     "C1",
+     "C16",
+     "C23",
+     "C24"
+    ]
+   },
+   {
+    "where": "django/db/models/fields/__init__.py:805-817 via Lookup.get_prep_lookup / In.get_prep_lookup",
+    "condition": "queryset filtering where the RHS is a SimpleLazyObject or a model instance for a non-relational field (e.g. Book.objects.filter(pages=SLO(3)), .filter(pages=a), .filter(title=a), .filter(pages__in=[a]), .filter(title__in=[a]))",
+    "before": "Raises: `TypeError: Field 'pages' expected a number but got <SimpleLazyObject: 3>`; `TypeError: ... got <Author: Author object (1)>` for pages=SLO/pages=a/pages__in=[a]; `InterfaceError: Error binding parameter 0 - probably unsupported type.` for title=SLO('t1')",
+    "after": "The lazy value / model instance is converted (SLO -> wrapped value, model -> pk) and the query executes: filter(pages=SLO(3)) -> 1, filter(pages=a) -> 0, filter(title=a) -> 0, filter(pages__in=[a]) -> 0, filter(title__in=[a]) -> 0, filter(title=SLO('t1')) -> 1; related-field cases (filter(author=a), filter(author=SLO(a)), filter(author__in=[a]), filter(author__in=[SLO(a)])) return 1 both before and after because they are normalized earlier in related_lookups.get_normalized_value",
+    "who_is_affected": "QuerySet.filter/exclude/get and any lookup using prepare_rhs (django/db/models/lookups.py:70-75, 215-227); end users filtering or saving with lazy values or model instances",
+    "evidence_ids": [
+     "C5",
+     "C6",
+     "C9",
+     "C23",
+     "C24"
+    ]
+   },
+   {
+    "where": "django/db/models/fields/__init__.py:803-817 via Field.get_db_prep_value / get_db_prep_save / Model.save",
+    "condition": "model save or get_db_prep_value/get_db_prep_save called with a SimpleLazyObject or a model instance (e.g. Book(title=SimpleLazyObject(...), author=SimpleLazyObject(lambda: a), pages=SimpleLazyObject(lambda: 9)).save(); Book(pages=author).save(); IntegerField().get_db_prep_value(SLO(5), conn); FK.get_db_prep_save(author, conn))",
+    "before": "All of these raised TypeError (e.g. `Field 'pages' expected a number but got <SimpleLazyObject: 9>`, `Field 'id' expected a number but got <Author: Author object (1)>`); saving the SLO-valued Book failed, so nothing was written",
+    "after": "Values are resolved before the DB conversion: saving the SLO-valued Book stores ('slo title', 1, 9); Book(pages=author).save() stores pages=1; IntegerField.get_db_prep_value(SLO(5)) -> 5; FK.get_db_prep_save(author) -> 1; FK.get_db_prep_save(SLO(author)) -> 1",
+    "who_is_affected": "Model.save()/save_base() field pre_save + get_db_prep_save path, django/db/models/sql/compiler.py parameter preparation, backends/base/schema.py:303 effective_default, expressions.py:689-691 (Value for_save), AutoFieldMixin.get_db_prep_value",
+    "evidence_ids": [
+     "C15",
+     "C28",
+     "C23",
+     "C24"
+    ]
+   },
+   {
+    "where": "django/db/models/fields/__init__.py:805-817 (subclass overrides that call super().get_prep_value)",
+    "condition": "Field subclasses that delegate to Field.get_prep_value and then post-process: BooleanField (:972-976), CharField (:1038-1040), DateField/DateTimeField/TimeField (:1224, 1365, 2192), DecimalField, FloatField, IntegerField (:972 area), UUIDField (:2319), FileField (files.py:287-292), GIS GeometryField (gis/db/models/fields.py:168-172), HStoreField (postgres/fields/hstore.py:54-58), ForeignKey via target_field (related.py:972-973)",
+    "before": "These saw the raw input (possibly a lazy wrapper or model instance) and their own to_python/validation logic operated on it (e.g. CharField.to_python fell back to `str(value)` producing '<SimpleLazyObject: ...>' or 'Author object (1)')",
+    "after": "They now receive the unwrapped wrapped-value or the instance's pk, so to_python/validation sees a plain value: CharField.get_prep_value(SLO(42)) -> '42' (same before), CharField.get_prep_value(SLO('hello')) -> 'hello' (before: the SLO object), CharField.get_prep_value(author) -> '1' (before 'Author object (1)')",
+    "who_is_affected": "Every concrete field class and every third-party/custom field that calls super().get_prep_value(); migrations/backends, lookups, and serializers that go through field preparation",
+    "evidence_ids": [
+     "C7",
+     "C8",
+     "C27",
+     "C29",
+     "C23",
+     "C24"
+    ]
+   },
+   {
+    "where": "django/db/models/fields/__init__.py:24 (import line) and absence of other edits",
+    "condition": "module import",
+    "before": "`from django.utils.functional import Promise, cached_property` \u2014 `empty` was not imported",
+    "after": "`from django.utils.functional import Promise, cached_property, empty` \u2014 the sentinel `empty = object()` (django/utils/functional.py:234) is now used to distinguish evaluated from unevaluated LazyObjects; no other file in the patch changes, so signatures, return contracts and defaults elsewhere are untouched",
+    "who_is_affected": "django.db.models.fields module import; no behavioural effect by itself",
+    "evidence_ids": [
+     "C2",
+     "C12",
+     "C13"
+    ]
+   }
+  ]
+ },
+ "evidence": [],
+ "ended_by": "report",
+ "rounds": 20,
+ "error": null,
+ "prompt_version": "desa-patch-analysis-v1"
+}

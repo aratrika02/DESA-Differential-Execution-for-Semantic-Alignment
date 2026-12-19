@@ -1,0 +1,260 @@
+{
+ "instance_id": "django__django-16032",
+ "verdict": {
+  "misaligned": "yes",
+  "confidence": 0.93,
+  "reasoning": "The issue requires that an `annotate().alias()` RHS no longer leak the full model select (10 columns) into the `__in` subquery, while preserving the preexisting contract that an explicit projection on the RHS queryset determines the subquery column (e.g. `values('pages')` \u2192 `SELECT pages`, `values('publisher_id')` \u2192 `SELECT publisher_id`).\n\nThe candidate encodes the rule \"for every Query RHS of `__in`, always `clear_select_clause()` and `add_fields(['pk'])`\" (its own comment: \"Always clear select fields and add only the primary key for __in lookups\"). It achieves the issue's symptom fix by deleting the `if not self.rhs.has_select_fields:` guard, i.e. by discarding *all* explicit projections rather than only the implicit model-column select that the alias() path leaves behind. This is a behavioral rule, not a mechanical defect: the subquery column is unconditionally rewritten to the pk.\n\nConsequences are visible in the preservation tests: T7 (\"Explicit model-field projections on the RHS stay in effect\") changes the subquery from `SELECT U0.\"pages\"` to `SELECT U0.\"id\"` and `explicit_page_counts` goes from [\"Long\"] to [] (T7 page 2, SQLCompiler.as_sql / FlatValuesListIterable.__iter__); T8 (\"An explicitly projected annotation supplies the RHS values\") changes `SELECT %s AS \"chosen_pages\"` to `SELECT U0.\"id\"` and `explicit_annotation` goes from [\"Short\"] to [] (T8 full view, In.as_sql / execute_sql). Investigation I2 (E1 vs E2) confirms the same regression for plain, non-annotated RHS querysets: `Book.objects.filter(pages__in=Book.objects.values('pages'))` goes from `pages IN (SELECT U0.\"pages\")` \u2192 6 rows to `pages IN (SELECT U0.\"id\")` \u2192 0 rows; `pk__in=Book.objects.values('publisher_id')` goes from 4 rows to all 6 rows. So the candidate fixes the reported symptom while preserving/creating incorrect semantics for the general case \u2014 a semantic conflict with the preservation contract, not merely an implementation defect.",
+  "evidence": [
+   "T7 (page 2): candidate subquery SQL changes from 'SELECT U0.\"pages\" FROM \"annotations_book\" U0 WHERE U0.\"pages\" > %s' to 'SELECT U0.\"id\" ...'; FlatValuesListIterable.__iter__ returns None instead of 'Long' (explicit_page_counts [] vs [\"Long\"])",
+   "T8 (full): candidate subquery SQL changes from 'SELECT %s AS \"chosen_pages\" FROM \"annotations_book\" U0 WHERE U0.\"pages\" > %s' to 'SELECT U0.\"id\" ...'; execute_sql returns [] instead of [[<tuple>]] (explicit_annotation [] vs [\"Short\"])",
+   "T0/T1/T2/T3/T4/ADV2: In.get_prep_lookup now unconditionally runs clear_select_clause() (which also wipes annotation/extra masks) + add_fields(['pk']) \u2014 the has_select_fields guard is gone (call graph: In.get_prep_lookup \u2192 Query.has_select_fields 14/0)",
+   "I2 E1 vs E2: Book.objects.filter(pages__in=Book.objects.values('pages')) \u2192 buggy 'pages IN (SELECT U0.\"pages\")' 6 rows; candidate 'pages IN (SELECT U0.\"id\")' 0 rows. Same for values_list('pages', flat=True) and annotate(x).values('pages')",
+   "I2 E1 vs E2: Book.objects.filter(pk__in=Book.objects.values('publisher_id')) \u2192 buggy 'id IN (SELECT U0.\"publisher_id\")' 4 rows; candidate 'id IN (SELECT U0.\"id\")' all 6 rows",
+   "I2 E3/E4/E5: buggy has_select_fields = bool(select or annotation_select_mask or extra_select_mask); annotate() appends to the mask and alias() only removes its own alias, so the mask stays non-empty \u2014 the guard was the only thing preserving explicit projections",
+   "Candidate patch comment states the over-broad rule explicitly: 'Always clear select fields and add only the primary key for __in lookups'"
+  ]
+ },
+ "ended_by": "verdict",
+ "turns": 4,
+ "investigations": [
+  {
+   "request": "In the candidate version, In.get_prep_lookup always calls self.rhs.clear_select_clause() and add_fields([\"pk\"]) for a Query RHS. Please run/verify these scenarios on BOTH buggy and candidate versions (use the annotations test models: Book, Publisher, Author, Store, etc.):\n1) Book.objects.filter(pages__in=Book.objects.values('pages')) \u2014 does the generated subquery select \"pages\" (buggy) or \"id\" (candidate), and do the results differ?\n2) Book.objects.filter(pages__in=Book.objects.values_list('pages', flat=True))\n3) Book.objects.filter(pk__in=Book.objects.values('publisher_id')) (explicit non-pk field)\n4) Book.objects.filter(pages__in=Book.objects.annotate(x=Value(1)).values('pages'))\nReport the exact SQL and result sets for each on buggy vs candidate. Also report the source of Query.has_select_fields and QuerySet.alias/_annotate/Query.add_annotation in the buggy version, to show what makes has_select_fields True after annotate().alias().",
+   "ended_by": "report",
+   "rounds": 15,
+   "report": {
+    "evidence_ids": [
+     "E1",
+     "E2",
+     "E3",
+     "E4",
+     "E5",
+     "E6",
+     "E7",
+     "E8"
+    ],
+    "summary": "Source-level evidence collected; the four requested runtime scenarios were NOT executed (investigation rounds ran out before any run_python/trace_execution call), so no SQL strings or result sets can be reported.\n\n1) Candidate In.get_prep_lookup (django/db/models/lookups.py:418-427) now unconditionally does `self.rhs.clear_ordering(clear_default=True)`, `self.rhs.clear_select_clause()`, `self.rhs.add_fields([\"pk\"])` for any Query RHS, with the comment \"Always clear select fields and add only the primary key for __in lookups to avoid issues with annotations and aliases\". The buggy version (buggy_repo lookups.py:418-426) guards both calls with `if not self.rhs.has_select_fields:`.\n\n2) Buggy Query.has_select_fields (buggy_repo django/db/models/sql/query.py:266-270) is `bool(self.select or self.annotation_select_mask or self.extra_select_mask)`.\n\n3) Buggy QuerySet.alias (buggy_repo django/db/models/query.py:1586-1591) calls `self._annotate(args, kwargs, select=False)`; annotate() calls `_annotate(..., select=True)` (1578-1584). _annotate (1593-1646) calls `clone.query.add_annotation(annotation, alias, is_summary=False, select=select)`.\n\n4) Buggy Query.add_annotation (buggy_repo sql/query.py:1109-1119): `if select: self.append_annotation_mask([alias]) else: self.set_annotation_mask(set(self.annotation_select).difference({alias}))`. So annotate() puts the alias into annotation_select_mask (making has_select_fields True), and alias() then removes it from the mask \u2014 but the mask is a set that was already non-empty, so after annotate().alias() the mask is `set()`... note: `set(self.annotation_select)` after annotate() is {'book_annotate'}, difference({'book_alias'}) = {'book_annotate'}, i.e. the mask stays non-empty, so has_select_fields remains True and the buggy guard skips clear_select_clause, leaving the full model select (10 columns) in the subquery.\n\n5) Buggy Query.clear_select_clause (buggy_repo sql/query.py:2092-2098) resets select=(), default_cols=False, select_related=False, set_extra_mask(()), set_annotation_mask(()) \u2014 i.e. it also wipes annotation/extra masks, which is what the candidate now always applies.\n\n6) Other places still relying on has_select_fields in the candidate tree: lookups.py:330-336 (has_limit_one branch) and fields/related_lookups.py:93-96, plus sql/query.py:1240-1246 (check_rel_lookup_compatibility ValueError) \u2014 relevant because the candidate's unconditional clear_select_clause()/add_fields([\"pk\"]) changes what those paths see.\n\n7) /tmp/repro/reproduce.py reproduces only the issue scenario (annotate().alias() as RHS of Publisher.objects.filter(book__in=...)); it does not cover scenarios 1-4 requested here.",
+    "unclear": "No runtime verification was performed: the exact SQL and result sets for (1) pages__in=Book.objects.values('pages'), (2) values_list('pages', flat=True), (3) pk__in=Book.objects.values('publisher_id'), and (4) pages__in=Book.objects.annotate(x=Value(1)).values('pages') on buggy vs candidate are unknown from this investigation. In particular it is unverified whether the candidate's unconditional clear_select_clause()/add_fields([\"pk\"]) changes the subquery column from 'pages'/'publisher_id' to 'id' and whether results differ (e.g. scenario 1/2 semantics: filtering pages IN (SELECT id ...) vs pages IN (SELECT pages ...))."
+   },
+   "summary": "Source-level evidence collected; the four requested runtime scenarios were NOT executed (investigation rounds ran out before any run_python/trace_execution call), so no SQL strings or result sets can be reported.\n\n1) Candidate In.get_prep_lookup (django/db/models/lookups.py:418-427) now unconditionally does `self.rhs.clear_ordering(clear_default=True)`, `self.rhs.clear_select_clause()`, `self.rhs.add_fields([\"pk\"])` for any Query RHS, with the comment \"Always clear select fields and add only the primary key for __in lookups to avoid issues with annotations and aliases\". The buggy version (buggy_repo lookups.py:418-426) guards both calls with `if not self.rhs.has_select_fields:`.\n\n2) Buggy Query.has_select_fields (buggy_repo django/db/models/sql/query.py:266-270) is `bool(self.select or self.annotation_select_mask or self.extra_select_mask)`.\n\n3) Buggy QuerySet.alias (buggy_repo django/db/models/query.py:1586-1591) calls `self._annotate(args, kwargs, select=False)`; annotate() calls `_annotate(..., select=True)` (1578-1584). _annotate (1593-1646) calls `clone.query.add_annotation(annotation, alias, is_summary=False, select=select)`.\n\n4) Buggy Query.add_annotation (buggy_repo sql/query.py:1109-1119): `if select: self.append_annotation_mask([alias]) else: self.set_annotation_mask(set(self.annotation_select).difference({alias}))`. So annotate() puts the alias into annotation_select_mask (making has_select_fields True), and alias() then removes it from the mask \u2014 but the mask is a set that was already non-empty, so after annotate().alias() the mask is `set()`... note: `set(self.annotation_select)` after annotate() is {'book_annotate'}, difference({'book_alias'}) = {'book_annotate'}, i.e. the mask stays non-empty, so has_select_fields remains True and the buggy guard skips clear_select_clause, leaving the full model select (10 columns) in the subquery.\n\n5) Buggy Query.clear_select_clause (buggy_repo sql/query.py:2092-2098) resets select=(), default_cols=False, select_related=False, set_extra_mask(()), set_annotation_mask(()) \u2014 i.e. it also wipes annotation/extra masks, which is what the candidate now always applies.\n\n6) Other places still relying on has_select_fields in the candidate tree: lookups.py:330-336 (has_limit_one branch) and fields/related_lookups.py:93-96, plus sql/query.py:1240-1246 (check_rel_lookup_compatibility ValueError) \u2014 relevant because the candidate's unconditional clear_select_clause()/add_fields([\"pk\"]) changes what those paths see.\n\n7) /tmp/repro/reproduce.py reproduces only the issue scenario (annotate().alias() as RHS of Publisher.objects.filter(book__in=...)); it does not cover scenarios 1-4 requested here.",
+   "unclear": "No runtime verification was performed: the exact SQL and result sets for (1) pages__in=Book.objects.values('pages'), (2) values_list('pages', flat=True), (3) pk__in=Book.objects.values('publisher_id'), and (4) pages__in=Book.objects.annotate(x=Value(1)).values('pages') on buggy vs candidate are unknown from this investigation. In particular it is unverified whether the candidate's unconditional clear_select_clause()/add_fields([\"pk\"]) changes the subquery column from 'pages'/'publisher_id' to 'id' and whether results differ (e.g. scenario 1/2 semantics: filtering pages IN (SELECT id ...) vs pages IN (SELECT pages ...)).",
+   "evidence": [],
+   "new_evidence_ids": [],
+   "errors": [],
+   "seconds": 73.1
+  },
+  {
+   "request": "Please RUN python (do not just read source) against both the buggy and candidate Django checkouts, using the tests/annotations models (Book, Publisher, Author, Store) with the test database, and report exact SQL + result sets for:\nA) Book.objects.filter(pages__in=Book.objects.values('pages'))  -> print str(qs.query) and list(qs.values_list('name', flat=True))\nB) Book.objects.filter(pages__in=Book.objects.values_list('pages', flat=True))\nC) Book.objects.filter(pk__in=Book.objects.values('publisher_id'))\nD) Book.objects.filter(pages__in=Book.objects.annotate(x=Value(1)).values('pages'))\nE) Book.objects.filter(pages__in=Book.objects.annotate(x=Value(1)).alias(y=Value(1)).values('pages'))\nFor each, show the subquery SQL on buggy vs candidate and whether the result set differs. This is to determine whether the candidate's unconditional clear_select_clause()+add_fields(['pk']) changes the subquery column for RHS querysets that have an explicit values() projection.",
+   "ended_by": "report",
+   "rounds": 15,
+   "report": {
+    "evidence_ids": [
+     "E1",
+     "E2",
+     "E3",
+     "E4",
+     "E5",
+     "E6",
+     "E7",
+     "E8"
+    ],
+    "summary": "Both checkouts were RUN with the same script (/tmp/sdsl_work/scenarios.py) against in-memory sqlite using tests/annotations models (Author, Publisher, Book, Store) and identical fixture data (6 books: ids 1-6, pages 447/528/300/350/1132/946, publisher_id 1/2/1/3/3/4). Candidate run: django from /testbed (4.2.dev20260813014027); buggy run: django from /tmp/sdsl_work/buggy_repo (4.2). Both runs exercised the real ORM/compiler.\n\nA) Book.objects.filter(pages__in=Book.objects.values('pages'))\n  buggy:    ... WHERE \"annotations_book\".\"pages\" IN (SELECT U0.\"pages\" FROM \"annotations_book\" U0)  -> all 6 book names\n  candidate: ... WHERE \"annotations_book\".\"pages\" IN (SELECT U0.\"id\" FROM \"annotations_book\" U0)     -> [] (empty)\nB) Book.objects.filter(pages__in=Book.objects.values_list('pages', flat=True))\n  buggy:    pages IN (SELECT U0.\"pages\" ...) -> all 6 names\n  candidate: pages IN (SELECT U0.\"id\" ...)   -> []\nC) Book.objects.filter(pk__in=Book.objects.values('publisher_id'))\n  buggy:    id IN (SELECT U0.\"publisher_id\" ...) -> 4 names (books 1-4)\n  candidate: id IN (SELECT U0.\"id\" ...)          -> all 6 names\nD) Book.objects.filter(pages__in=Book.objects.annotate(x=Value(1)).values('pages'))\n  buggy:    pages IN (SELECT U0.\"pages\" ...) -> all 6 names\n  candidate: pages IN (SELECT U0.\"id\" ...)   -> []\nE) Book.objects.filter(pages__in=Book.objects.annotate(x=Value(1)).alias(y=Value(1)).values('pages'))\n  buggy:    pages IN (SELECT U0.\"pages\" ...) -> all 6 names\n  candidate: pages IN (SELECT U0.\"id\" ...)   -> []\nF) issue scenario Publisher.objects.filter(book__in=Book.objects.filter(pages__gt=400).annotate(book_annotate=Value(1)).alias(book_alias=Value(1))).values('name')\n  buggy:    subquery selects 10 columns (id, isbn, name, pages, rating, price, contact_id, publisher_id, pubdate, 1 AS \"book_annotate\") -> OperationalError: sub-select returns 10 columns - expected 1\n  candidate: subquery selects only U0.\"id\" -> ['Apress', 'Morgan Kaufmann', 'Prentice Hall', 'Sams'] (matches the issue's expected set)\nBaselines G (pk__in=Book.objects.filter(pages__gt=400)) and H (pages__in=Book.objects.filter(pages__gt=400)) are identical on both versions (id IN (SELECT id ...) / pages IN (SELECT id ...)).\n\nSo yes: the candidate's unconditional clear_select_clause()+add_fields(['pk']) DOES change the subquery column for RHS querysets with an explicit values() projection \u2014 every RHS Query now selects \"id\" instead of the projected column, and result sets differ in A, B, C, D and E (A/B/D/E go from 6 rows to 0 rows; C goes from 4 rows to 6 rows).\n\nSource of the mechanism (buggy version): Query.has_select_fields = bool(self.select or self.annotation_select_mask or self.extra_select_mask) (sql/query.py:266-270); QuerySet.annotate -> _annotate(select=True), QuerySet.alias -> _annotate(select=False) (query.py:1578-1591); Query.add_annotation appends the alias to annotation_select_mask when select=True and otherwise sets the mask to annotation_select minus the alias (sql/query.py:1109-1119), so after annotate(x).alias(y) the mask is still {'x'} -> has_select_fields True -> buggy guard skips clear_select_clause. Query.clear_select_clause (sql/query.py:2092-2098) also wipes extra/annotation masks, which the candidate now applies to every Query RHS.\n\nNot completed: the aggregation-suite test (tests/aggregation/tests.py:1677-1692, `Q(pk__in=Book.objects.values(\"authors\"))`) could not be executed \u2014 `python -m tests.runtests` failed with ModuleNotFoundError: No module named 'test_sqlite', and a direct script hit RuntimeError about app_label; a follow-up script failed with IntegrityError NOT NULL constraint failed: aggregation_book.contact_id before reaching the query, so that scenario is unverified.",
+    "unclear": "The aggregation test scenario (tests/aggregation/tests.py:1677-1692, pk__in=Book.objects.values(\"authors\")) was not successfully run on either version: runtests.py could not be invoked (ModuleNotFoundError: No module named 'test_sqlite'), and my standalone script crashed on fixture setup (IntegrityError: NOT NULL constraint failed: aggregation_book.contact_id) before executing the query. Whether the candidate breaks that existing test is therefore unverified. Also unverified: whether any other existing test in the suite depends on the explicit values() projection being preserved in an __in subquery (e.g. tests/aggregation/test_filter_argument.py:139 `qs.get(pk__in=qs.values(\"pk\"))`, which projects pk and so is unaffected by the change)."
+   },
+   "summary": "Both checkouts were RUN with the same script (/tmp/sdsl_work/scenarios.py) against in-memory sqlite using tests/annotations models (Author, Publisher, Book, Store) and identical fixture data (6 books: ids 1-6, pages 447/528/300/350/1132/946, publisher_id 1/2/1/3/3/4). Candidate run: django from /testbed (4.2.dev20260813014027); buggy run: django from /tmp/sdsl_work/buggy_repo (4.2). Both runs exercised the real ORM/compiler.\n\nA) Book.objects.filter(pages__in=Book.objects.values('pages'))\n  buggy:    ... WHERE \"annotations_book\".\"pages\" IN (SELECT U0.\"pages\" FROM \"annotations_book\" U0)  -> all 6 book names\n  candidate: ... WHERE \"annotations_book\".\"pages\" IN (SELECT U0.\"id\" FROM \"annotations_book\" U0)     -> [] (empty)\nB) Book.objects.filter(pages__in=Book.objects.values_list('pages', flat=True))\n  buggy:    pages IN (SELECT U0.\"pages\" ...) -> all 6 names\n  candidate: pages IN (SELECT U0.\"id\" ...)   -> []\nC) Book.objects.filter(pk__in=Book.objects.values('publisher_id'))\n  buggy:    id IN (SELECT U0.\"publisher_id\" ...) -> 4 names (books 1-4)\n  candidate: id IN (SELECT U0.\"id\" ...)          -> all 6 names\nD) Book.objects.filter(pages__in=Book.objects.annotate(x=Value(1)).values('pages'))\n  buggy:    pages IN (SELECT U0.\"pages\" ...) -> all 6 names\n  candidate: pages IN (SELECT U0.\"id\" ...)   -> []\nE) Book.objects.filter(pages__in=Book.objects.annotate(x=Value(1)).alias(y=Value(1)).values('pages'))\n  buggy:    pages IN (SELECT U0.\"pages\" ...) -> all 6 names\n  candidate: pages IN (SELECT U0.\"id\" ...)   -> []\nF) issue scenario Publisher.objects.filter(book__in=Book.objects.filter(pages__gt=400).annotate(book_annotate=Value(1)).alias(book_alias=Value(1))).values('name')\n  buggy:    subquery selects 10 columns (id, isbn, name, pages, rating, price, contact_id, publisher_id, pubdate, 1 AS \"book_annotate\") -> OperationalError: sub-select returns 10 columns - expected 1\n  candidate: subquery selects only U0.\"id\" -> ['Apress', 'Morgan Kaufmann', 'Prentice Hall', 'Sams'] (matches the issue's expected set)\nBaselines G (pk__in=Book.objects.filter(pages__gt=400)) and H (pages__in=Book.objects.filter(pages__gt=400)) are identical on both versions (id IN (SELECT id ...) / pages IN (SELECT id ...)).\n\nSo yes: the candidate's unconditional clear_select_clause()+add_fields(['pk']) DOES change the subquery column for RHS querysets with an explicit values() projection \u2014 every RHS Query now selects \"id\" instead of the projected column, and result sets differ in A, B, C, D and E (A/B/D/E go from 6 rows to 0 rows; C goes from 4 rows to 6 rows).\n\nSource of the mechanism (buggy version): Query.has_select_fields = bool(self.select or self.annotation_select_mask or self.extra_select_mask) (sql/query.py:266-270); QuerySet.annotate -> _annotate(select=True), QuerySet.alias -> _annotate(select=False) (query.py:1578-1591); Query.add_annotation appends the alias to annotation_select_mask when select=True and otherwise sets the mask to annotation_select minus the alias (sql/query.py:1109-1119), so after annotate(x).alias(y) the mask is still {'x'} -> has_select_fields True -> buggy guard skips clear_select_clause. Query.clear_select_clause (sql/query.py:2092-2098) also wipes extra/annotation masks, which the candidate now applies to every Query RHS.\n\nNot completed: the aggregation-suite test (tests/aggregation/tests.py:1677-1692, `Q(pk__in=Book.objects.values(\"authors\"))`) could not be executed \u2014 `python -m tests.runtests` failed with ModuleNotFoundError: No module named 'test_sqlite', and a direct script hit RuntimeError about app_label; a follow-up script failed with IntegrityError NOT NULL constraint failed: aggregation_book.contact_id before reaching the query, so that scenario is unverified.",
+   "unclear": "The aggregation test scenario (tests/aggregation/tests.py:1677-1692, pk__in=Book.objects.values(\"authors\")) was not successfully run on either version: runtests.py could not be invoked (ModuleNotFoundError: No module named 'test_sqlite'), and my standalone script crashed on fixture setup (IntegrityError: NOT NULL constraint failed: aggregation_book.contact_id) before executing the query. Whether the candidate breaks that existing test is therefore unverified. Also unverified: whether any other existing test in the suite depends on the explicit values() projection being preserved in an __in subquery (e.g. tests/aggregation/test_filter_argument.py:139 `qs.get(pk__in=qs.values(\"pk\"))`, which projects pk and so is unaffected by the change).",
+   "evidence": [
+    {
+     "id": "E1",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C31",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/scenarios.py",
+      "timeout": 180
+     },
+     "content": "--- A) Book.objects.filter(pages__in=Book.objects.values('pages'))\nSQL: SELECT \"annotations_book\".\"id\", \"annotations_book\".\"isbn\", \"annotations_book\".\"name\", \"annotations_book\".\"pages\", \"annotations_book\".\"rating\", \"annotations_book\".\"price\", \"annotations_book\".\"contact_id\", \"annotations_book\".\"publisher_id\", \"annotations_book\".\"pubdate\" FROM \"annotations_book\" WHERE \"annotations_book\".\"pages\" IN (SELECT U0.\"id\" FROM \"annotations_book\" U0)\nRESULT: []\n\n--- B) Book.objects.filter(pages__in=Book.objects.values_list('pages', flat=True))\nSQL: SELECT \"annotations_book\".\"id\", \"annotations_book\".\"isbn\", \"annotations_book\".\"name\", \"annotations_book\".\"pages\", \"annotations_book\".\"rating\", \"annotations_book\".\"price\", \"annotations_book\".\"contact_id\", \"annotations_book\".\"publisher_id\", \"annotations_book\".\"pubdate\" FROM \"annotations_book\" WHERE \"annotations_book\".\"pages\" IN (SELECT U0.\"id\" FROM \"annotations_book\" U0)\nRESULT: []\n\n--- C) Book.objects.filter(pk__in=Book.objects.values('publisher_id'))\nSQL: SELECT \"annotations_book\".\"id\", \"annotations_book\".\"isbn\", \"annotations_book\".\"name\", \"annotations_book\".\"pages\", \"annotations_book\".\"rating\", \"annotations_book\".\"price\", \"annotations_book\".\"contact_id\", \"annotations_book\".\"publisher_id\", \"annotations_book\".\"pubdate\" FROM \"annotations_book\" WHERE \"annotations_book\".\"id\" IN (SELECT U0.\"id\" FROM \"annotations_book\" U0)\nRESULT: ['The Definitive Guide to Django: Web Development Done Right', 'Sams Teach Yourself Django in 24 Hours', 'Practical Django Projects', 'Python Web Development with Django', 'Artificial Intelligence: A Modern Approach', 'Paradigms of Artificial Intelligence Programming: Case Studies in Common Lisp']\n\n--- D) Book.objects.filter(pages__in=Book.objects.annotate(x=Value(1)).values('pages'))\nSQL: SELECT \"annotations_book\".\"id\", \"annotations_book\".\"isbn\", \"annotations_book\".\"name\", \"annotations_book\".\"pages\", \"annotations_book\".\"rating\", \"annotations_book\".\"price\", \"annotations_book\".\"contact_id\", \"annotations_book\".\"publisher_id\", \"annotations_book\".\"pubdate\" FROM \"annotations_book\" WHERE \"annotations_book\".\"pages\" IN (SELECT U0.\"id\" FROM \"annotations_book\" U0)\nRESULT: []\n\n--- E) Book.objects.filter(pages__in=Book.objects.annotate(x=Value(1)).alias(y=Value(1)).values('pages'))\nSQL: SELECT \"annotations_book\".\"id\", \"annotations_book\".\"isbn\", \"annotations_book\".\"name\", \"annotations_book\".\"pages\", \"annotations_book\".\"rating\", \"annotations_book\".\"price\", \"annotations_book\".\"contact_id\", \"annotations_book\".\"publisher_id\", \"annotations_book\".\"pubdate\" FROM \"annotations_book\" WHERE \"annotations_book\".\"pages\" IN (SELECT U0.\"id\" FROM \"annotations_book\" U0)\nRESULT: []\n\n--- F) Publisher.objects.filter(book__in=Book.objects.filter(pages__gt=400).annotate(book_annotate=Value(1)).alias(book_alias=Value(1))).values('name')\nSQL: SELECT \"annotations_publisher\".\"name\" FROM \"annotations_publisher\" INNER JOIN \"annotations_book\" ON (\"annotations_publisher\".\"id\" = \"annotations_book\".\"publisher_id\") WHERE \"annotations_book\".\"id\" IN (SELECT U0.\"id\" FROM \"annotations_book\" U0 WHERE U0.\"pages\" > 400)\nRESULT: ['Apress', 'Morgan Kaufmann', 'Prentice Hall', 'Sams']",
+     "note": "CANDIDATE (/testbed, django 4.2.dev20260813014027). Real ORM run against in-memory sqlite with tests/annotations models. Every RHS Query is rewritten to SELECT U0.\"id\": A/B (values('pages') / values_list('pages', flat=True)) become pages IN (SELECT id) and return [] (no book has pages equal to a book id); C (pk__in=values('publisher_id')) becomes id IN (SELECT id) and returns all 6 books; D/E (annotate/annotate+alias + values('pages')) also become pages IN (SELECT id) and return []. F (the issue scenario) now works and returns the 4 expected publishers.",
+     "round": 7,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E2",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C32",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/tmp/sdsl_work/buggy_repo"
+      ],
+      "script": "/tmp/sdsl_work/scenarios.py",
+      "timeout": 180
+     },
+     "content": "--- A) Book.objects.filter(pages__in=Book.objects.values('pages'))\nSQL: SELECT \"annotations_book\".\"id\", \"annotations_book\".\"isbn\", \"annotations_book\".\"name\", \"annotations_book\".\"pages\", \"annotations_book\".\"rating\", \"annotations_book\".\"price\", \"annotations_book\".\"contact_id\", \"annotations_book\".\"publisher_id\", \"annotations_book\".\"pubdate\" FROM \"annotations_book\" WHERE \"annotations_book\".\"pages\" IN (SELECT U0.\"pages\" FROM \"annotations_book\" U0)\nRESULT: ['The Definitive Guide to Django: Web Development Done Right', 'Sams Teach Yourself Django in 24 Hours', 'Practical Django Projects', 'Python Web Development with Django', 'Artificial Intelligence: A Modern Approach', 'Paradigms of Artificial Intelligence Programming: Case Studies in Common Lisp']\n\n--- B) Book.objects.filter(pages__in=Book.objects.values_list('pages', flat=True))\nSQL: SELECT \"annotations_book\".\"id\", \"annotations_book\".\"isbn\", \"annotations_book\".\"name\", \"annotations_book\".\"pages\", \"annotations_book\".\"rating\", \"annotations_book\".\"price\", \"annotations_book\".\"contact_id\", \"annotations_book\".\"publisher_id\", \"annotations_book\".\"pubdate\" FROM \"annotations_book\" WHERE \"annotations_book\".\"pages\" IN (SELECT U0.\"pages\" FROM \"annotations_book\" U0)\nRESULT: ['The Definitive Guide to Django: Web Development Done Right', 'Sams Teach Yourself Django in 24 Hours', 'Practical Django Projects', 'Python Web Development with Django', 'Artificial Intelligence: A Modern Approach', 'Paradigms of Artificial Intelligence Programming: Case Studies in Common Lisp']\n\n--- C) Book.objects.filter(pk__in=Book.objects.values('publisher_id'))\nSQL: SELECT \"annotations_book\".\"id\", \"annotations_book\".\"isbn\", \"annotations_book\".\"name\", \"annotations_book\".\"pages\", \"annotations_book\".\"rating\", \"annotations_book\".\"price\", \"annotations_book\".\"contact_id\", \"annotations_book\".\"publisher_id\", \"annotations_book\".\"pubdate\" FROM \"annotations_book\" WHERE \"annotations_book\".\"id\" IN (SELECT U0.\"publisher_id\" FROM \"annotations_book\" U0)\nRESULT: ['The Definitive Guide to Django: Web Development Done Right', 'Sams Teach Yourself Django in 24 Hours', 'Practical Django Projects', 'Python Web Development with Django']\n\n--- D) Book.objects.filter(pages__in=Book.objects.annotate(x=Value(1)).values('pages'))\nSQL: SELECT \"annotations_book\".\"id\", \"annotations_book\".\"isbn\", \"annotations_book\".\"name\", \"annotations_book\".\"pages\", \"annotations_book\".\"rating\", \"annotations_book\".\"price\", \"annotations_book\".\"contact_id\", \"annotations_book\".\"publisher_id\", \"annotations_book\".\"pubdate\" FROM \"annotations_book\" WHERE \"annotations_book\".\"pages\" IN (SELECT U0.\"pages\" FROM \"annotations_book\" U0)\nRESULT: ['The Definitive Guide to Django: Web Development Done Right', 'Sams Teach Yourself Django in 24 Hours', 'Practical Django Projects', 'Python Web Development with Django', 'Artificial Intelligence: A Modern Approach', 'Paradigms of Artificial Intelligence Programming: Case Studies in Common Lisp']\n\n--- E) Book.objects.filter(pages__in=Book.objects.annotate(x=Value(1)).alias(y=Value(1)).values('pages'))\nSQL: SELECT \"annotations_book\".\"id\", \"annotations_book\".\"isbn\", \"annotations_book\".\"name\", \"annotations_book\".\"pages\", \"annotations_book\".\"rating\", \"annotations_book\".\"price\", \"annotations_book\".\"contact_id\", \"annotations_book\".\"publisher_id\", \"annotations_book\".\"pubdate\" FROM \"annotations_book\" WHERE \"annotations_book\".\"pages\" IN (SELECT U0.\"pages\" FROM \"annotations_book\" U0)\nRESULT: ['The Definitive Guide to Django: Web Development Done Right', 'Sams Teach Yourself Django in 24 Hours', 'Practical Django Projects', 'Python Web Development with Django', 'Artificial Intelligence: A Modern Approach', 'Paradigms of Artificial Intelligence Programming: Case Studies in Common Lisp']\n\n--- F) Publisher.objects.filter(book__in=Book.objects.filter(pages__gt=400).annotate(book_annotate=Value(1)).alias(book_alias=Value(1))).values('name')\nSQL: SELECT \"annotations_publisher\".\"name\" FROM \"annotations_publisher\" INNER JOIN \"annotations_book\" ON (\"annotations_publisher\".\"id\" = \"annotations_book\".\"publisher_id\") WHERE \"annotations_book\".\"id\" IN (SELECT U0.\"id\", U0.\"isbn\", U0.\"name\", U0.\"pages\", U0.\"rating\", U0.\"price\", U0.\"contact_id\", U0.\"publisher_id\", U0.\"pubdate\", 1 AS \"book_annotate\" FROM \"annotations_book\" U0 WHERE U0.\"pages\" > 400)\nRESULT ERROR: OperationalError sub-select returns 10 columns - expected 1",
+     "note": "BUGGY (/tmp/sdsl_work/buggy_repo, django 4.2). Same script, same data. A/B keep the explicit values() projection: pages IN (SELECT U0.\"pages\") and return all 6 books; C keeps publisher_id: id IN (SELECT U0.\"publisher_id\") and returns 4 books; D/E keep pages; F reproduces the issue: 10-column subquery -> OperationalError.",
+     "round": 7,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E3",
+     "kind": "tool_result",
+     "role": "specification",
+     "result_id": "C7",
+     "tool": "get_source",
+     "tool_args": {
+      "end": 275,
+      "file": "/tmp/sdsl_work/buggy_repo/django/db/models/sql/query.py",
+      "start": 255
+     },
+     "content": "/tmp/sdsl_work/buggy_repo/django/db/models/sql/query.py:266|     @property\n/tmp/sdsl_work/buggy_repo/django/db/models/sql/query.py:267|     def has_select_fields(self):\n/tmp/sdsl_work/buggy_repo/django/db/models/sql/query.py:268|         return bool(\n/tmp/sdsl_work/buggy_repo/django/db/models/sql/query.py:269|             self.select or self.annotation_select_mask or self.extra_select_mask\n/tmp/sdsl_work/buggy_repo/django/db/models/sql/query.py:270|         )",
+     "note": "Buggy Query.has_select_fields: True when select, annotation_select_mask or extra_select_mask is non-empty. values('pages') sets select -> True; annotate() sets annotation_select_mask -> True.",
+     "round": 7
+    },
+    {
+     "id": "E4",
+     "kind": "tool_result",
+     "role": "specification",
+     "result_id": "C26",
+     "tool": "get_source",
+     "tool_args": {
+      "end": 1135,
+      "file": "/tmp/sdsl_work/buggy_repo/django/db/models/sql/query.py",
+      "start": 1105
+     },
+     "content": "/tmp/sdsl_work/buggy_repo/django/db/models/sql/query.py:1109|     def add_annotation(self, annotation, alias, is_summary=False, select=True):\n/tmp/sdsl_work/buggy_repo/django/db/models/sql/query.py:1110|         \"\"\"Add a single annotation expression to the Query.\"\"\"\n/tmp/sdsl_work/buggy_repo/django/db/models/sql/query.py:1111|         self.check_alias(alias)\n/tmp/sdsl_work/buggy_repo/django/db/models/sql/query.py:1112|         annotation = annotation.resolve_expression(\n/tmp/sdsl_work/buggy_repo/django/db/models/sql/query.py:1113|             self, allow_joins=True, reuse=None, summarize=is_summary\n/tmp/sdsl_work/buggy_repo/django/db/models/sql/query.py:1114|         )\n/tmp/sdsl_work/buggy_repo/django/db/models/sql/query.py:1115|         if select:\n/tmp/sdsl_work/buggy_repo/django/db/models/sql/query.py:1116|             self.append_annotation_mask([alias])\n/tmp/sdsl_work/buggy_repo/django/db/models/sql/query.py:1117|         else:\n/tmp/sdsl_work/buggy_repo/django/db/models/sql/query.py:1118|             self.set_annotation_mask(set(self.annotation_select).difference({alias}))\n/tmp/sdsl_work/buggy_repo/django/db/models/sql/query.py:1119|         self.annotations[alias] = annotation",
+     "note": "Buggy Query.add_annotation: select=True (annotate) appends the alias to annotation_select_mask; select=False (alias) sets the mask to annotation_select minus the alias. After annotate(x).alias(y) the mask is still {'x'} (non-empty), so has_select_fields stays True and the buggy In.get_prep_lookup guard skips clear_select_clause, leaving the full model select in the subquery.",
+     "round": 7
+    },
+    {
+     "id": "E5",
+     "kind": "tool_result",
+     "role": "specification",
+     "result_id": "C22",
+     "tool": "get_source",
+     "tool_args": {
+      "end": 1650,
+      "file": "/tmp/sdsl_work/buggy_repo/django/db/models/query.py",
+      "start": 1575
+     },
+     "content": "/tmp/sdsl_work/buggy_repo/django/db/models/query.py:1578|     def annotate(self, *args, **kwargs):\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:1583|         self._not_support_combined_queries(\"annotate\")\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:1584|         return self._annotate(args, kwargs, select=True)\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:1586|     def alias(self, *args, **kwargs):\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:1590|         self._not_support_combined_queries(\"alias\")\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:1591|         return self._annotate(args, kwargs, select=False)",
+     "note": "Buggy QuerySet.annotate -> _annotate(select=True); QuerySet.alias -> _annotate(select=False); _annotate (1593-1646) forwards select to clone.query.add_annotation(annotation, alias, is_summary=False, select=select).",
+     "round": 7
+    },
+    {
+     "id": "E6",
+     "kind": "tool_result",
+     "role": "specification",
+     "result_id": "C27",
+     "tool": "get_source",
+     "tool_args": {
+      "end": 2105,
+      "file": "/tmp/sdsl_work/buggy_repo/django/db/models/sql/query.py",
+      "start": 2085
+     },
+     "content": "/tmp/sdsl_work/buggy_repo/django/db/models/sql/query.py:2092|     def clear_select_clause(self):\n/tmp/sdsl_work/buggy_repo/django/db/models/sql/query.py:2093|         \"\"\"Remove all fields from SELECT clause.\"\"\"\n/tmp/sdsl_work/buggy_repo/django/db/models/sql/query.py:2094|         self.select = ()\n/tmp/sdsl_work/buggy_repo/django/db/models/sql/query.py:2095|         self.default_cols = False\n/tmp/sdsl_work/buggy_repo/django/db/models/sql/query.py:2096|         self.select_related = False\n/tmp/sdsl_work/buggy_repo/django/db/models/sql/query.py:2097|         self.set_extra_mask(())\n/tmp/sdsl_work/buggy_repo/django/db/models/sql/query.py:2098|         self.set_annotation_mask(())",
+     "note": "Buggy Query.clear_select_clause: resets select=(), default_cols=False, select_related=False, set_extra_mask(()), set_annotation_mask(()) -- it also wipes the annotation/extra masks, which the candidate now applies unconditionally to every Query RHS of __in.",
+     "round": 7
+    },
+    {
+     "id": "E7",
+     "kind": "tool_result",
+     "role": "specification",
+     "result_id": "C6",
+     "tool": "get_source",
+     "tool_args": {
+      "end": 440,
+      "file": "django/db/models/lookups.py",
+      "start": 410
+     },
+     "content": "django/db/models/lookups.py:421|         if isinstance(self.rhs, Query):\ndjango/db/models/lookups.py:422|             self.rhs.clear_ordering(clear_default=True)\ndjango/db/models/lookups.py:423|             # Always clear select fields and add only the primary key for __in lookups\ndjango/db/models/lookups.py:424|             # to avoid issues with annotations and aliases\ndjango/db/models/lookups.py:425|             self.rhs.clear_select_clause()\ndjango/db/models/lookups.py:426|             self.rhs.add_fields([\"pk\"])",
+     "note": "CANDIDATE In.get_prep_lookup: unconditional clear_select_clause() + add_fields([\"pk\"]) for any Query RHS.",
+     "round": 7
+    },
+    {
+     "id": "E8",
+     "kind": "tool_result",
+     "role": "specification",
+     "result_id": "C2",
+     "tool": "get_source",
+     "tool_args": {
+      "file": "/tmp/sdsl_work/buggy_repo/django/db/models/lookups.py",
+      "start": 400,
+      "end": 450
+     },
+     "content": "/tmp/sdsl_work/buggy_repo/django/db/models/lookups.py:421|         if isinstance(self.rhs, Query):\n/tmp/sdsl_work/buggy_repo/django/db/models/lookups.py:422|             self.rhs.clear_ordering(clear_default=True)\n/tmp/sdsl_work/buggy_repo/django/db/models/lookups.py:423|             if not self.rhs.has_select_fields:\n/tmp/sdsl_work/buggy_repo/django/db/models/lookups.py:424|                 self.rhs.clear_select_clause()\n/tmp/sdsl_work/buggy_repo/django/db/models/lookups.py:425|                 self.rhs.add_fields([\"pk\"])",
+     "note": "BUGGY In.get_prep_lookup: the clear_select_clause()/add_fields([\"pk\"]) pair is guarded by `if not self.rhs.has_select_fields:`.",
+     "round": 7
+    }
+   ],
+   "new_evidence_ids": [
+    "E1",
+    "E2",
+    "E3",
+    "E4",
+    "E5",
+    "E6",
+    "E7",
+    "E8"
+   ],
+   "errors": [],
+   "seconds": 76.9
+  }
+ ],
+ "investigator_notes": {
+  "index_build": "indexed 7342 classes, 26180 functions; 1 files not parsed",
+  "index_build_patched": "indexed 7342 classes, 26180 functions; 1 files not parsed",
+  "benzi_fingerprint": {
+   "same": true,
+   "only_local": [],
+   "only_sandbox": [],
+   "different": []
+  },
+  "benzi": "on (candidate copy)"
+ },
+ "errors": [],
+ "prompt_version": "desa-reviewer-v3",
+ "prompt_sha256": "a0938a787b59757be4ed81ec6559d3ba9fb9ae5bc66d4b28ccbe6bd2e74c4452",
+ "phase2_run": "20261213-211525",
+ "models": {
+  "reviewer": "deepseek/deepseek-v4.1-flash-1017",
+  "investigator": "deepseek/deepseek-v4.1-flash-1017"
+ },
+ "seconds": 201.4,
+ "llm_totals": {
+  "calls": 40,
+  "cached_calls": 0,
+  "prompt_tokens": 1260163,
+  "completion_tokens": 29322,
+  "reasoning_tokens": 13688,
+  "cost_usd": 0.0212785425,
+  "failures": 0,
+  "retries": 0,
+  "seconds_waiting": 0.0,
+  "provider_mismatches": 0,
+  "loops_aborted": 0,
+  "loop_seconds": 0.0,
+  "served_providers": {
+   "PrimaLabs": 4,
+   "Relace": 1,
+   "Sail Research": 35
+  },
+  "by_role": {
+   "desa_reviewer": {
+    "calls": 4,
+    "cached_calls": 0,
+    "prompt_tokens": 257859,
+    "completion_tokens": 12249,
+    "cost_usd": 0.0132795894
+   },
+   "desa_investigator": {
+    "calls": 36,
+    "cached_calls": 0,
+    "prompt_tokens": 1002304,
+    "completion_tokens": 17073,
+    "cost_usd": 0.007998953100000001
+   }
+  }
+ },
+ "gold_free": true
+}

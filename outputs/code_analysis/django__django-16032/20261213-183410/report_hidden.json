@@ -1,0 +1,64 @@
+{
+  "instance_id": "django__django-16032",
+  "report": {
+    "observed": "Reproduced with the repository's real code (E8, E14, E15, E16, E17, E21, E26).\n\n1. The failing path. `Publisher.objects.filter(book__in=<qs>).values(\"name\")` builds a `RelatedIn` lookup (django/db/models/fields/related_lookups.py:75-109, E20). `RelatedIn.get_prep_lookup` narrows the RHS Query only when `not getattr(self.rhs, \"has_select_fields\", True)`; it then delegates to `In.get_prep_lookup` (django/db/models/lookups.py:414-426, E1), which applies the same `not self.rhs.has_select_fields` guard before `clear_select_clause()` + `add_fields([\"pk\"])`. A trace of the real run (E21) shows `Query.has_select_fields` evaluated three times on the RHS Query and returning True each time, so neither narrowing branch executes and the RHS Query is returned unchanged.\n\n2. Why has_select_fields is True. `Query.has_select_fields` (query.py:266-270, E2) is `bool(self.select or self.annotation_select_mask or self.extra_select_mask)`. Measured Query state (E14, E26):\n   - `filter(...)` alone: mask None, has_select_fields False.\n   - `.annotate(book_annotate=Value(1))`: mask None, has_select_fields False -> subquery correctly becomes `SELECT U0.\"id\"`.\n   - `.alias(book_alias=Value(1))` alone: mask `set()` (falsy), has_select_fields False -> also `SELECT U0.\"id\"`.\n   - `.annotate(...).alias(...)`: mask `{'book_annotate'}`, has_select_fields True -> no narrowing.\n   The mask becomes non-empty because `Query.add_annotation(..., select=False)` (query.py:1109-1119, E3) calls `set_annotation_mask(set(self.annotation_select).difference({alias}))` (query.py:2360-2370, E4), which materialises the mask as the set of the *other* annotations' aliases. `QuerySet.alias()` -> `_annotate(..., select=False)` (query.py:1586-1591, E6; 1623-1637, E7). `Query.annotation_select` (query.py:2434-2452, E5) shows the mask is a filter over `annotations`, i.e. it lists which annotations are selected, not which are aliased.\n\n3. What actually happens at runtime. The compiled subquery is `SELECT U0.\"id\", U0.\"isbn\", ..., U0.\"pubdate\", 1 AS \"book_annotate\"` (10 columns) and SQLite raises `OperationalError: sub-select returns 10 columns - expected 1` (E8, E14). The same failure occurs for `alias().annotate()` order, for `exclude(book__in=...)`, and for `alias(book_alias=F(\"book_annotate\"))`; the sliced `Exact` lookup (lookups.py:328-341, E18) fails too with `OperationalError: row value misused` (E16).\n\n4. Behavior that already works and must be kept (E15, E17): annotate()-only and alias()-only RHS both compile to `SELECT U0.\"id\"`; `annotate().alias()` evaluated directly still selects `book_annotate` and not `book_alias`; `.values(\"name\")` / `.values_list(\"pk\", flat=True)` on it still narrow the SELECT; an explicit `.values(\"pk\")` RHS already produces a correct one-column subquery (consistent with `Query.set_values` setting the mask to the requested annotation names, query.py:2396-2407, E25).\n\n5. Documentation and tests. `alias()` is documented as \"same as annotate, but instead of annotating objects ... saves the expression for later reuse\" and \"Not selecting the unused value removes redundant work\" (docs/ref/models/querysets.txt:303-313, E9), and as usable together with annotate()/filter/order_by/update (321-335, E10). Subqueries in lookups must return a single column (docs/ref/models/expressions.txt:578-592, E22); query_utils.py:378-388 (E19) states the intent \"when doing __in=qs, we are going to turn this into __in=qs.values('pk') later on\". Existing tests: test_basic_alias (tests/annotations/tests.py:1183-1185, E12), test_alias_after_annotation (1214-1220, E11), test_queryset_reuse (tests/queries/tests.py:1910-1914, E24), and an annotated `pk__in` RHS in tests/aggregation_regress/tests.py:1640-1643 (E23). The issue's proposed test `test_annotation_and_alias_filter_in_subquery` does not exist in tests/annotations/tests.py yet (C46).",
+    "hypotheses": [
+      {
+        "statement": "The bug is that `has_select_fields` is used as a proxy for 'the RHS subquery already selects exactly one column'. After annotate().alias(), annotation_select_mask is a non-empty set of selected annotation aliases, so has_select_fields is True even though the query selects all model columns plus annotations; both RelatedIn.get_prep_lookup and In.get_prep_lookup therefore skip clear_select_clause()/add_fields(['pk']) and the subquery keeps 10 columns.",
+        "supporting": [
+          "E1",
+          "E2",
+          "E3",
+          "E4",
+          "E5",
+          "E6",
+          "E7",
+          "E8",
+          "E14",
+          "E20",
+          "E21",
+          "E26"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The root cause is in Query.add_annotation(select=False): alias() materialises annotation_select_mask as a set of the other annotations' aliases, which is a state that annotate() alone never produces (mask stays None) and that alias() alone does not produce either (empty set).",
+        "supporting": [
+          "E3",
+          "E4",
+          "E14",
+          "E26"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The defect is not specific to the annotate-then-alias order or to __in: alias().annotate(), exclude(book__in=...), alias(F(annotation)) and the sliced Exact lookup all produce multi-column subqueries and fail.",
+        "supporting": [
+          "E16",
+          "E18",
+          "E20"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "A correct fix must make `book__in=<annotate().alias() qs>` compile to a single-column subquery (the pk / target field) while leaving annotate()-only, alias()-only, direct evaluation of annotate().alias(), values()/values_list() narrowing, and the caller's queryset unmutated.",
+        "supporting": [
+          "E9",
+          "E10",
+          "E11",
+          "E12",
+          "E15",
+          "E17",
+          "E19",
+          "E22",
+          "E23",
+          "E24",
+          "E25"
+        ],
+        "contradicting": []
+      }
+    ],
+    "unclear": "I did not determine which of the two guards (RelatedIn.get_prep_lookup or In.get_prep_lookup) a fix is expected to change, nor whether the intended fix is to change `has_select_fields` itself (e.g. to consider only `select`/`values_select`) or to change how alias() records the mask. Changing `has_select_fields` would also affect Exact.get_prep_lookup (E18) and Query.build_filter's compatibility check (query.py:1240-1246, seen in C4) \u2014 I did not run those paths to see what else would change. I also did not run the existing test suite (tests/annotations, tests/queries, tests/aggregation_regress) to confirm which tests currently pass, and the reproduction script's result lists were empty because it created no rows in the variants script, so the expected four publisher names from the issue were not verified end-to-end."
+  },
+  "note": "agent's own conclusions; not for the spec writer"
+}

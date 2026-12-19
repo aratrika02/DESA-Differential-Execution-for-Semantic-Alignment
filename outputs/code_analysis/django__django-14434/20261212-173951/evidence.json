@@ -1,0 +1,218 @@
+{
+  "instance_id": "django__django-14434",
+  "evidence": [
+    {
+      "id": "E1",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/backends/base/schema.py",
+      "start_line": 1243,
+      "end_line": 1265,
+      "content": "        compiler = Query(model, alias_cols=False).get_compiler(connection=self.connection)\n        table = Table(model._meta.db_table, self.quote_name)\n        if name is None:\n            name = IndexName(model._meta.db_table, columns, '_uniq', create_unique_name)\n        else:\n            name = self.quote_name(name)\n        if condition or include or opclasses or expressions:\n            sql = self.sql_create_unique_index\n        else:\n            sql = self.sql_create_unique\n        if columns:\n            columns = self._index_columns(table, columns, col_suffixes=(), opclasses=opclasses)\n        else:\n            columns = Expressions(model._meta.db_table, expressions, compiler, self.quote_value)\n        return Statement(\n            sql,\n            table=table,\n            name=name,\n            columns=columns,\n            condition=self._index_condition_sql(condition),\n            deferrable=self._deferrable_constraint_sql(deferrable),\n            include=self._index_include_sql(model, include),\n        )",
+      "note": "The bug: `table = Table(model._meta.db_table, self.quote_name)` (line 1244) is a Table *object*, and it is passed to `self._index_columns(table, columns, ...)` (line 1254), which forwards it to `Columns(table, ...)`. Everywhere else (e.g. _create_index_sql) the `table` argument to _index_columns is the plain db_table string. The same Table object is also used as the Statement's `table` part (line 1259), which is correct there.",
+      "round": 5
+    },
+    {
+      "id": "E2",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/backends/base/schema.py",
+      "start_line": 1068,
+      "end_line": 1069,
+      "content": "    def _index_columns(self, table, columns, col_suffixes, opclasses):\n        return Columns(table, columns, self.quote_name, col_suffixes=col_suffixes)",
+      "note": "_index_columns passes its `table` argument straight through to Columns(table, columns, ...) with no conversion, so whatever the caller supplies (string or Table object) becomes Columns.table.",
+      "round": 5
+    },
+    {
+      "id": "E3",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/backends/ddl_references.py",
+      "start_line": 60,
+      "end_line": 74,
+      "content": "class TableColumns(Table):\n    \"\"\"Base class for references to multiple columns of a table.\"\"\"\n\n    def __init__(self, table, columns):\n        self.table = table\n        self.columns = columns\n\n    def references_column(self, table, column):\n        return self.table == table and column in self.columns\n\n    def rename_column_references(self, table, old_column, new_column):\n        if self.table == table:\n            for index, column in enumerate(self.columns):\n                if column == old_column:\n                    self.columns[index] = new_column",
+      "note": "TableColumns.references_column compares `self.table == table` where `table` is the plain table-name string passed by callers (remove_field passes model._meta.db_table). When self.table is a Table instance, `Table.__eq__` is not defined so identity comparison is used and the result is always False. Same for rename_column_references.",
+      "round": 5
+    },
+    {
+      "id": "E4",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/backends/base/schema.py",
+      "start_line": 1036,
+      "end_line": 1055,
+      "content": "        columns = [field.column for field in fields]\n        sql_create_index = sql or self.sql_create_index\n        table = model._meta.db_table\n\n        def create_index_name(*args, **kwargs):\n            nonlocal name\n            if name is None:\n                name = self._create_index_name(*args, **kwargs)\n            return self.quote_name(name)\n\n        return Statement(\n            sql_create_index,\n            table=Table(table, self.quote_name),\n            name=IndexName(table, columns, suffix, create_index_name),\n            using=using,\n            columns=(\n                self._index_columns(table, columns, col_suffixes, opclasses)\n                if columns\n                else Expressions(table, expressions, compiler, self.quote_value)\n            ),",
+      "note": "Established behavior of the sibling code path: _create_index_sql sets `table = model._meta.db_table` (a plain string, line 1038) and passes that string to `self._index_columns(table, columns, ...)` (line 1052) while separately wrapping it in `Table(table, self.quote_name)` for the Statement's `table` part (line 1048). This is the pattern _create_unique_sql must match.",
+      "round": 5
+    },
+    {
+      "id": "E5",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/backends/base/schema.py",
+      "start_line": 556,
+      "end_line": 559,
+      "content": "        # Remove all deferred statements referencing the deleted column.\n        for sql in list(self.deferred_sql):\n            if isinstance(sql, Statement) and sql.references_column(model._meta.db_table, field.column):\n                self.deferred_sql.remove(sql)",
+      "note": "The consumer that relies on references_column: remove_field() drops every deferred Statement that references the removed column, calling sql.references_column(model._meta.db_table, field.column) with a plain table-name string. A unique Statement whose `columns` part never reports the reference is not discarded, so a deferred CREATE UNIQUE INDEX on the dropped column survives.",
+      "round": 5
+    },
+    {
+      "id": "E6",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/backends/test_ddl_references.py",
+      "start_line": 36,
+      "end_line": 45,
+      "content": "class ColumnsTests(TableTests):\n    def setUp(self):\n        self.reference = Columns(\n            'table', ['first_column', 'second_column'], lambda column: column.upper()\n        )\n\n    def test_references_column(self):\n        self.assertIs(self.reference.references_column('other', 'first_column'), False)\n        self.assertIs(self.reference.references_column('table', 'third_column'), False)\n        self.assertIs(self.reference.references_column('table', 'first_column'), True)",
+      "note": "Existing test establishing the contract of Columns: it is constructed with a plain table-name string ('table') and references_column('table', 'first_column') must be True, references_column('other', ...) and a non-member column False. This is the behavior the unique-constraint path must preserve/restore.",
+      "round": 5
+    },
+    {
+      "id": "E7",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C12",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/repro/reproduce.py"
+      },
+      "content": "SQL: CREATE UNIQUE INDEX \"repro_uniq_name\" ON \"repro_uniquemodel\" (\"name\")\ncolumns part: <Columns '\"name\"'>\ncolumns part .table: <Table '\"repro_uniquemodel\"'>\ncolumns part .table == 'repro_uniquemodel': False\ncolumns part .references_column('repro_uniquemodel', 'name'): False\nstatement .references_column('repro_uniquemodel', 'name'): False\nunnamed columns part .references_column('repro_uniquemodel', 'name'): False\nBUG_REPRODUCED",
+      "note": "Real run of the repository's BaseDatabaseSchemaEditor._create_unique_sql on SQLite: the generated SQL is correct, but the `columns` part holds a Table object and reports references_column(...) == False for the very column it lists, both with an explicit constraint name (whole Statement also False) and unnamed.",
+      "round": 7,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E8",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/schema/tests.py",
+      "start_line": 528,
+      "end_line": 537,
+      "content": "    def test_add_field_remove_field(self):\n        \"\"\"\n        Adding a field and removing it removes all deferred sql referring to it.\n        \"\"\"\n        with connection.schema_editor() as editor:\n            # Create a table with a unique constraint on the slug field.\n            editor.create_model(Tag)\n            # Remove the slug column.\n            editor.remove_field(Tag, Tag._meta.get_field('slug'))\n        self.assertEqual(editor.deferred_sql, [])",
+      "note": "Existing test that encodes the expected behavior: after create_model(Tag) (Tag.slug is unique) and remove_field(Tag, 'slug'), editor.deferred_sql must be empty \u2014 i.e. every deferred statement referencing the removed column must be discarded. This test passes today only because the unique statement's `name` part (IndexName) still holds the plain table name; the `columns` part is broken. A fix must keep this test green.",
+      "round": 10
+    },
+    {
+      "id": "E9",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/schema/tests.py",
+      "start_line": 3838,
+      "end_line": 3853,
+      "content": "    def test_rename_column_renames_deferred_sql_references(self):\n        with connection.schema_editor() as editor:\n            editor.create_model(Author)\n            editor.create_model(Book)\n            old_title = Book._meta.get_field('title')\n            new_title = CharField(max_length=100, db_index=True)\n            new_title.set_attributes_from_name('renamed_title')\n            editor.alter_field(Book, old_title, new_title)\n            old_author = Book._meta.get_field('author')\n            new_author = ForeignKey(Author, CASCADE)\n            new_author.set_attributes_from_name('renamed_author')\n            editor.alter_field(Book, old_author, new_author)\n            self.assertGreater(len(editor.deferred_sql), 0)\n            for statement in editor.deferred_sql:\n                self.assertIs(statement.references_column('book', 'title'), False)\n                self.assertIs(statement.references_column('book', 'author_id'), False)",
+      "note": "Existing test for the other consumer of references_column: after alter_field renames columns, every deferred statement must report references_column('book', 'title') and ('book', 'author_id') as False. rename_column_references (schema.py:699-702) uses the same `self.table == table` comparison, so a unique statement built by _create_unique_sql is not rewritten on column rename either.",
+      "round": 10
+    },
+    {
+      "id": "E10",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/backends/base/schema.py",
+      "start_line": 699,
+      "end_line": 702,
+      "content": "            # Rename all references to the renamed column.\n            for sql in self.deferred_sql:\n                if isinstance(sql, Statement):\n                    sql.rename_column_references(model._meta.db_table, old_field.column, new_field.column)",
+      "note": "Second consumer of the broken reference: alter_field() rewrites deferred statements with sql.rename_column_references(model._meta.db_table, old_field.column, new_field.column), again passing a plain table-name string. Because Columns.table is a Table object, a deferred unique statement is never rewritten when its column is renamed.",
+      "round": 10
+    },
+    {
+      "id": "E11",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/backends/base/schema.py",
+      "start_line": 150,
+      "end_line": 156,
+      "content": "    def table_sql(self, model):\n        \"\"\"Take a model and return its table definition.\"\"\"\n        # Add any unique_togethers (always deferred, as some fields might be\n        # created afterwards, like geometry fields with some backends).\n        for fields in model._meta.unique_together:\n            columns = [model._meta.get_field(field).column for field in fields]\n            self.deferred_sql.append(self._create_unique_sql(model, columns))",
+      "note": "Where the affected statements come from: table_sql() defers a _create_unique_sql statement for every unique_together, so any model with unique_together produces a deferred Statement whose `columns` part is broken. Also _unique_sql (line 1204) defers _create_unique_sql for conditional/covering/functional unique constraints.",
+      "round": 10
+    },
+    {
+      "id": "E12",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C26",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/base_remove_field.py"
+      },
+      "content": "deferred after create_model: ['CREATE UNIQUE INDEX \"repro_utmodel_name_other_3002f625_uniq\" ON \"repro_utmodel\" (\"name\", \"other\")']\n  statement.references_column('repro_utmodel', 'name') -> True\n  columns part .references_column('repro_utmodel', 'name') -> False",
+      "note": "Real create_model on a model with unique_together: the deferred unique Statement reports references_column True only because its IndexName `name` part holds the plain table name; the `columns` part itself reports False for a column it lists. Shows the bug is masked, not absent, in the unique_together case.",
+      "round": 16,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E13",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C30",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/explicit_name_remove_field.py"
+      },
+      "content": "deferred after create_model:\n    CREATE UNIQUE INDEX \"repro_cond_uniq\" ON \"repro_condmodel\" (\"name\", \"other\") WHERE \"other\" IS NOT NULL\n     parts: {'table': '<Table \\'\"repro_condmodel\"\\'>', 'name': '\\'\"repro_cond_uniq\"\\'', 'columns': '<Columns \\'\"name\", \"other\"\\'>', 'condition': '\\' WHERE \"other\" IS NOT NULL\\'', 'deferrable': \"''\", 'include': \"''\"}\n     statement.references_column('repro_condmodel', 'name') -> False\n     columns part .references_column('repro_condmodel', 'name') -> False\nexecuted: ['CREATE TABLE \"repro_condmodel\" (\"id\" integer NOT NULL PRIMARY KEY AUTOINCREMENT, \"name\" varchar(32) NOT NULL, \"other\" varchar(32) NOT NULL)', 'ALTER TABLE \"repro_condmodel\" DROP COLUMN \"name\" CASCADE']\ndeferred after remove_field('name'): ['CREATE UNIQUE INDEX \"repro_cond_uniq\" ON \"repro_condmodel\" (\"name\", \"other\") WHERE \"other\" IS NOT NULL']",
+      "note": "Real BaseDatabaseSchemaEditor.remove_field body (only execute() stubbed, since SQLite's own remove_field overrides it with _remake_table) on a model with a named UniqueConstraint(condition=...): the deferred CREATE UNIQUE INDEX on the dropped column is NOT discarded, because the `name` part is a plain quoted string and the `columns` part holds a Table object. This is the user-visible consequence of the issue.",
+      "round": 20,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E14",
+      "kind": "tool_result",
+      "role": "specification",
+      "result_id": "C28",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/stubbed_remove_field.py"
+      },
+      "content": "--- UniqueTogetherModel: deferred after create_model:\n    ALTER TABLE \"repro_utmodel\" ADD CONSTRAINT \"repro_utmodel_name_other_3002f625_uniq\" UNIQUE (\"name\", \"other\")\n    executed: ['CREATE TABLE \"repro_utmodel\" (\"id\" integer NOT NULL PRIMARY KEY AUTOINCREMENT, \"name\" varchar(32) NOT NULL, \"other\" varchar(32) NOT NULL)', 'ALTER TABLE \"repro_utmodel\" DROP COLUMN \"name\" CASCADE']\n    deferred after remove_field('name'): []",
+      "note": "Behavior that must be kept: for a unique_together (unnamed) constraint the deferred statement IS discarded by remove_field today, because its IndexName `name` part holds the plain table name. A fix must not regress this. (Real BaseDatabaseSchemaEditor.remove_field body; only execute() stubbed because SQLite overrides remove_field with _remake_table.)",
+      "round": 21,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E15",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/backends/ddl_references.py",
+      "start_line": 42,
+      "end_line": 57,
+      "content": "class Table(Reference):\n    \"\"\"Hold a reference to a table.\"\"\"\n\n    def __init__(self, table, quote_name):\n        self.table = table\n        self.quote_name = quote_name\n\n    def references_table(self, table):\n        return self.table == table\n\n    def rename_table_references(self, old_table, new_table):\n        if self.table == old_table:\n            self.table = new_table\n\n    def __str__(self):\n        return self.quote_name(self.table)",
+      "note": "Table defines no __eq__, so `Table(...) == 'repro_uniquemodel'` falls back to identity comparison and is always False. This is why TableColumns.references_column / rename_column_references silently fail when a Table object is stored in self.table. Table's own references_table compares self.table (a string) with the argument, which is the intended contract.",
+      "round": 21
+    },
+    {
+      "id": "E16",
+      "kind": "tool_result",
+      "role": "specification",
+      "result_id": "C36",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/columns_expected.py"
+      },
+      "content": "--- Columns with a plain table-name string (the _create_index_sql convention)\n   str: \"name\"\n   references_column(table, name): True\n   references_column(other, name): False\n   references_column(table, nope): False\n   after rename_column_references: \"renamed\"\n--- Columns with a Table object (what _create_unique_sql does today)\n   str: \"name\"\n   references_column(table, name): False\n   after rename_column_references: \"name\"\n--- the real _create_index_sql statement (control: correct)\n   str: CREATE INDEX \"repro_idxctl_name_6dbbd4c9\" ON \"repro_idxctl\" (\"name\")\n   columns part .table: 'repro_idxctl'\n   statement.references_column(table, name): True",
+      "note": "Specification of the expected behavior, using the real Columns class and the real _create_index_sql: with a plain table-name string, Columns.references_column is True for a listed column, False for another table or an unlisted column, and rename_column_references rewrites the column; with a Table object all of that silently fails while str() is identical. The index statement (which passes the string) reports references_column True.",
+      "round": 25,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E17",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/backends/ddl_references.py",
+      "start_line": 166,
+      "end_line": 188,
+      "content": "class Statement(Reference):\n    \"\"\"\n    Statement template and formatting parameters container.\n\n    Allows keeping a reference to a statement without interpolating identifiers\n    that might have to be adjusted if they're referencing a table or column\n    that is removed\n    \"\"\"\n    def __init__(self, template, **parts):\n        self.template = template\n        self.parts = parts\n\n    def references_table(self, table):\n        return any(\n            hasattr(part, 'references_table') and part.references_table(table)\n            for part in self.parts.values()\n        )\n\n    def references_column(self, table, column):\n        return any(\n            hasattr(part, 'references_column') and part.references_column(table, column)\n            for part in self.parts.values()\n        )",
+      "note": "Statement's documented purpose (\"Allows keeping a reference to a statement without interpolating identifiers that might have to be adjusted if they're referencing a table or column that is removed\") and its references_column/rename_column_references implementations, which delegate to each part. The `columns` part is the only part of a named unique statement that can report a column reference, so its failure makes the whole Statement blind.",
+      "round": 25
+    },
+    {
+      "id": "E18",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/schema/tests.py",
+      "start_line": 3272,
+      "end_line": 3277,
+      "content": "            constraint_name = 'CamelCaseUniqConstraint'\n            expected_constraint_name = identifier_converter(constraint_name)\n            editor.execute(editor._create_unique_sql(model, [field.column], constraint_name))\n            self.assertIn(expected_constraint_name, self.get_constraints(model._meta.db_table))\n            editor.alter_field(model, get_field(unique=True), field, strict=True)\n            self.assertNotIn(expected_constraint_name, self.get_constraints(model._meta.db_table))",
+      "note": "Existing test that calls the real _create_unique_sql with an explicit constraint name and then alter_field(unique=True -> not unique), asserting the constraint is gone. It exercises the same statement shape as the issue but does not assert references_column, so it does not catch the bug.",
+      "round": 25
+    }
+  ]
+}

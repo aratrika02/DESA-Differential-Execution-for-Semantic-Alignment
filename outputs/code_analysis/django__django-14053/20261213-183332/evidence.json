@@ -1,0 +1,292 @@
+{
+  "instance_id": "django__django-14053",
+  "evidence": [
+    {
+      "id": "E1",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/contrib/staticfiles/storage.py",
+      "start_line": 203,
+      "end_line": 249,
+      "content": "    def post_process(self, paths, dry_run=False, **options):\n        \"\"\"\n        Post process the given dictionary of files (called from collectstatic).\n\n        Processing is actually two separate operations:\n\n        1. renaming files to include a hash of their content for cache-busting,\n           and copying those files to the target storage.\n        2. adjusting files which contain references to other files so they\n           refer to the cache-busting filenames.\n\n        If either of these are performed on a file, then that file is considered\n        post-processed.\n        \"\"\"\n        # don't even dare to process the files if we're in dry run mode\n        if dry_run:\n            return\n\n        # where to store the new paths\n        hashed_files = {}\n\n        # build a list of adjustable files\n        adjustable_paths = [\n            path for path in paths\n            if matches_patterns(path, self._patterns)\n        ]\n        # Do a single pass first. Post-process all files once, then repeat for\n        # adjustable files.\n        for name, hashed_name, processed, _ in self._post_process(paths, adjustable_paths, hashed_files):\n            yield name, hashed_name, processed\n\n        paths = {path: paths[path] for path in adjustable_paths}\n\n        for i in range(self.max_post_process_passes):\n            substitutions = False\n            for name, hashed_name, processed, subst in self._post_process(paths, adjustable_paths, hashed_files):\n                yield name, hashed_name, processed\n                substitutions = substitutions or subst\n\n            if not substitutions:\n                break\n\n        if substitutions:\n            yield 'All', None, RuntimeError('Max post-process passes exceeded.')\n\n        # Store the processed paths\n        self.hashed_files.update(hashed_files)",
+      "note": "HashedFilesMixin.post_process: the generator that yields (name, hashed_name, processed) once per file per pass. Line 231-232 yields for the first pass over ALL paths; lines 234-243 then re-run _post_process over the adjustable_paths subset up to max_post_process_passes (5) times, yielding again for every adjustable file on every pass. Nothing deduplicates the yields, so the same original name is yielded once for the first pass plus once per subsequent pass (the loop only breaks when a pass makes no substitutions).",
+      "round": 5
+    },
+    {
+      "id": "E2",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/contrib/staticfiles/storage.py",
+      "start_line": 251,
+      "end_line": 321,
+      "content": "    def _post_process(self, paths, adjustable_paths, hashed_files):\n        # Sort the files by directory level\n        def path_level(name):\n            return len(name.split(os.sep))\n\n        for name in sorted(paths, key=path_level, reverse=True):\n            substitutions = True\n            # use the original, local file, not the copied-but-unprocessed\n            # file, which might be somewhere far away, like S3\n            storage, path = paths[name]\n            with storage.open(path) as original_file:\n                cleaned_name = self.clean_name(name)\n                hash_key = self.hash_key(cleaned_name)\n\n                # generate the hash with the original content, even for\n                # adjustable files.\n                if hash_key not in hashed_files:\n                    hashed_name = self.hashed_name(name, original_file)\n                else:\n                    hashed_name = hashed_files[hash_key]\n\n                # then get the original's file content..\n                if hasattr(original_file, 'seek'):\n                    original_file.seek(0)\n\n                hashed_file_exists = self.exists(hashed_name)\n                processed = False\n\n                # ..to apply each replacement pattern to the content\n                if name in adjustable_paths:\n                    old_hashed_name = hashed_name\n                    content = original_file.read().decode('utf-8')\n                    for extension, patterns in self._patterns.items():\n                        if matches_patterns(path, (extension,)):\n                            for pattern, template in patterns:\n                                converter = self.url_converter(name, hashed_files, template)\n                                try:\n                                    content = pattern.sub(converter, content)\n                                except ValueError as exc:\n                                    yield name, None, exc, False\n                    if hashed_file_exists:\n                        self.delete(hashed_name)\n                    # then save the processed result\n                    content_file = ContentFile(content.encode())\n                    if self.keep_intermediate_files:\n                        # Save intermediate file for reference\n                        self._save(hashed_name, content_file)\n                    hashed_name = self.hashed_name(name, content_file)\n\n                    if self.exists(hashed_name):\n                        self.delete(hashed_name)\n\n                    saved_name = self._save(hashed_name, content_file)\n                    hashed_name = self.clean_name(saved_name)\n                    # If the file hash stayed the same, this file didn't change\n                    if old_hashed_name == hashed_name:\n                        substitutions = False\n                    processed = True\n\n                if not processed:\n                    # or handle the case in which neither processing nor\n                    # a change to the original file happened\n                    if not hashed_file_exists:\n                        processed = True\n                        saved_name = self._save(hashed_name, original_file)\n                        hashed_name = self.clean_name(saved_name)\n\n                # and then set the cache accordingly\n                hashed_files[hash_key] = hashed_name\n\n                yield name, hashed_name, processed, substitutions",
+      "note": "HashedFilesMixin._post_process: iterates over every name in `paths` and unconditionally yields `name, hashed_name, processed, substitutions` at line 321 at the end of each file's processing, regardless of whether that file was actually changed in this pass. This is the per-pass yield that post_process forwards to collectstatic; it is the source of the duplicate yields for files that need no adjustment (e.g. dashboard.css).",
+      "round": 5
+    },
+    {
+      "id": "E3",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/contrib/staticfiles/management/commands/collectstatic.py",
+      "start_line": 124,
+      "end_line": 146,
+      "content": "        # Storage backends may define a post_process() method.\n        if self.post_process and hasattr(self.storage, 'post_process'):\n            processor = self.storage.post_process(found_files,\n                                                  dry_run=self.dry_run)\n            for original_path, processed_path, processed in processor:\n                if isinstance(processed, Exception):\n                    self.stderr.write(\"Post-processing '%s' failed!\" % original_path)\n                    # Add a blank line before the traceback, otherwise it's\n                    # too easy to miss the relevant part of the error message.\n                    self.stderr.write()\n                    raise processed\n                if processed:\n                    self.log(\"Post-processed '%s' as '%s'\" %\n                             (original_path, processed_path), level=2)\n                    self.post_processed_files.append(original_path)\n                else:\n                    self.log(\"Skipped post-processing '%s'\" % original_path)\n\n        return {\n            'modified': self.copied_files + self.symlinked_files,\n            'unmodified': self.unmodified_files,\n            'post_processed': self.post_processed_files,\n        }",
+      "note": "collectstatic Command.collect() consumes storage.post_process() yields: for each (original_path, processed_path, processed) it logs \"Post-processed '%s' as '%s'\" and appends original_path to self.post_processed_files. It assumes one yield per post-processed file, so duplicate yields inflate the list and duplicate the log lines. Also shows the error convention: a yielded Exception in `processed` is re-raised after \"Post-processing '%s' failed!\".",
+      "round": 5
+    },
+    {
+      "id": "E4",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/contrib/staticfiles/management/commands/collectstatic.py",
+      "start_line": 187,
+      "end_line": 205,
+      "content": "        collected = self.collect()\n\n        if self.verbosity >= 1:\n            modified_count = len(collected['modified'])\n            unmodified_count = len(collected['unmodified'])\n            post_processed_count = len(collected['post_processed'])\n            return (\n                \"\\n%(modified_count)s %(identifier)s %(action)s\"\n                \"%(destination)s%(unmodified)s%(post_processed)s.\"\n            ) % {\n                'modified_count': modified_count,\n                'identifier': 'static file' + ('' if modified_count == 1 else 's'),\n                'action': 'symlinked' if self.symlink else 'copied',\n                'destination': (\" to '%s'\" % destination_path if destination_path else ''),\n                'unmodified': (', %s unmodified' % unmodified_count if collected['unmodified'] else ''),\n                'post_processed': (collected['post_processed'] and\n                                   ', %s post-processed'\n                                   % post_processed_count or ''),\n            }",
+      "note": "handle() uses len(collected['post_processed']) for the final \"Y post-processed\" summary line, so duplicate yields directly produce a wrong count in user-visible output (issue point 1).",
+      "round": 5
+    },
+    {
+      "id": "E5",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C9",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/repro/reproduce.py"
+      },
+      "content": "post_processed list:\n  'css/base.css'\n  'css/other.css'\n  'css/dashboard.css'\n  'img/x.png'\n  'css/base.css'\n  'css/other.css'\n  'css/dashboard.css'\n  'css/base.css'\n  'css/other.css'\n  'css/dashboard.css'\nduplicated entries: ['css/base.css', 'css/dashboard.css', 'css/other.css']\nBUG_REPRODUCED",
+      "note": "Running the real collectstatic Command.collect() with ManifestStaticFilesStorage on a 4-file tree: post_processed contains 10 entries for 4 files. Each adjustable .css file appears 3 times (1 first pass + 2 more passes), and dashboard.css (no references to adjust) also appears 3 times, confirming the duplicate yields are not limited to files whose content changed. img/x.png (non-adjustable) appears once.",
+      "round": 6,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E6",
+      "kind": "code",
+      "role": "specification",
+      "file": "docs/ref/contrib/staticfiles.txt",
+      "start_line": 260,
+      "end_line": 272,
+      "content": ".. method:: storage.StaticFilesStorage.post_process(paths, **options)\n\nIf this method is defined on a storage, it's called by the\n:djadmin:`collectstatic` management command after each run and gets passed the\nlocal storages and paths of found files as a dictionary, as well as the command\nline options. It yields tuples of three values:\n``original_path, processed_path, processed``. The path values are strings and\n``processed`` is a boolean indicating whether or not the value was\npost-processed, or an exception if post-processing failed.\n\nThe :class:`~django.contrib.staticfiles.storage.ManifestStaticFilesStorage`\nuses this behind the scenes to replace the paths with their hashed\ncounterparts and update the cache appropriately.",
+      "note": "Documented contract of post_process(): it \"yields tuples of three values: original_path, processed_path, processed\" and `processed` is a boolean indicating whether or not the value was post-processed (or an exception). The docs describe the yield stream as a per-file report to collectstatic, not a per-pass trace, which is the behavior a fix must preserve (one report per file).",
+      "round": 8
+    },
+    {
+      "id": "E7",
+      "kind": "code",
+      "role": "specification",
+      "file": "docs/ref/contrib/staticfiles.txt",
+      "start_line": 312,
+      "end_line": 322,
+      "content": ".. attribute:: storage.ManifestStaticFilesStorage.max_post_process_passes\n\nSince static files might reference other static files that need to have their\npaths replaced, multiple passes of replacing paths may be needed until the file\nhashes converge. To prevent an infinite loop due to hashes not converging (for\nexample, if ``'foo.css'`` references ``'bar.css'`` which references\n``'foo.css'``) there is a maximum number of passes before post-processing is\nabandoned. In cases with a large number of references, a higher number of\npasses might be needed. Increase the maximum number of passes by subclassing\n``ManifestStaticFilesStorage`` and setting the ``max_post_process_passes``\nattribute. It defaults to 5.",
+      "note": "Documents that multiple passes of path replacement are required until hashes converge, and that max_post_process_passes (default 5) bounds them. So the multi-pass behavior itself must be kept; only the duplicate reporting to collectstatic is the bug.",
+      "round": 8
+    },
+    {
+      "id": "E8",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/staticfiles_tests/test_storage.py",
+      "start_line": 179,
+      "end_line": 206,
+      "content": "    def test_post_processing(self):\n        \"\"\"\n        post_processing behaves correctly.\n\n        Files that are alterable should always be post-processed; files that\n        aren't should be skipped.\n\n        collectstatic has already been called once in setUp() for this testcase,\n        therefore we check by verifying behavior on a second run.\n        \"\"\"\n        collectstatic_args = {\n            'interactive': False,\n            'verbosity': 0,\n            'link': False,\n            'clear': False,\n            'dry_run': False,\n            'post_process': True,\n            'use_default_ignore_patterns': True,\n            'ignore_patterns': ['*.ignoreme'],\n        }\n\n        collectstatic_cmd = CollectstaticCommand()\n        collectstatic_cmd.set_options(**collectstatic_args)\n        stats = collectstatic_cmd.collect()\n        self.assertIn(os.path.join('cached', 'css', 'window.css'), stats['post_processed'])\n        self.assertIn(os.path.join('cached', 'css', 'img', 'window.png'), stats['unmodified'])\n        self.assertIn(os.path.join('test', 'nonascii.css'), stats['post_processed'])\n        self.assertPostCondition()",
+      "note": "Existing test test_post_processing asserts stats['post_processed'] contains specific files (cached/css/window.css, test/nonascii.css) and that non-adjustable cached/css/img/window.png is in 'unmodified'. It only uses assertIn, so it does not catch duplicates; a fix must keep these memberships true.",
+      "round": 8
+    },
+    {
+      "id": "E9",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/staticfiles_tests/test_storage.py",
+      "start_line": 167,
+      "end_line": 177,
+      "content": "    @override_settings(\n        STATICFILES_DIRS=[os.path.join(TEST_ROOT, 'project', 'loop')],\n        STATICFILES_FINDERS=['django.contrib.staticfiles.finders.FileSystemFinder'],\n    )\n    def test_import_loop(self):\n        finders.get_finder.cache_clear()\n        err = StringIO()\n        with self.assertRaisesMessage(RuntimeError, 'Max post-process passes exceeded'):\n            call_command('collectstatic', interactive=False, verbosity=0, stderr=err)\n        self.assertEqual(\"Post-processing 'All' failed!\\n\\n\", err.getvalue())\n        self.assertPostCondition()",
+      "note": "test_import_loop asserts that a non-converging import loop raises RuntimeError('Max post-process passes exceeded') and that collectstatic reports \"Post-processing 'All' failed!\". This pins the error-yield convention (name 'All', processed=RuntimeError) that a fix must keep.",
+      "round": 8
+    },
+    {
+      "id": "E10",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C19",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/trace_yields.py"
+      },
+      "content": "yield #1: name='css/base.css' hashed_name='css/base.8c2509e3f24a.css' processed=True\nyield #2: name='css/other.css' hashed_name='css/other.a3f448851939.css' processed=True\nyield #3: name='css/dashboard.css' hashed_name='css/dashboard.968010504647.css' processed=True\nyield #4: name='img/x.png' hashed_name='img/x.dc7b97b363d6.png' processed=True\nyield #5: name='css/base.css' hashed_name='css/base.97c61031cfed.css' processed=True\nyield #6: name='css/other.css' hashed_name='css/other.a3f448851939.css' processed=True\nyield #7: name='css/dashboard.css' hashed_name='css/dashboard.968010504647.css' processed=True\nyield #8: name='css/base.css' hashed_name='css/base.97c61031cfed.css' processed=True\nyield #9: name='css/other.css' hashed_name='css/other.a3f448851939.css' processed=True\nyield #10: name='css/dashboard.css' hashed_name='css/dashboard.968010504647.css' processed=True",
+      "note": "Per-yield trace of the real HashedFilesMixin.post_process (wrapped only to log, not altered). Pass 1 yields all 4 files; passes 2 and 3 yield only the 3 adjustable .css files. dashboard.css and other.css are yielded in passes 2 and 3 with the SAME hashed_name as before and processed=True, i.e. duplicate reports for files that did not change. base.css legitimately changes once (8c2509e3f24a -> 97c61031cfed) and is then yielded a third time unchanged. The loop stops after pass 3 because no substitutions occurred.",
+      "round": 10,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E11",
+      "kind": "tool_result",
+      "role": "specification",
+      "result_id": "C19",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/trace_yields.py"
+      },
+      "content": "manifest (hashed_files):\n  'css/base.css' -> 'css/base.97c61031cfed.css'\n  'css/dashboard.css' -> 'css/dashboard.968010504647.css'\n  'css/other.css' -> 'css/other.a3f448851939.css'\n  'img/x.png' -> 'img/x.dc7b97b363d6.png'\n\nfiles in STATIC_ROOT:\n   staticfiles.json\n   css/base.97c61031cfed.css\n   css/base.css\n   css/dashboard.968010504647.css\n   css/dashboard.css\n   css/other.a3f448851939.css\n   css/other.css\n   img/x.dc7b97b363d6.png\n   img/x.png\n\nfinal hashed base.css = css/base.97c61031cfed.css\ncontent of final base.css:\n@import url(\"other.a3f448851939.css\");\nbody { background: url(\"../img/x.dc7b97b363d6.png\"); }\n\nfinal hashed other.css = css/other.a3f448851939.css\ncontent of final other.css:\np { background: url(\"../img/x.dc7b97b363d6.png\"); }",
+      "note": "Behavior that must be preserved: after all passes, the manifest maps each original name to the CONVERGED hashed name (base.css -> base.97c61031cfed.css, the pass-2/3 name, not the pass-1 name 8c2509e3f24a), and the saved CSS content has all nested references rewritten to hashed names. The pass-1 intermediate file css/base.8c2509e3f24a.css is not left in STATIC_ROOT (keep_intermediate_files=False for ManifestFilesMixin), matching issue point 3 that only some intermediate files are yielded.",
+      "round": 10,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E12",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/contrib/staticfiles/storage.py",
+      "start_line": 397,
+      "end_line": 401,
+      "content": "    def post_process(self, *args, **kwargs):\n        self.hashed_files = {}\n        yield from super().post_process(*args, **kwargs)\n        if not kwargs.get('dry_run'):\n            self.save_manifest()",
+      "note": "ManifestFilesMixin.post_process resets self.hashed_files, delegates to HashedFilesMixin.post_process via `yield from`, and saves the manifest only after the generator is exhausted. Any fix must keep this wrapper working: the manifest must still be written once, after all passes, and the yielded stream must still be consumable by collectstatic.",
+      "round": 15
+    },
+    {
+      "id": "E13",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/staticfiles_tests/test_storage.py",
+      "start_line": 377,
+      "end_line": 387,
+      "content": "    def test_intermediate_files(self):\n        cached_files = os.listdir(os.path.join(settings.STATIC_ROOT, 'cached'))\n        # Intermediate files shouldn't be created for reference.\n        self.assertEqual(\n            len([\n                cached_file\n                for cached_file in cached_files\n                if cached_file.startswith('relative.')\n            ]),\n            2,\n        )",
+      "note": "test_intermediate_files asserts that ManifestStaticFilesStorage (keep_intermediate_files=False) leaves exactly 2 'relative.*' files in STATIC_ROOT/cached, i.e. intermediate hashed copies must not be kept. A fix must not start leaving extra intermediate files behind.",
+      "round": 15
+    },
+    {
+      "id": "E14",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/contrib/staticfiles/storage.py",
+      "start_line": 44,
+      "end_line": 53,
+      "content": "class HashedFilesMixin:\n    default_template = \"\"\"url(\"%s\")\"\"\"\n    max_post_process_passes = 5\n    patterns = (\n        (\"*.css\", (\n            r\"\"\"(url\\(['\"]{0,1}\\s*(.*?)[\"']{0,1}\\))\"\"\",\n            (r\"\"\"(@import\\s*[\"']\\s*(.*?)[\"'])\"\"\", \"\"\"@import url(\"%s\")\"\"\"),\n        )),\n    )\n    keep_intermediate_files = True",
+      "note": "HashedFilesMixin class attributes: max_post_process_passes = 5, the default CSS patterns, and keep_intermediate_files = True (overridden to False by ManifestFilesMixin). These are the knobs the multi-pass loop uses; the pass limit and pattern behavior must be preserved.",
+      "round": 15
+    },
+    {
+      "id": "E15",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C31",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/second_run.py"
+      },
+      "content": "=== collectstatic run 2 ===\n  yield #1: name='css/base.css' hashed_name='css/base.8c2509e3f24a.css' processed=True\n  yield #2: name='css/other.css' hashed_name='css/other.a3f448851939.css' processed=True\n  yield #3: name='css/dashboard.css' hashed_name='css/dashboard.968010504647.css' processed=True\n  yield #4: name='img/x.png' hashed_name='img/x.dc7b97b363d6.png' processed=False\n  yield #5: name='css/base.css' hashed_name='css/base.97c61031cfed.css' processed=True\n  yield #6: name='css/other.css' hashed_name='css/other.a3f448851939.css' processed=True\n  yield #7: name='css/dashboard.css' hashed_name='css/dashboard.968010504647.css' processed=True\n  yield #8: name='css/base.css' hashed_name='css/base.97c61031cfed.css' processed=True\n  yield #9: name='css/other.css' hashed_name='css/other.a3f448851939.css' processed=True\n  yield #10: name='css/dashboard.css' hashed_name='css/dashboard.968010504647.css' processed=True\n  stats[post_processed] = ['css/base.css', 'css/other.css', 'css/dashboard.css', 'css/base.css', 'css/other.css', 'css/dashboard.css', 'css/base.css', 'css/other.css', 'css/dashboard.css']\n  stats[modified] = []\n  stats[unmodified] = ['css/base.css', 'css/other.css', 'css/dashboard.css', 'img/x.png']",
+      "note": "Second collectstatic run over an unchanged tree: nothing was copied (modified == [], all 4 files unmodified), yet post_process still yields 9 entries and stats['post_processed'] has 9 entries \u2014 more post-processed files than files copied, exactly the wrong-stats symptom in issue point 1. Also shows the first-pass yield for base.css reports the intermediate name css/base.8c2509e3f24a.css, which is never the final name (97c61031cfed) and is not left on disk (keep_intermediate_files=False), i.e. collectstatic logs a \"Post-processed ... as ...\" line for a file that does not exist.",
+      "round": 18,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E16",
+      "kind": "tool_result",
+      "role": "specification",
+      "result_id": "C29",
+      "tool": "run_python",
+      "tool_args": {
+        "args": [
+          "staticfiles_tests.test_storage",
+          "-v",
+          "1"
+        ],
+        "script": "tests/runtests.py",
+        "timeout": 600
+      },
+      "content": "Ran 32 tests in 1.465s\n\nOK",
+      "note": "The existing staticfiles storage test suite (tests/staticfiles_tests/test_storage.py, 32 tests) passes on the unpatched base commit, so the current tests do not detect the duplicate-yield bug: they only use assertIn on stats['post_processed'] and never assert its length or uniqueness. A fix must keep all 32 passing.",
+      "round": 18,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E17",
+      "kind": "code",
+      "role": "specification",
+      "file": "docs/howto/static-files/deployment.txt",
+      "start_line": 15,
+      "end_line": 22,
+      "content": "The basic outline of putting static files into production consists of two\nsteps: run the :djadmin:`collectstatic` command when static files change, then\narrange for the collected static files directory (:setting:`STATIC_ROOT`) to be\nmoved to the static file server and served. Depending on\n:setting:`STATICFILES_STORAGE`, files may need to be moved to a new location\nmanually or the :func:`post_process\n<django.contrib.staticfiles.storage.StaticFilesStorage.post_process>` method of\nthe ``Storage`` class might take care of that.",
+      "note": "Deployment docs describe post_process as the storage hook that takes care of moving/processing collected files, i.e. a public extension point for third-party storage subclasses (the WhiteNoise/S3 case in the issue). Its yielded stream is therefore part of the public contract, not an internal detail.",
+      "round": 20
+    },
+    {
+      "id": "E18",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/staticfiles_tests/test_management.py",
+      "start_line": 196,
+      "end_line": 231,
+      "content": "class TestCollectionVerbosity(CollectionTestCase):\n    copying_msg = 'Copying '\n    run_collectstatic_in_setUp = False\n    post_process_msg = 'Post-processed'\n    staticfiles_copied_msg = 'static files copied to'\n\n    def test_verbosity_0(self):\n        stdout = StringIO()\n        self.run_collectstatic(verbosity=0, stdout=stdout)\n        self.assertEqual(stdout.getvalue(), '')\n\n    def test_verbosity_1(self):\n        stdout = StringIO()\n        self.run_collectstatic(verbosity=1, stdout=stdout)\n        output = stdout.getvalue()\n        self.assertIn(self.staticfiles_copied_msg, output)\n        self.assertNotIn(self.copying_msg, output)\n\n    def test_verbosity_2(self):\n        stdout = StringIO()\n        self.run_collectstatic(verbosity=2, stdout=stdout)\n        output = stdout.getvalue()\n        self.assertIn(self.staticfiles_copied_msg, output)\n        self.assertIn(self.copying_msg, output)\n\n    @override_settings(STATICFILES_STORAGE='django.contrib.staticfiles.storage.ManifestStaticFilesStorage')\n    def test_verbosity_1_with_post_process(self):\n        stdout = StringIO()\n        self.run_collectstatic(verbosity=1, stdout=stdout, post_process=True)\n        self.assertNotIn(self.post_process_msg, stdout.getvalue())\n\n    @override_settings(STATICFILES_STORAGE='django.contrib.staticfiles.storage.ManifestStaticFilesStorage')\n    def test_verbosity_2_with_post_process(self):\n        stdout = StringIO()\n        self.run_collectstatic(verbosity=2, stdout=stdout, post_process=True)\n        self.assertIn(self.post_process_msg, stdout.getvalue())",
+      "note": "TestCollectionVerbosity pins the user-visible output contract: with ManifestStaticFilesStorage, verbosity=1 must NOT print 'Post-processed' lines and verbosity=2 must print them. A fix that changes how many yields reach collectstatic must keep these log lines present at verbosity 2.",
+      "round": 20
+    },
+    {
+      "id": "E19",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C36",
+      "tool": "trace_execution",
+      "tool_args": {
+        "mode": "function",
+        "script": "/tmp/repro/reproduce.py",
+        "functions": [
+          "collect",
+          "post_process",
+          "_post_process"
+        ],
+        "max_events": 200
+      },
+      "content": "repo functions called outside imports (4 distinct; first-call order, count):\n  django/contrib/staticfiles/management/commands/collectstatic.py::Command.collect x1\n  django/contrib/staticfiles/storage.py::ManifestFilesMixin.post_process x11\n  django/contrib/staticfiles/storage.py::HashedFilesMixin.post_process x11\n  django/contrib/staticfiles/storage.py::HashedFilesMixin._post_process x13",
+      "note": "Dynamic call graph of the failing path: Command.collect calls ManifestFilesMixin.post_process (collectstatic.py:128), which calls HashedFilesMixin.post_process (storage.py:399), which calls HashedFilesMixin._post_process 3 times \u2014 once from line 231 (first pass over all paths) and twice from line 238 (the max_post_process_passes loop over adjustable paths). The generator is resumed 11 times each for the two post_process frames, i.e. one resume per yield, confirming the yields flow straight through to collectstatic.",
+      "round": 21,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E20",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/contrib/staticfiles/storage.py",
+      "start_line": 280,
+      "end_line": 321,
+      "content": "                if name in adjustable_paths:\n                    old_hashed_name = hashed_name\n                    content = original_file.read().decode('utf-8')\n                    for extension, patterns in self._patterns.items():\n                        if matches_patterns(path, (extension,)):\n                            for pattern, template in patterns:\n                                converter = self.url_converter(name, hashed_files, template)\n                                try:\n                                    content = pattern.sub(converter, content)\n                                except ValueError as exc:\n                                    yield name, None, exc, False\n                    if hashed_file_exists:\n                        self.delete(hashed_name)\n                    # then save the processed result\n                    content_file = ContentFile(content.encode())\n                    if self.keep_intermediate_files:\n                        # Save intermediate file for reference\n                        self._save(hashed_name, content_file)\n                    hashed_name = self.hashed_name(name, content_file)\n\n                    if self.exists(hashed_name):\n                        self.delete(hashed_name)\n\n                    saved_name = self._save(hashed_name, content_file)\n                    hashed_name = self.clean_name(saved_name)\n                    # If the file hash stayed the same, this file didn't change\n                    if old_hashed_name == hashed_name:\n                        substitutions = False\n                    processed = True\n\n                if not processed:\n                    # or handle the case in which neither processing nor\n                    # a change to the original file happened\n                    if not hashed_file_exists:\n                        processed = True\n                        saved_name = self._save(hashed_name, original_file)\n                        hashed_name = self.clean_name(saved_name)\n\n                # and then set the cache accordingly\n                hashed_files[hash_key] = hashed_name\n\n                yield name, hashed_name, processed, substitutions",
+      "note": "Why files that need no adjustment are still reported as processed on every pass: for an adjustable file, `processed = True` is set unconditionally at line 308 after the content is re-saved, and only `substitutions` is set False when the hash is unchanged (lines 305-307). So dashboard.css (a *.css file with no references) yields processed=True in every pass, and collectstatic logs \"Post-processed 'css/dashboard.css' as ...\" each time \u2014 issue point 2.",
+      "round": 21
+    },
+    {
+      "id": "E21",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/contrib/staticfiles/storage.py",
+      "start_line": 203,
+      "end_line": 216,
+      "content": "    def post_process(self, paths, dry_run=False, **options):\n        \"\"\"\n        Post process the given dictionary of files (called from collectstatic).\n\n        Processing is actually two separate operations:\n\n        1. renaming files to include a hash of their content for cache-busting,\n           and copying those files to the target storage.\n        2. adjusting files which contain references to other files so they\n           refer to the cache-busting filenames.\n\n        If either of these are performed on a file, then that file is considered\n        post-processed.\n        \"\"\"",
+      "note": "post_process docstring states the intended semantics: \"If either of these are performed on a file, then that file is considered post-processed.\" That is a per-file notion (a file is or is not post-processed), which the current per-pass yields violate by reporting the same file repeatedly.",
+      "round": 21
+    },
+    {
+      "id": "E22",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C40",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/verbosity2.py"
+      },
+      "content": "Post-processed 'css/base.css' as 'css/base.8c2509e3f24a.css'\nPost-processed 'css/other.css' as 'css/other.a3f448851939.css'\nPost-processed 'css/dashboard.css' as 'css/dashboard.968010504647.css'\nPost-processed 'img/x.png' as 'img/x.dc7b97b363d6.png'\nPost-processed 'css/base.css' as 'css/base.97c61031cfed.css'\nPost-processed 'css/other.css' as 'css/other.a3f448851939.css'\nPost-processed 'css/dashboard.css' as 'css/dashboard.968010504647.css'\nPost-processed 'css/base.css' as 'css/base.97c61031cfed.css'\nPost-processed 'css/other.css' as 'css/other.a3f448851939.css'\nPost-processed 'css/dashboard.css' as 'css/dashboard.968010504647.css'\n4 static files copied to '/tmp/tmp_v18dl6v/static_root', 10 post-processed.",
+      "note": "Real `manage.py collectstatic`-equivalent run at verbosity=2 reproduces the issue's user-visible output exactly: 4 files copied but \"10 post-processed\", with 'css/base.css', 'css/other.css' and 'css/dashboard.css' each logged three times. The first base.css line names the intermediate hash 8c2509e3f24a, which is not the final name and is not on disk. This is the output a fix must reduce to one line per file (4 post-processed for 4 files here).",
+      "round": 24,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E23",
+      "kind": "code",
+      "role": "specification",
+      "file": "docs/ref/contrib/staticfiles.txt",
+      "start_line": 60,
+      "end_line": 66,
+      "content": "The :djadmin:`collectstatic` management command calls the\n:meth:`~django.contrib.staticfiles.storage.StaticFilesStorage.post_process`\nmethod of the :setting:`STATICFILES_STORAGE` after each run and passes\na list of paths that have been found by the management command. It also\nreceives all command line options of :djadmin:`collectstatic`. This is used\nby the :class:`~django.contrib.staticfiles.storage.ManifestStaticFilesStorage`\nby default.",
+      "note": "Documents that collectstatic calls the storage's post_process after each run, passing the found paths, and that ManifestStaticFilesStorage uses this by default. Confirms post_process's yielded stream is the documented interface between the storage and collectstatic (and thus third-party subclasses).",
+      "round": 24
+    }
+  ]
+}

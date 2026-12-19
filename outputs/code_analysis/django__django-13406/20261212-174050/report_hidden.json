@@ -1,0 +1,59 @@
+{
+  "instance_id": "django__django-13406",
+  "report": {
+    "observed": "FACTS (all from real runs of the repository code on the unpatched base commit):\n\n1. The issue reproduces exactly (E1, run of /tmp/repro/reproduce.py): `ContentType.objects.values('app_label').annotate(total_price=Sum('id'))` yields dicts (`type(prices[0]) == dict`), but after `prices2 = ContentType.objects.all(); prices2.query = pickle.loads(pickle.dumps(prices.query))`, `type(prices2[0])` is a `ContentType` model instance and `print(prices2)` raises `AttributeError: 'NoneType' object has no attribute 'attname'`.\n\n2. The pickled Query itself is NOT corrupted (E6): after a pickle round-trip, `values_select=('app_label',)`, `annotation_select_mask={'total_price'}`, `default_cols=False`, `select`, `group_by` and `annotations` are all identical to the original (only `alias_map` differs, which is expected), and the unpickled query compiles to the correct SQL: `SELECT \"django_content_type\".\"app_label\", SUM(\"django_content_type\".\"id\") AS \"total_price\" FROM \"django_content_type\" GROUP BY \"django_content_type\".\"app_label\"`. So the database data and the SQL are right; only the row-to-Python conversion is wrong.\n\n3. The lost information is QuerySet-level, not Query-level: `QuerySet.__init__` hard-codes `self._iterable_class = ModelIterable` (E2) and the `query` setter only does `self._query = value` (E2, E14). `values()`/`values_list()` set `_iterable_class` (and `_fields`) on the QuerySet only (E4, E8). After re-attaching the unpickled query, `prices2._iterable_class` is `ModelIterable` and `_fields` is `None` (E6).\n\n4. Forcing the right iterable on the very same unpickled query produces the correct results (E6): with `ValuesIterable` -> `[{'app_label': 'plastic', 'total_price': 2}, {'app_label': 'wood', 'total_price': 4}]`; with `ValuesListIterable` -> `[('plastic', 2), ('wood', 4)]`. Pickling the whole queryset (the other documented path) also still yields dicts.\n\n5. The failure mechanism (E7, E11, E12, E13): `ModelIterable.__iter__` builds `init_list` from `f[0].target.attname` for the select columns and calls `model_cls.from_db(...)`, then sets annotation columns as attributes. With a values() select, `compiler.select` is `[(Col(...app_label), ..., None), (Sum(...), ..., 'total_price')]`, `klass_info={'model': ContentType, 'select_fields': [0]}`, `annotation_col_map={'total_price': 1}`, so the built instance's `__dict__` is `{'_state': ..., 'app_label': 'plastic', 'total_price': 2}` \u2014 no `id`/pk. `prices2[0]` itself does NOT raise; it silently returns that broken instance. The AttributeError appears only when the pk is read: `Model._get_pk_val` -> `DeferredAttribute.__get__` -> `_check_parent_chain` -> `getattr(instance, link_field.attname)` with `link_field is None` (ContentType has no ancestor link). `SQLCompiler.get_select` even documents that `self.query.select` columns \"never go to any model\" (E13).\n\n6. Scope (E16): every values()/values_list() variant breaks after a Query pickle round-trip \u2014 values, values+annotate, values_list, values_list flat, values_list named, values_list+annotate all raise the same AttributeError; a plain `all()` query still returns model instances correctly. So annotate is not required; it only makes the broken instance obvious.\n\n7. Baseline behavior that must be kept (E17): values() -> dicts, values_list() -> tuples, flat=True -> scalars, named=True -> namedtuples, all() -> model instances. Note the Query records only `values_select`/`annotation_select_mask`/`default_cols`; `flat`/`named` and the exact `_fields` exist only on the QuerySet, so the Query alone cannot distinguish flat/named values_list.\n\n8. The documented, supported workflow is exactly the failing one (E9): \"pickle the `query` attribute ... `qs = MyModel.objects.all(); qs.query = query`\". The docs also state the query attribute is opaque but pickling/unpickling its contents is \"safe (and fully supported)\".\n\n9. Existing tests: the whole `queryset_pickle` suite (33 tests) passes on the base commit (E18), so no current test covers this scenario. `InLookupTests` (E10) does use the `reloaded_events.query = reloaded` pattern but only asserts model-instance results; `test_specialized_queryset` pickles whole querysets, not Query objects. `_merge_sanity_check` (E20) shows the codebase already treats \"is this a values() queryset\" as a QuerySet-level property (`_fields`) cross-checked against `query.values_select`/`extra_select`/`annotation_select`.",
+    "hypotheses": [
+      {
+        "statement": "The bug is that the values()/values_list() row shape is stored only on the QuerySet (_iterable_class, _fields) and not on the Query, so restoring a pickled Query via the documented `qs.query = query` path leaves the fresh queryset with ModelIterable, which then tries to build model instances from a values() select and produces broken instances (and the AttributeError on pk access).",
+        "supporting": [
+          "E1",
+          "E2",
+          "E4",
+          "E6",
+          "E7",
+          "E8",
+          "E9",
+          "E11",
+          "E12",
+          "E13",
+          "E14",
+          "E16",
+          "E17",
+          "E22"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The Query object itself is not damaged by pickling; the SQL and the values_select/annotation_select metadata survive intact, so a correct fix does not need to change Query pickling but must make the recreated queryset derive the correct row type from the Query (or otherwise preserve the values()/values_list() shape).",
+        "supporting": [
+          "E6",
+          "E15",
+          "E21"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The AttributeError is a secondary symptom of the broken instance rather than the root cause: the instance is created with only the values() columns in __dict__, and the error only surfaces when the pk is read (repr/str), because _check_parent_chain dereferences a None ancestor link.",
+        "supporting": [
+          "E11",
+          "E12",
+          "E13"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "A correct fix must keep the existing behavior for plain querysets (model instances), for values()/values_list()/flat/named querysets evaluated normally, and must keep the 33 existing queryset_pickle tests green.",
+        "supporting": [
+          "E17",
+          "E18",
+          "E10",
+          "E19",
+          "E20"
+        ],
+        "contradicting": []
+      }
+    ],
+    "unclear": "What the intended fix shape is (e.g. whether the `query` setter should infer `_iterable_class`/`_fields` from `query.values_select`/`annotation_select_mask`/`default_cols`, or whether the Query should carry the values()/values_list() shape itself) \u2014 I did not investigate or propose a fix. Also unclear: how a recreated queryset could distinguish values_list(flat=True) from values_list(named=True) from plain values_list, since the Query records only values_select/annotation_select_mask/default_cols and not flat/named (E17, E21); and whether the expected behavior for the recreated queryset is to return dicts/tuples (matching the original) or to raise a clear error. I did not run the full Django test suite, only the queryset_pickle app (E18)."
+  },
+  "note": "agent's own conclusions; not for the spec writer"
+}

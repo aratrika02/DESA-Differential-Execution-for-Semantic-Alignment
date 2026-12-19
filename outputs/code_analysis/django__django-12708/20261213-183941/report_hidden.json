@@ -1,0 +1,63 @@
+{
+  "instance_id": "django__django-12708",
+  "report": {
+    "observed": "FACTS (all verified by running the repository's own code):\n\n1. Failing path. `BaseDatabaseSchemaEditor.alter_index_together` (django/db/backends/base/schema.py:386-400) computes `olds.difference(news)` and, for each removed index_together, calls `self._delete_composed_index(model, fields, {'index': True}, self.sql_delete_index)` (line 396). `_delete_composed_index` (402-416) builds the column list, calls `_constraint_names(model, columns, exclude=meta_constraint_names|meta_index_names, index=True)` and raises `ValueError(\"Found wrong number (%s) of constraints for %s(%s)\")` when the result is not exactly one name (line 410-415). A trace of the real repro shows the ValueError raised at `_delete_composed_index:414` and propagating out through `alter_index_together:396` (E20).\n\n2. Why two constraints match. `_constraint_names` (1142-1170) filters introspected constraints by exact column list plus the `unique`/`index`/`primary_key`/... flags; it has no notion of \"the index_together index\" vs \"the index backing a unique_together\". On SQLite, `DatabaseIntrospection.get_constraints` (sqlite3/introspection.py:362-402) reports every `PRAGMA index_list` entry with `\"index\": True` and `\"unique\": bool(unique)` (lines 390, 393), so the unique_together's index is reported with index=True. Real run output: `repro_pony_name_weight_..._idx: unique=False index=True` and `repro_pony_name_weight_..._uniq: unique=True index=True` (E8), and `_constraint_names(Pony, ['name','weight'], index=True)` returns BOTH names, while `index=True, unique=False` returns only the `_idx` one and `unique=True` only the `_uniq` one (E15).\n\n3. The same double-match exists on PostgreSQL: `get_constraints` returns unique constraints from pg_constraint with index=False but also returns their backing index from pg_index with `\"index\": True, \"unique\": True` (postgresql/introspection.py:209-220, E19). So the defect is in the backend-agnostic `_constraint_names`/`_delete_composed_index` logic, not only in SQLite.\n\n4. Asymmetry. In the same table, `alter_unique_together(Pony, [('name','weight')], [])` succeeds and afterwards the constraints are `['__primary__', '..._idx']` \u2014 i.e. removing the unique_together works and leaves the index_together index alone (E15). Only the index_together direction fails.\n\n5. Issue point 2 (moving the declaration to Meta.indexes) also fails: with unique_together + index_together + a Meta.indexes index on the same fields, `alter_index_together(..., [])` still raises `ValueError: Found wrong number (2) of constraints` (E16). The Meta.indexes index is correctly excluded by name; the unique_together index is not.\n\n6. Migration-level context. `AlterTogetherOptionOperation.database_forwards` (migrations/operations/models.py:503-512) dispatches to `schema_editor.alter_index_together`/`alter_unique_together`; `AlterIndexTogether` is the concrete subclass (line 541). The autodetector runs `generate_altered_unique_together()` before `generate_altered_index_together()` and `generate_added_indexes()` after both (autodetector.py:186-189, E21), so in the refactor scenario the index_together removal executes while unique_together is still in place.\n\n7. Naming convention. index_together indexes are created with suffix `_idx` (`_model_indexes_sql`, schema.py:999-1001; `alter_index_together` line 400) and unique_together constraints with suffix `_uniq` (`_create_unique_sql`, schema.py:1084-1108, E10/E11) \u2014 the two DB objects are distinguishable by name suffix.\n\n8. Documented/expected behavior. docs/ref/schema-editor.txt:107-114 says alter_index_together \"will add or remove indexes from the model's table until they match the new value\"; docs/ref/models/options.txt:428-451 says index_together fields \"will be indexed together (i.e. the appropriate CREATE INDEX statement will be issued)\" and recommends Options.indexes instead. `allows_multiple_constraints_on_same_fields` defaults to True (base/features.py:293-296; only Oracle sets it False), and autodetector test fixtures define models with index_together and unique_together on the same tuples (tests/migrations/test_autodetector.py:400-431) \u2014 so coexistence is a supported configuration.\n\n9. Existing tests that must keep passing: tests/schema/tests.py:2126-2167 (test_index_together: add then remove index_together leaves no index on those columns), 2204-2246 (test_remove_index_together_does_not_remove_meta_indexes: removing index_together must not remove a Meta.indexes index on the same columns), 2082-2120 (test_remove_unique_together_does_not_remove_meta_constraints), tests/migrations/test_operations.py:1730-1751 (AlterIndexTogether forwards creates, backwards removes). None of them covers index_together + unique_together on the same fields \u2014 the gap the issue reports. MySQL's `_delete_composed_index` override (mysql/schema.py:115-129) calls `super()._delete_composed_index(model, fields, *args)`, so the base signature/behaviour must stay compatible.\n\n10. A side attempt to run the autodetector end-to-end failed for an unrelated reason (I passed `graph=None`, so `arrange_for_graph` raised AttributeError); no autodetector output was obtained.",
+    "hypotheses": [
+      {
+        "statement": "The crash is caused by _delete_composed_index/_constraint_names being unable to distinguish the index_together index from the index backing a unique_together on the same columns: the {'index': True} filter matches both, so the 'exactly one constraint' check fails. A correct fix must make the index_together removal select only the index_together index (e.g. by excluding unique constraints / matching the _idx name) while still removing exactly one object.",
+        "supporting": [
+          "E1",
+          "E2",
+          "E3",
+          "E8",
+          "E9",
+          "E15",
+          "E19",
+          "E20"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The fix must not change the unique_together side: alter_unique_together removal already works in the same situation and must keep removing only the _uniq constraint, leaving the _idx index in place.",
+        "supporting": [
+          "E4",
+          "E15",
+          "E24",
+          "E7"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The fix must keep the Meta.indexes / Meta.constraints exclusion behaviour: removing index_together must not delete a Meta.indexes index on the same columns, and the same must hold when a unique_together is also present (issue point 2).",
+        "supporting": [
+          "E6",
+          "E16",
+          "E1"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The bug is backend-agnostic (present on SQLite and PostgreSQL introspection alike), so a fix in the base schema editor is the appropriate level; MySQL's override that calls super()._delete_composed_index(model, fields, *args) must keep working.",
+        "supporting": [
+          "E9",
+          "E19",
+          "E23"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The migration layer needs no change for the crash itself: AlterIndexTogether.database_forwards simply forwards to alter_index_together, and the autodetector already emits the removal operation; the failure is purely in the schema editor's constraint lookup.",
+        "supporting": [
+          "E14",
+          "E21",
+          "E22",
+          "E20"
+        ],
+        "contradicting": []
+      }
+    ],
+    "unclear": "Not verified: (a) whether the same double-match occurs on MySQL/Oracle introspection (only SQLite was run; PostgreSQL was read statically); (b) the exact behaviour of the SQLite `_remake_table` path when index_together/unique_together change together (I read sqlite3/schema.py:140-305 but did not exercise it); (c) an end-to-end autodetector run of the index_together -> Meta.indexes refactor (my script failed on graph=None, so the generated operation list was not observed); (d) whether the issue's second point (\"moving the declaration of an index should not result in an index re-creation\") requires a separate autodetector change beyond fixing the crash \u2014 the autodetector ordering (E21) suggests the removal runs before the new Meta.indexes index is added, but I did not observe the generated migration. Also unverified: whether a fix should rely on the `_idx`/`_uniq` name suffixes or on the `unique` flag; both are supported by the evidence (E10, E11, E15) but neither was tested as a fix.",
+    "inconclusive": false
+  },
+  "note": "agent's own conclusions; not for the spec writer"
+}

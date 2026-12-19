@@ -1,0 +1,59 @@
+{
+  "instance_id": "django__django-11333",
+  "report": {
+    "observed": "FACTS (all verified by reading the unpatched source and by running the real Django code):\n\n1. django/urls/resolvers.py:66-70 \u2014 get_resolver is `@functools.lru_cache(maxsize=None)` and the `if urlconf is None: urlconf = settings.ROOT_URLCONF` substitution happens INSIDE the cached function. The cache key is therefore the raw argument, so `get_resolver()`, `get_resolver(None)` and `get_resolver(settings.ROOT_URLCONF)` are three different keys that each build a separate URLResolver for the same URLconf (E1, E11, E14).\n\n2. Callers feed it the thread-local value: django/urls/base.py:22-31 \u2014 resolve() and reverse() do `urlconf = get_urlconf()` then `get_resolver(urlconf)`; get_urlconf() returns None until set_urlconf() is called (E2, E3, E21). django/core/handlers/exception.py:41-90 uses `get_resolver(get_urlconf())` for 404/403/400/uncaught handlers (E7). django/core/handlers/base.py:71-98 \u2014 BaseHandler.get_response() calls set_urlconf(settings.ROOT_URLCONF) at the start of every request and _get_response() calls get_resolver() (no args) or get_resolver(request.urlconf) (E4). django/core/handlers/base.py:161-166 \u2014 reset_urlconf on request_finished calls set_urlconf(None), so get_urlconf() is None again after each request (E19). django/utils/autoreload.py:281-292 calls get_resolver() with no args at startup (E16).\n\n3. The duplicated work is real: URLResolver.__init__ (resolvers.py:367-384) creates per-instance _reverse_dict/_namespace_dict/_app_dict/_callback_strs/_populated (E10), and _populate (resolvers.py:434-493) walks every url_pattern, recurses into child resolvers and fills those dicts (E5); reverse_dict/namespace_dict/app_dict call _populate on a per-language miss (E20).\n\n4. Runtime, real code (settings.configure + django.setup, real reverse/resolve/Client):\n   - The supplied repro (/tmp/repro/reproduce.py) prints two distinct URLResolver objects for 'repro_urls', _populate running twice, and CacheInfo(hits=2, misses=3, currsize=3) (E6).\n   - My probe: get_resolver(None) and get_resolver(settings.ROOT_URLCONF) return different objects, both with urlconf_name 'probe_root_urls', cache currsize=2 (E11).\n   - Step-by-step: reverse() before any request -> misses=1; get_resolver() no-args -> misses=2; reverse() inside the request -> misses=3; three URLResolver objects all named 'probe2_urls' (E13).\n   - get_resolver(), get_resolver(None), get_resolver(ROOT_URLCONF) -> three distinct objects, all urlconf_name 'probe3_urls', misses=3 (E14).\n\n5. Behaviour that currently works and must keep working (real code, E12): an explicit urlconf name still gets its own resolver and reverses correctly (reverse('other', urlconf='probe_other_urls') -> '/other/'); a set_urlconf() override is honoured (get_resolver(get_urlconf()) is get_resolver('probe_other_urls') -> True); resolve('/test/').url_name == 'test'; clear_url_caches() empties the cache (currsize=0) and the next get_resolver builds a fresh object. Existing tests call get_resolver('urlpatterns_reverse.named_urls') and use .namespace_dict/.reverse/.resolve (E8), and test_populate_concurrency builds a URLResolver directly and asserts _populate fills _reverse_dict (E17). clear_url_caches() (base.py:93-96) calls get_resolver.cache_clear() (E9), and django/test/signals.py:146-151 relies on that when ROOT_URLCONF is overridden (E22). is_language_prefix_patterns_used (conf/urls/i18n.py:23-34) is itself lru_cached and calls get_resolver(urlconf).url_patterns with a non-None urlconf from LocaleMiddleware (E15). Docs (docs/ref/urlresolvers.txt:62-63) state that omitting urlconf means \"the root URLconf for the current thread is used\" (E18).",
+    "hypotheses": [
+      {
+        "statement": "The defect is that get_resolver's lru_cache is keyed on the raw urlconf argument while the None -> settings.ROOT_URLCONF normalisation happens inside the cached body, so the same URLconf is cached under several keys (None, the omitted-argument call, and the explicit string) and each key builds and populates its own URLResolver.",
+        "supporting": [
+          "E1",
+          "E2",
+          "E11",
+          "E13",
+          "E14",
+          "E6"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The duplicate construction is triggered by request handling: BaseHandler.get_response() calls set_urlconf(settings.ROOT_URLCONF), so code that ran before the first request (reverse/resolve at import time, autoreload, system checks) used the None key and code during/after a request uses the string key.",
+        "supporting": [
+          "E4",
+          "E19",
+          "E2",
+          "E13",
+          "E6",
+          "E16"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The cost is real and per-instance: _populate walks all patterns and child resolvers and fills instance dicts, so a second resolver for the same URLconf repeats the whole population.",
+        "supporting": [
+          "E5",
+          "E10",
+          "E20",
+          "E6",
+          "E17"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "A correct fix must normalise the urlconf before the memoized lookup (so None/omitted and settings.ROOT_URLCONF share one cache entry) while still returning a distinct resolver for explicitly different urlconf names, still honouring set_urlconf() overrides, and keeping get_resolver an lru_cache wrapper with cache_clear/cache_info for clear_url_caches() and the ROOT_URLCONF setting_changed signal.",
+        "supporting": [
+          "E12",
+          "E8",
+          "E9",
+          "E22",
+          "E15",
+          "E18",
+          "E3"
+        ],
+        "contradicting": []
+      }
+    ],
+    "unclear": "Not verified: (a) whether a fix that normalises inside get_resolver would change the cache key of the no-argument call in a way that breaks anything relying on get_resolver.cache_info() counts (no existing test asserts get_resolver cache counts \u2014 search for 'cache_info' found only staticfiles/template/autoreload tests, C15); (b) whether the intended fix keeps the None key at all or maps it to settings.ROOT_URLCONF before the cache (the issue text proposes the latter, but I did not test any patched variant); (c) I did not run the repository's own test suite (tests/urlpatterns_reverse, tests/i18n/patterns) against a fix, so I cannot say which existing tests would fail; (d) get_resolver([...]) with a list urlpatterns raises TypeError: unhashable type: 'list' (C34 tail) \u2014 pre-existing, unrelated to this issue, but it shows the cache key must remain hashable.",
+    "inconclusive": false
+  },
+  "note": "agent's own conclusions; not for the spec writer"
+}

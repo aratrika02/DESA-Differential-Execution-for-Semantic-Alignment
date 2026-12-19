@@ -1,0 +1,209 @@
+{
+  "instance_id": "django__django-13406",
+  "evidence": [
+    {
+      "id": "E1",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/models/query.py",
+      "start_line": 187,
+      "end_line": 213,
+      "content": "    def __init__(self, model=None, query=None, using=None, hints=None):\n        self.model = model\n        self._db = using\n        self._hints = hints or {}\n        self._query = query or sql.Query(self.model)\n        self._result_cache = None\n        self._sticky_filter = False\n        self._for_write = False\n        self._prefetch_related_lookups = ()\n        self._prefetch_done = False\n        self._known_related_objects = {}  # {rel_field: {pk: rel_obj}}\n        self._iterable_class = ModelIterable\n        self._fields = None\n        self._defer_next_filter = False\n        self._deferred_filter = None\n\n    @property\n    def query(self):\n        if self._deferred_filter:\n            negate, args, kwargs = self._deferred_filter\n            self._filter_or_exclude_inplace(negate, args, kwargs)\n            self._deferred_filter = None\n        return self._query\n\n    @query.setter\n    def query(self, value):\n        self._query = value",
+      "note": "QuerySet.__init__ hardcodes self._iterable_class = ModelIterable and self._fields = None; the `query` property setter (line 211-213) only assigns self._query, so restoring a pickled Query onto a plain QuerySet leaves the QuerySet iterating with ModelIterable and _fields=None even though the Query carries values_select/annotation_select.",
+      "round": 5
+    },
+    {
+      "id": "E2",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/models/query.py",
+      "start_line": 820,
+      "end_line": 863,
+      "content": "    def _values(self, *fields, **expressions):\n        clone = self._chain()\n        if expressions:\n            clone = clone.annotate(**expressions)\n        clone._fields = fields\n        clone.query.set_values(fields)\n        return clone\n\n    def values(self, *fields, **expressions):\n        fields += tuple(expressions)\n        clone = self._values(*fields, **expressions)\n        clone._iterable_class = ValuesIterable\n        return clone\n\n    def values_list(self, *fields, flat=False, named=False):\n        if flat and named:\n            raise TypeError(\"'flat' and 'named' can't be used together.\")\n        if flat and len(fields) > 1:\n            raise TypeError(\"'flat' is not valid when values_list is called with more than one field.\")\n\n        field_names = {f for f in fields if not hasattr(f, 'resolve_expression')}\n        _fields = []\n        expressions = {}\n        counter = 1\n        for field in fields:\n            if hasattr(field, 'resolve_expression'):\n                field_id_prefix = getattr(field, 'default_alias', field.__class__.__name__.lower())\n                while True:\n                    field_id = field_id_prefix + str(counter)\n                    counter += 1\n                    if field_id not in field_names:\n                        break\n                expressions[field_id] = field\n                _fields.append(field_id)\n            else:\n                _fields.append(field)\n\n        clone = self._values(*_fields, **expressions)\n        clone._iterable_class = (\n            NamedValuesListIterable if named\n            else FlatValuesListIterable if flat\n            else ValuesListIterable\n        )\n        return clone",
+      "note": "values()/values_list()/ _values() set the result-shaping state (_fields and _iterable_class = ValuesIterable / ValuesListIterable / NamedValuesListIterable / FlatValuesListIterable) only on the QuerySet clone, while query.set_values() records values_select/annotation masks on the Query. The pickled Query therefore does not carry the knowledge that results are dicts.",
+      "round": 5
+    },
+    {
+      "id": "E3",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C11",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/repro/repro.py",
+        "timeout": 180
+      },
+      "content": "<class 'dict'>\n<class 'repro_app.models.Toy'>\n",
+      "note": "Running the issue's real code path: the values().annotate() queryset yields dicts, but after `prices2.query = pickle.loads(pickle.dumps(prices.query))` on Toy.objects.all(), iteration yields Toy model instances.",
+      "round": 10,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E4",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/queryset_pickle/tests.py",
+      "start_line": 113,
+      "end_line": 119,
+      "content": "    def test_specialized_queryset(self):\n        self.assert_pickles(Happening.objects.values('name'))\n        self.assert_pickles(Happening.objects.values('name').dates('when', 'year'))\n        # With related field (#14515)\n        self.assert_pickles(\n            Event.objects.select_related('group').order_by('title').values_list('title', 'group__name')\n        )",
+      "note": "Existing test asserting values()/values_list()/dates() querysets pickle and round-trip to the same rows (assert_pickles compares list(pickle.loads(pickle.dumps(qs))) with list(qs)). It pickles whole QuerySets, not the Query alone, so it does not cover assigning an unpickled `query` to another QuerySet \u2014 the failing path.",
+      "round": 11
+    },
+    {
+      "id": "E5",
+      "kind": "code",
+      "role": "specification",
+      "file": "docs/ref/models/querysets.txt",
+      "start_line": 94,
+      "end_line": 107,
+      "content": "If you only want to pickle the necessary information to recreate the\n``QuerySet`` from the database at a later time, pickle the ``query`` attribute\nof the ``QuerySet``. You can then recreate the original ``QuerySet`` (without\nany results loaded) using some code like this::\n\n    >>> import pickle\n    >>> query = pickle.loads(s)     # Assuming 's' is the pickled string.\n    >>> qs = MyModel.objects.all()\n    >>> qs.query = query            # Restore the original 'query'.\n\nThe ``query`` attribute is an opaque object. It represents the internals of\nthe query construction and is not part of the public API. However, it is safe\n(and fully supported) to pickle and unpickle the attribute's contents as\ndescribed here.",
+      "note": "Documented, supported workflow: pickle only `QuerySet.query`, then recreate the QuerySet with `qs = MyModel.objects.all(); qs.query = query` and expect the original QuerySet back. This is exactly the path in the issue, so restoring a values()/values_list() query must reproduce dict/tuple results, not model instances.",
+      "round": 13
+    },
+    {
+      "id": "E6",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C23",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/inspect_state.py",
+        "timeout": 180
+      },
+      "content": "--- original values() qs\n  qs._iterable_class = ValuesIterable\n  qs._fields         = ('material',)\n  query.values_select   = ('material',)\n--- values() query restored onto all()\n  qs._iterable_class = ModelIterable\n  qs._fields         = None\n  query.values_select   = ('material',)\n",
+      "note": "Real Django code: the Query already knows values_select=('material',) after unpickling, but the QuerySet created by all() still has _iterable_class=ModelIterable and _fields=None, showing the result-shaping state lives on the QuerySet and is lost when only the Query is pickled. The query's own values_select survives the round-trip.",
+      "round": 15,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E7",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C23",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/inspect_state.py",
+        "timeout": 180
+      },
+      "content": "===  values_list(material)\n  original types: ['tuple', 'tuple', 'tuple']\n  restored: _iterable_class=ModelIterable _fields=None values_select=('material',)\n  restored types: ['Toy', 'Toy', 'Toy']\n===  values_list(material, flat=True)\n  original types: ['str', 'str', 'str']\n  restored: _iterable_class=ModelIterable _fields=None values_select=('material',)\n  restored types: ['Toy', 'Toy', 'Toy']\n===  values_list(named=True)\n  original types: ['Row', 'Row', 'Row']\n  restored: _iterable_class=ModelIterable _fields=None values_select=('material',)\n  restored types: ['Toy', 'Toy', 'Toy']\n=== plain filter restored: _iterable_class=ModelIterable values_select=() -> ['foo', 'baz']\n=== QuerySet(model, unpickled query): _iterable_class=ModelIterable values_select=('material',) -> ['Toy', 'Toy']",
+      "note": "Same defect for all values_list variants (tuple, flat, named): after restoring the pickled query onto all(), model instances are yielded. Also shows the initial baseline behavior to preserve: a plain filter() queryset whose query is restored still yields model instances ('foo','baz'), and the QuerySet(model, query) constructor path behaves the same way.",
+      "round": 15,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E8",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C23",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/inspect_state.py",
+        "timeout": 180
+      },
+      "content": "  query.group_by     = (Col(repro_app_toy, repro_app.Toy.material),)\n  query.select       = (Col(repro_app_toy, repro_app.Toy.material),)",
+      "note": "The unpickled query still selects only the 'material' column (default_cols=False) plus the total_price annotation \u2014 so the DB rows have only 2 columns, while ModelIterable tries to build a full Toy from them, producing the broken instances / 'NoneType' has no attribute 'attname'.",
+      "round": 15,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E9",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C34",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/broken_instances.py",
+        "timeout": 180
+      },
+      "content": "RESTORED SQL: SELECT \"repro_app_toy\".\"material\", SUM(\"repro_app_toy\".\"price\") AS \"total_price\" FROM \"repro_app_toy\" GROUP BY \"repro_app_toy\".\"material\"\nraw rows from restored query: [['plastic', 20], ['wood', 110]]\ncompiler.klass_info select_fields: [0]",
+      "note": "The restored query executes the identical SQL as the original values().annotate() query and returns the correct 2-column rows; klass_info only marks column 0 as a model field. The data is right \u2014 only the result shape/target class is wrong.",
+      "round": 20,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E10",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C34",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/broken_instances.py",
+        "timeout": 180
+      },
+      "content": "  File \"/testbed/django/db/models/base.py\", line 575, in _get_pk_val\n    return getattr(self, meta.pk.attname)\n  File \"/testbed/django/db/models/query_utils.py\", line 147, in __get__\n    val = self._check_parent_chain(instance)\n  File \"/testbed/django/db/models/query_utils.py\", line 163, in _check_parent_chain\n    return getattr(instance, link_field.attname)\nAttributeError: 'NoneType' object has no attribute 'attname'",
+      "note": "The exception raised while repr()-ing the Toy instances that ModelIterable built from the values() rows. ModelIterable passes only the material column into from_db, so _state.fields_cache/parent chain is not set up and instance.pk lookup fails.",
+      "round": 20,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E11",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/models/query.py",
+      "start_line": 94,
+      "end_line": 113,
+      "content": "class ValuesIterable(BaseIterable):\n    \"\"\"\n    Iterable returned by QuerySet.values() that yields a dict for each row.\n    \"\"\"\n\n    def __iter__(self):\n        queryset = self.queryset\n        query = queryset.query\n        compiler = query.get_compiler(queryset.db)\n\n        # extra(select=...) cols are always at the start of the row.\n        names = [\n            *query.extra_select,\n            *query.values_select,\n            *query.annotation_select,\n        ]\n        indexes = range(len(names))\n        for row in compiler.results_iter(chunked_fetch=self.chunked_fetch, chunk_size=self.chunk_size):\n            yield {names[i]: row[i] for i in indexes}\n",
+      "note": "ValuesIterable's documented contract (\"Iterable returned by QuerySet.values() that yields a dict for each row\") and the names it relies on (query.extra_select, query.values_select, query.annotation_select). These query attributes survive pickling, so the dict shape is derivable from the Query alone \u2014 the expected result for a restored values() query.",
+      "round": 25
+    },
+    {
+      "id": "E12",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/models/query.py",
+      "start_line": 114,
+      "end_line": 181,
+      "content": "\nclass ValuesListIterable(BaseIterable):\n    \"\"\"\n    Iterable returned by QuerySet.values_list(flat=False) that yields a tuple\n    for each row.\n    \"\"\"\n\n    def __iter__(self):\n        queryset = self.queryset\n        query = queryset.query\n        compiler = query.get_compiler(queryset.db)\n\n        if queryset._fields:\n            # extra(select=...) cols are always at the start of the row.\n            names = [\n                *query.extra_select,\n                *query.values_select,\n                *query.annotation_select,\n            ]\n            fields = [*queryset._fields, *(f for f in query.annotation_select if f not in queryset._fields)]\n            if fields != names:\n                # Reorder according to fields.\n                index_map = {name: idx for idx, name in enumerate(names)}\n                rowfactory = operator.itemgetter(*[index_map[f] for f in fields])\n                return map(\n                    rowfactory,\n                    compiler.results_iter(chunked_fetch=self.chunked_fetch, chunk_size=self.chunk_size)\n                )\n        return compiler.results_iter(tuple_expected=True, chunked_fetch=self.chunked_fetch, chunk_size=self.chunk_size)\n\n\nclass NamedValuesListIterable(ValuesListIterable):\n    \"\"\"\n    Iterable returned by QuerySet.values_list(named=True) that yields a\n    namedtuple for each row.\n    \"\"\"\n\n    @staticmethod\n    @lru_cache()\n    def create_namedtuple_class(*names):\n        # Cache namedtuple() with @lru_cache() since it's too slow to be\n        # called for every QuerySet evaluation.\n        return namedtuple('Row', names)\n\n    def __iter__(self):\n        queryset = self.queryset\n        if queryset._fields:\n            names = queryset._fields\n        else:\n            query = queryset.query\n            names = [*query.extra_select, *query.values_select, *query.annotation_select]\n        tuple_class = self.create_namedtuple_class(*names)\n        new = tuple.__new__\n        for row in super().__iter__():\n            yield new(tuple_class, row)\n\n\nclass FlatValuesListIterable(BaseIterable):\n    \"\"\"\n    Iterable returned by QuerySet.values_list(flat=True) that yields single\n    values.\n    \"\"\"\n\n    def __iter__(self):\n        queryset = self.queryset\n        compiler = queryset.query.get_compiler(queryset.db)\n        for row in compiler.results_iter(chunked_fetch=self.chunked_fetch, chunk_size=self.chunk_size):\n            yield row[0]",
+      "note": "values_list iterables' contracts: ValuesListIterable yields tuples, NamedValuesListIterable yields namedtuples, FlatValuesListIterable yields single values; both values_list iterables also derive names from query.extra_select/values_select/annotation_select when _fields is falsy. Established behavior that a restored values_list() query must reproduce.",
+      "round": 25
+    },
+    {
+      "id": "E13",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/models/query.py",
+      "start_line": 1289,
+      "end_line": 1301,
+      "content": "    def _clone(self):\n        \"\"\"\n        Return a copy of the current QuerySet. A lightweight alternative\n        to deepcopy().\n        \"\"\"\n        c = self.__class__(model=self.model, query=self.query.chain(), using=self._db, hints=self._hints)\n        c._sticky_filter = self._sticky_filter\n        c._for_write = self._for_write\n        c._prefetch_related_lookups = self._prefetch_related_lookups[:]\n        c._known_related_objects = self._known_related_objects\n        c._iterable_class = self._iterable_class\n        c._fields = self._fields\n        return c",
+      "note": "_clone()/the constructor is where result-shaping state (_iterable_class, _fields) is carried from an existing QuerySet, alongside the Query. It shows the established invariant: _iterable_class/_fields must match the Query's values_select/annotation_select/extra_select for results to be shaped correctly. Any fix must keep _clone preserving both for normal values()/values_list() querysets.",
+      "round": 25
+    },
+    {
+      "id": "E14",
+      "kind": "tool_result",
+      "role": "specification",
+      "result_id": "C23",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/inspect_state.py",
+        "timeout": 180
+      },
+      "content": "--- original values() qs\n  qs._iterable_class = ValuesIterable\n  qs._fields         = ('material',)\n  query.values_select   = ('material',)\n  query.annotation_select keys = ['total_price']\n  query.extra_select keys = []\n  query.default_cols = False",
+      "note": "Baseline/expected state for a values().annotate() queryset: _fields=('material',) with values_select/annotation_select recorded on the query. A correct fix must yield this equivalent result-shaping (dicts keyed material/total_price) when the pickled query is restored onto all().",
+      "round": 25,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E15",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/models/query.py",
+      "start_line": 37,
+      "end_line": 58,
+      "content": "class BaseIterable:\n    def __init__(self, queryset, chunked_fetch=False, chunk_size=GET_ITERATOR_CHUNK_SIZE):\n        self.queryset = queryset\n        self.chunked_fetch = chunked_fetch\n        self.chunk_size = chunk_size\n\n\nclass ModelIterable(BaseIterable):\n    \"\"\"Iterable that yields a model instance for each row.\"\"\"\n\n    def __iter__(self):\n        queryset = self.queryset\n        db = queryset.db\n        compiler = queryset.query.get_compiler(using=db)\n        # Execute the query. This will also fill compiler.select, klass_info,\n        # and annotations.\n        results = compiler.execute_sql(chunked_fetch=self.chunked_fetch, chunk_size=self.chunk_size)\n        select, klass_info, annotation_col_map = (compiler.select, compiler.klass_info,\n                                                  compiler.annotation_col_map)\n        model_cls = klass_info['model']\n        select_fields = klass_info['select_fields']\n        model_fields_start, model_fields_end = select_fields[0], select_fields[-1] + 1",
+      "note": "ModelIterable (the default _iterable_class) builds the row -> model mapping from compiler.klass_info/select; it assumes the SELECT list contains the model's full field set (or a deferred subset), which holds for values() queries only by accident and yields broken instances. It never consults query.values_select.",
+      "round": 25
+    },
+    {
+      "id": "E16",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/models/sql/query.py",
+      "start_line": 198,
+      "end_line": 200,
+      "content": "        # Holds the selects defined by a call to values() or values_list()\n        # excluding annotation_select and extra_select.\n        self.values_select = ()",
+      "note": "Query keeps 'values_select' (the fields selected by values()/values_list(), excluding extra/annotation selects) as documented state on the Query object itself, so this information is what survives pickling and can tell whether the Query is a values() query.",
+      "round": 25
+    }
+  ]
+}

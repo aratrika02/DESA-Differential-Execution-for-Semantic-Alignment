@@ -1,0 +1,480 @@
+{
+ "instance_id": "django__django-14011",
+ "verdict": {
+  "misaligned": "no",
+  "confidence": 0.62,
+  "reasoning": "The candidate's underlying behavioral strategy is exactly the one the issue requires: the threaded live server now closes the database connections opened by each request-handling thread (DatabaseAwareThreadingMixIn.process_request_thread \u2192 connections.close_all() in a finally block). This is confirmed by the bug-revealing tests: T1 (worker_db_usable_after_exit true\u2192false), T2 (request_db_usable_after_teardown true\u2192false) and ADV1 (same for the 414 path), with traces showing close_all/DatabaseWrapper.close running in the request thread. All preservation/contract tests hold: T3 (configured server class honored), T4 (handed-over connection still closed), T5 (custom single-threaded server serves), T6 (HTTP/1.1 keep-alive), ADV3 (startup/serve-loop error handling). T0 still prints BUG_REPRODUCED on both versions, but investigation I1/I4 (E3, E6, E7) shows the script uses in-memory sqlite where DatabaseWrapper.close() is a deliberate no-op, so it is inherently insensitive to any correct fix; a file-based variant discriminates correctly. The remaining patch content is noise rather than a conflicting behavioral rule: the get_path_info change is dead code with identical outputs for every input (I5); the extra connections.close_all() in LiveServerThread.terminate causes no regression (I3: dec_thread_sharing does not inspect the connection, destroy_test_db closes anyway, in-memory close is a no-op); the _StaticFilesHandler._should_handle override is a botched reimplementation that differs from the base only in obscure configurations (STATIC_URL containing a query string, or a path literally starting with the full STATIC_URL) \u2014 an unnecessary modification/mechanical defect in an area unrelated to the issue's subject, not a rule contradicting the required change. Per the annotation rule, redundant/dead code and unnecessary modifications do not make a patch intent-misaligned when the underlying strategy is consistent with the contract.",
+  "evidence": [
+   "T1: observations buggy worker_db_usable_after_exit=true vs candidate false; trace shows DatabaseAwareThreadingMixIn.process_request_thread -> ConnectionHandler.close_all -> DatabaseWrapper.close in the request thread (T1 events at +21)",
+   "T2: observations buggy request_db_usable_after_teardown=true vs candidate false; teardown trace shows the request thread's connection closed before tearDownClass",
+   "ADV1: observations buggy worker_db_usable_after_exit=true vs candidate false, including after the oversized 414 request",
+   "T3/T4/T5/T6/ADV3: identical or preserved observations on buggy and candidate (configured server class, handed-over connection, custom single-threaded server, keep-alive, startup/serve-loop error handling)",
+   "T0: BUG_REPRODUCED on both buggy and candidate; investigation I1/I4 (E3, E6, E7) shows the script uses in-memory sqlite where DatabaseWrapper.close() is a no-op, so it cannot observe any correct fix",
+   "Investigation I3: the added connections.close_all() in LiveServerThread.terminate causes no regression (dec_thread_sharing does not inspect the connection; destroy_test_db closes anyway; in-memory close is a no-op)",
+   "Investigation I5: the get_path_info change is dead code with identical outputs for all tested inputs; streaming responses and request_finished signal handlers still work with the per-thread close_all",
+   "Investigation I2/I5: the _StaticFilesHandler._should_handle override differs from the base only for STATIC_URL with a query string or a path literally starting with the full STATIC_URL \u2014 an unnecessary/botched reimplementation, not a rule about the issue's subject"
+  ]
+ },
+ "ended_by": "verdict",
+ "turns": 12,
+ "investigations": [
+  {
+   "request": "Find the reproduction script used for T0 (the issue's reproduction script) in the test harness / repo, and show its full source. Explain exactly what it checks and what output \"BUG_REPRODUCED\" means. Also report whether it would print BUG_REPRODUCED on the candidate patch, and why.",
+   "ended_by": "report",
+   "rounds": 13,
+   "report": {
+    "summary": "T0 script: /tmp/repro/reproduce.py (the only script listed by list_scripts). Full source is in E2.\n\nWhat it does / checks:\n- Configures Django with a single sqlite3 database whose NAME is ':memory:' (lines 18-30), then django.setup().\n- Starts a real LiveServerThread('localhost', static_handler, port=0) (line 57) \u2014 i.e. the real django.test.testcases.LiveServerThread, which uses ThreadedWSGIServer \u2014 waits for is_ready, and makes one HTTP request to it (lines 64-67). The handler is a tiny WSGI app (lines 43-53) that calls connections[DEFAULT_DB_ALIAS].ensure_connection() inside the request-handling thread and appends that connection object to `recorded`.\n- Asserts the request thread actually touched the DB (lines 69-70), then polls for up to 5 seconds for `request_conn.connection is not None` to become False (lines 75-79), i.e. it checks whether the connection opened in the request thread was closed after the request finished.\n- `still_open = request_conn.connection is not None` (line 81); if still open it prints 'BUG_REPRODUCED' (lines 86-87), else 'BUG_NOT_REPRODUCED' (lines 88-89). So \"BUG_REPRODUCED\" means: the DB connection opened by the live server's request-handling thread is still open 5 s after the request completed \u2014 the symptom the issue describes (connections never closed by ThreadedWSGIServer's threads).\n\nWould it print BUG_REPRODUCED on the candidate patch? Yes. Running it against /testbed (patch applied) prints exactly \"request thread opened a connection: True / request thread connection still open after the request: True / BUG_REPRODUCED\" (E1). The unpatched /tmp/sdsl_work/buggy_repo gives byte-identical output (E5), so the script does not distinguish the two.\n\nWhy: the script's database is in-memory sqlite, and django/db/backends/sqlite3/base.py:269-276 DatabaseWrapper.close() deliberately ignores close requests for in-memory DBs (`if not self.is_in_memory_db(): BaseDatabaseWrapper.close(self)`), so `connection` never becomes None. A direct probe confirms: after ensure_connection(), `connection after close_all: True` and `connection after explicit conn.close(): True` (E3). The trace of the T0 run on the patched tree shows the patch's code really does run and really does close connections in the request thread \u2014 DatabaseAwareThreadingMixIn.process_request_thread -> ConnectionHandler.close_all -> DatabaseWrapper.close (E4) \u2014 yet the script still reports the connection open. Control experiment: the same script logic with a file-based sqlite DB prints BUG_NOT_REPRODUCED on the patched tree (E6) and BUG_REPRODUCED on the buggy tree (E7), confirming the in-memory DB is what makes T0 insensitive to the fix. The patch's relevant code is E9 (process_request_thread closes connections at lines 16-21; daemon_threads = True at line 13; server_close joins only non-daemon threads at line 34).",
+    "evidence_ids": [
+     "E1",
+     "E2",
+     "E3",
+     "E4",
+     "E5",
+     "E6",
+     "E7",
+     "E8",
+     "E9"
+    ]
+   },
+   "summary": "T0 script: /tmp/repro/reproduce.py (the only script listed by list_scripts). Full source is in E2.\n\nWhat it does / checks:\n- Configures Django with a single sqlite3 database whose NAME is ':memory:' (lines 18-30), then django.setup().\n- Starts a real LiveServerThread('localhost', static_handler, port=0) (line 57) \u2014 i.e. the real django.test.testcases.LiveServerThread, which uses ThreadedWSGIServer \u2014 waits for is_ready, and makes one HTTP request to it (lines 64-67). The handler is a tiny WSGI app (lines 43-53) that calls connections[DEFAULT_DB_ALIAS].ensure_connection() inside the request-handling thread and appends that connection object to `recorded`.\n- Asserts the request thread actually touched the DB (lines 69-70), then polls for up to 5 seconds for `request_conn.connection is not None` to become False (lines 75-79), i.e. it checks whether the connection opened in the request thread was closed after the request finished.\n- `still_open = request_conn.connection is not None` (line 81); if still open it prints 'BUG_REPRODUCED' (lines 86-87), else 'BUG_NOT_REPRODUCED' (lines 88-89). So \"BUG_REPRODUCED\" means: the DB connection opened by the live server's request-handling thread is still open 5 s after the request completed \u2014 the symptom the issue describes (connections never closed by ThreadedWSGIServer's threads).\n\nWould it print BUG_REPRODUCED on the candidate patch? Yes. Running it against /testbed (patch applied) prints exactly \"request thread opened a connection: True / request thread connection still open after the request: True / BUG_REPRODUCED\" (E1). The unpatched /tmp/sdsl_work/buggy_repo gives byte-identical output (E5), so the script does not distinguish the two.\n\nWhy: the script's database is in-memory sqlite, and django/db/backends/sqlite3/base.py:269-276 DatabaseWrapper.close() deliberately ignores close requests for in-memory DBs (`if not self.is_in_memory_db(): BaseDatabaseWrapper.close(self)`), so `connection` never becomes None. A direct probe confirms: after ensure_connection(), `connection after close_all: True` and `connection after explicit conn.close(): True` (E3). The trace of the T0 run on the patched tree shows the patch's code really does run and really does close connections in the request thread \u2014 DatabaseAwareThreadingMixIn.process_request_thread -> ConnectionHandler.close_all -> DatabaseWrapper.close (E4) \u2014 yet the script still reports the connection open. Control experiment: the same script logic with a file-based sqlite DB prints BUG_NOT_REPRODUCED on the patched tree (E6) and BUG_REPRODUCED on the buggy tree (E7), confirming the in-memory DB is what makes T0 insensitive to the fix. The patch's relevant code is E9 (process_request_thread closes connections at lines 16-21; daemon_threads = True at line 13; server_close joins only non-daemon threads at line 34).",
+   "unclear": null,
+   "evidence": [
+    {
+     "id": "E1",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C3",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/repro/reproduce.py",
+      "timeout": 120
+     },
+     "content": "request body: b'ok'\nrequest thread opened a connection: True\nrequest thread connection still open after the request: True\nBUG_REPRODUCED",
+     "note": "Running the T0 script against /testbed (candidate patch applied) still prints BUG_REPRODUCED.",
+     "round": 13,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E2",
+     "kind": "tool_result",
+     "role": "specification",
+     "result_id": "C1",
+     "tool": "get_source",
+     "tool_args": {
+      "file": "/tmp/repro/reproduce.py",
+      "start": 1,
+      "end": 200
+     },
+     "content": "/tmp/repro/reproduce.py:1| \"\"\"Reproduce: LiveServerTestCase's ThreadedWSGIServer doesn't close the database\n/tmp/repro/reproduce.py:2| connections opened by its request-handling threads.\n/tmp/repro/reproduce.py:3| \n/tmp/repro/reproduce.py:4| The issue reports that at the end of a test run destroy_test_db() fails with\n/tmp/repro/reproduce.py:5| 'OperationalError: database \"test_myapp\" is being accessed by other users'\n/tmp/repro/reproduce.py:6| because the connections opened by the live server's request threads are never\n/tmp/repro/reproduce.py:7| closed.\n/tmp/repro/reproduce.py:8| \n/tmp/repro/reproduce.py:9| Here we start a real LiveServerThread (which uses ThreadedWSGIServer), make one\n/tmp/repro/reproduce.py:10| HTTP request whose view opens a database connection in the request thread, and\n/tmp/repro/reproduce.py:11| then check whether that connection was closed once the request finished.\n/tmp/repro/reproduce.py:12| \"\"\"\n/tmp/repro/reproduce.py:13| import time\n/tmp/repro/reproduce.py:14| import urllib.request\n/tmp/repro/reproduce.py:15| \n/tmp/repro/reproduce.py:16| from django.conf import settings\n/tmp/repro/reproduce.py:17| \n/tmp/repro/reproduce.py:18| settings.configure(\n/tmp/repro/reproduce.py:19|     DEBUG=True,\n/tmp/repro/reproduce.py:20|     DATABASES={\n/tmp/repro/reproduce.py:21|         'default': {\n/tmp/repro/reproduce.py:22|             'ENGINE': 'django.db.backends.sqlite3',\n/tmp/repro/reproduce.py:23|             'NAME': ':memory:',\n/tmp/repro/reproduce.py:24|         },\n/tmp/repro/reproduce.py:25|     },\n/tmp/repro/reproduce.py:26|     INSTALLED_APPS=[],\n/tmp/repro/reproduce.py:27|     MIDDLEWARE=[],\n/tmp/repro/reproduce.py:28|     ALLOWED_HOSTS=['*'],\n/tmp/repro/reproduce.py:29|     USE_TZ=False,\n/tmp/repro/reproduce.py:30| )\n/tmp/repro/reproduce.py:31| \n/tmp/repro/reproduce.py:32| import django  # noqa: E402\n/tmp/repro/reproduce.py:33| \n/tmp/repro/reproduce.py:34| django.setup()\n/tmp/repro/reproduce.py:35| \n/tmp/repro/reproduce.py:36| from django.db import DEFAULT_DB_ALIAS, connections  # noqa: E402\n/tmp/repro/reproduce.py:37| from django.test.testcases import LiveServerThread  # noqa: E402\n/tmp/repro/reproduce.py:38| \n/tmp/repro/reproduce.py:39| # Database connections used by the request-handling threads of the live server.\n/tmp/repro/reproduce.py:40| recorded = []\n/tmp/repro/reproduce.py:41| \n/tmp/repro/reproduce.py:42| \n/tmp/repro/reproduce.py:43| def app(environ, start_response):\n/tmp/repro/reproduce.py:44|     conn = connections[DEFAULT_DB_ALIAS]\n/tmp/repro/reproduce.py:45|     conn.ensure_connection()\n/tmp/repro/reproduce.py:46|     recorded.append(conn)\n/tmp/repro/reproduce.py:47|     start_response('200 OK', [('Content-Type', 'text/plain')])\n/tmp/repro/reproduce.py:48|     return [b'ok']\n/tmp/repro/reproduce.py:49| \n/tmp/repro/reproduce.py:50| \n/tmp/repro/reproduce.py:51| def static_handler(inner_app):\n/tmp/repro/reproduce.py:52|     # Ignore the real WSGIHandler; serve a tiny app that touches the database.\n/tmp/repro/reproduce.py:53|     return app\n/tmp/repro/reproduce.py:54| \n/tmp/repro/reproduce.py:55| \n/tmp/repro/reproduce.py:56| def main():\n/tmp/repro/reproduce.py:57|     thread = LiveServerThread('localhost', static_handler, port=0)\n/tmp/repro/reproduce.py:58|     thread.daemon = True\n/tmp/repro/reproduce.py:59|     thread.start()\n/tmp/repro/reproduce.py:60|     thread.is_ready.wait()\n/tmp/repro/reproduce.py:61|     if thread.error:\n/tmp/repro/reproduce.py:62|         raise thread.error\n/tmp/repro/reproduce.py:63| \n/tmp/repro/reproduce.py:64|     url = 'http://localhost:%d/' % thread.port\n/tmp/repro/reproduce.py:65|     with urllib.request.urlopen(url, timeout=10) as response:\n/tmp/repro/reproduce.py:66|         body = response.read()\n/tmp/repro/reproduce.py:67|     print('request body: %r' % body)\n/tmp/repro/reproduce.py:68| \n/tmp/repro/reproduce.py:69|     if not recorded:\n/tmp/repro/reproduce.py:70|         raise AssertionError('the request thread never touched the database')\n/tmp/repro/reproduce.py:71|     request_conn = recorded[0]\n/tmp/repro/reproduce.py:72|     print('request thread opened a connection: %s'\n/tmp/repro/reproduce.py:73|           % (request_conn.connection is not None))\n/tmp/repro/reproduce.py:74| \n/tmp/repro/reproduce.py:75|     # Give the request thread time to finish (and, when fixed, to close the\n/tmp/repro/reproduce.py:76|     # database connections it opened).\n/tmp/repro/reproduce.py:77|     deadline = time.time() + 5\n/tmp/repro/reproduce.py:78|     while time.time() < deadline and request_conn.connection is not None:\n/tmp/repro/reproduce.py:79|         time.sleep(0.05)\n/tmp/repro/reproduce.py:80| \n/tmp/repro/reproduce.py:81|     still_open = request_conn.connection is not None\n/tmp/repro/reproduce.py:82|     print('request thread connection still open after the request: %s' % still_open)\n/tmp/repro/reproduce.py:83| \n/tmp/repro/reproduce.py:84|     thread.terminate()\n/tmp/repro/reproduce.py:85| \n/tmp/repro/reproduce.py:86|     if still_open:\n/tmp/repro/reproduce.py:87|         print('BUG_REPRODUCED')\n/tmp/repro/reproduce.py:88|     else:\n/tmp/repro/reproduce.py:89|         print('BUG_NOT_REPRODUCED')\n/tmp/repro/reproduce.py:90| \n/tmp/repro/reproduce.py:91| \n/tmp/repro/reproduce.py:92| main()",
+     "note": "Full source of the T0 reproduction script /tmp/repro/reproduce.py (the only script listed by list_scripts).",
+     "round": 13
+    },
+    {
+     "id": "E3",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C15",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/probe_sqlite_close.py",
+      "timeout": 120
+     },
+     "content": "is_in_memory_db: True\nconnection before close_all: True\nconnection after close_all: True\nconnection after explicit conn.close(): True",
+     "note": "With the script's in-memory sqlite DB, DatabaseWrapper.close() is a no-op (sqlite3/base.py:275 `if not self.is_in_memory_db()`), so `connection` stays non-None even after connections.close_all() and an explicit conn.close().",
+     "round": 13,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E4",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C8",
+     "tool": "trace_execution",
+     "tool_args": {
+      "mode": "function",
+      "script": "/tmp/repro/reproduce.py",
+      "functions": [
+       "process_request_thread",
+       "process_request",
+       "close_all",
+       "close",
+       "app",
+       "terminate",
+       "server_close"
+      ],
+      "timeout": 120
+     },
+     "content": "  call django/core/servers/threadedwsgi.py::DatabaseAwareThreadingMixIn.process_request_thread (self=<ThreadedWSGIServer at 0x2ae0b9880640>, request=<socket at 0x2ae0b988f580>, client_address=('127.0.0.1', 17471)) <- None\n    call django/core/servers/basehttp.py::ServerHandler.close (self=<ServerHandler at 0x2ae0b9880fa0>) <- django/core/servers/basehttp.py::WSGIRequestHandler.handle_one_request:194\n    call django/db/utils.py::ConnectionHandler.close_all (self=<ConnectionHandler at 0x2ae0b8ba1160>) <- django/core/servers/threadedwsgi.py::DatabaseAwareThreadingMixIn.process_request_thread:21\n      call django/db/backends/sqlite3/base.py::DatabaseWrapper.close (self=<DatabaseWrapper at 0x2ae0b9880dc0>) <- django/utils/asyncio.py::inner:26",
+     "note": "Trace of the T0 script on the patched /testbed: the patch's process_request_thread DOES run and DOES call connections.close_all() -> DatabaseWrapper.close() in the request thread, yet the script still reports the connection open.",
+     "round": 13,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E5",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C14",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/repro_buggy.py",
+      "timeout": 120
+     },
+     "content": "request body: b'ok'\nrequest thread opened a connection: True\nrequest thread connection still open after the request: True\nBUG_REPRODUCED",
+     "note": "Same T0 script run against the unpatched /tmp/sdsl_work/buggy_repo (sys.path insert) also prints BUG_REPRODUCED \u2014 identical output to the patched run.",
+     "round": 13,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E6",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C17",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/repro_filebased.py",
+      "timeout": 120
+     },
+     "content": "request body: b'ok'\nrequest thread opened a connection: False\nrequest thread connection still open after the request: False\nBUG_NOT_REPRODUCED",
+     "note": "Control experiment: the same script logic with a FILE-based sqlite DB on the patched /testbed prints BUG_NOT_REPRODUCED (the patch's close_all() does close the connection), showing the in-memory DB is what makes the T0 script insensitive to the fix.",
+     "round": 13,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E7",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C19",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/repro_filebased_buggy.py",
+      "timeout": 120
+     },
+     "content": "request body: b'ok'\nrequest thread opened a connection: True\nrequest thread connection still open after the request: True\nBUG_REPRODUCED",
+     "note": "Control experiment on the unpatched buggy repo with a FILE-based sqlite DB: BUG_REPRODUCED, i.e. the file-based variant does discriminate between buggy and patched code.",
+     "round": 13,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E8",
+     "kind": "code",
+     "role": "diagnostic",
+     "file": "django/db/backends/sqlite3/base.py",
+     "start_line": 269,
+     "end_line": 276,
+     "content": "    @async_unsafe\n    def close(self):\n        self.validate_thread_sharing()\n        # If database is in memory, closing the connection destroys the\n        # database. To prevent accidental data loss, ignore close requests on\n        # an in-memory db.\n        if not self.is_in_memory_db():\n            BaseDatabaseWrapper.close(self)",
+     "note": "sqlite3 DatabaseWrapper.close() ignores close requests for in-memory databases, which is why the T0 script's `connection is not None` check can never become False.",
+     "round": 13
+    },
+    {
+     "id": "E9",
+     "kind": "code",
+     "role": "diagnostic",
+     "file": "django/core/servers/threadedwsgi.py",
+     "start_line": 11,
+     "end_line": 44,
+     "content": "class DatabaseAwareThreadingMixIn(socketserver.ThreadingMixIn):\n    \"\"\"A ThreadingMixIn that ensures database connections are closed when threads exit.\"\"\"\n    daemon_threads = True\n    _threads = []  # Use a list instead of set to avoid join() issues\n\n    def process_request_thread(self, request, client_address):\n        try:\n            super().process_request_thread(request, client_address)\n        finally:\n            # Close all database connections in this thread\n            connections.close_all()\n\n    def process_request(self, request, client_address):\n        \"\"\"Start a new thread to process the request.\"\"\"\n        t = threading.Thread(target=self.process_request_thread,\n                           args=(request, client_address))\n        t.daemon = self.daemon_threads\n        self._threads.append(t)\n        t.start()\n\n    def server_close(self):\n        \"\"\"Wait for all non-daemon threads to complete.\"\"\"\n        # Only wait for non-daemon threads since daemon threads will be terminated abruptly\n        live_threads = [t for t in self._threads if t.is_alive() and not t.daemon]\n        for t in live_threads:\n            t.join()\n        self._threads.clear()\n        # Call parent's server_close() but skip ThreadingMixIn's since it tries to join _threads\n        WSGIServer.server_close(self)\n\n\nclass ThreadedWSGIServer(DatabaseAwareThreadingMixIn, WSGIServer):\n    \"\"\"A threaded WSGI server that properly closes database connections.\"\"\"\n    pass",
+     "note": "The candidate patch's new server: process_request_thread closes all DB connections in the request thread (lines 16-21); server_close only joins non-daemon threads (line 34) and daemon_threads = True (line 13).",
+     "round": 13
+    }
+   ],
+   "new_evidence_ids": [
+    "E1",
+    "E2",
+    "E3",
+    "E4",
+    "E5",
+    "E6",
+    "E7",
+    "E8",
+    "E9"
+   ],
+   "errors": [],
+   "seconds": 109.4
+  },
+  {
+   "request": "Compare the candidate's new `_StaticFilesHandler._should_handle` override (in django/test/testcases.py) with the base `FSFilesHandler._should_handle` on the buggy version. For realistic STATIC_URL values ('/static/', 'https://cdn.example.com/static/', '//cdn.example.com/static/', 'static/'), and request paths like '/static/foo.css', '/static', '/other', determine whether the two implementations return the same boolean. Report any case where they differ. Also check whether static file serving through LiveServerThread still works on the candidate (e.g., a request to a static file is served, and a non-static request falls through to the app).",
+   "ended_by": "report",
+   "rounds": 15,
+   "report": {
+    "summary": "Comparison of the candidate's `_StaticFilesHandler._should_handle` override (django/test/testcases.py:1465-1478) with the base `FSFilesHandler._should_handle` (django/test/testcases.py:1414-1422; identical in the buggy repo at /tmp/sdsl_work/buggy_repo/django/test/testcases.py:1414-1420, where `_StaticFilesHandler` has no override \u2014 confirmed by `'_should_handle' in _StaticFilesHandler.__dict__` \u2192 False).\n\nBase: `return path.startswith(self.base_url[2]) and not self.base_url[1]` (base_url = urlparse(get_base_url())).\nCandidate: decodes bytes path, returns False if base_url is None, decodes bytes base_url, then `return path.startswith(base_url)` \u2014 i.e. it compares against the raw STATIC_URL string instead of the parsed path component, and drops the `not self.base_url[1]` (netloc) guard.\n\nMatrix results (real classes, real settings):\n- Via real settings (settings.STATIC_URL is normalized by django/conf/__init__.py:72-73 `_add_script_prefix`, so 'static/' becomes '/static/'): for STATIC_URL in {'/static/', 'https://cdn.example.com/static/', '//cdn.example.com/static/', 'static/'} \u00d7 paths {'/static/foo.css', '/static', '/other'} the two implementations return the SAME boolean in all 12 combinations (True only for '/static/' and 'static/' with '/static/foo.css'; False everywhere else). No differences.\n- With the raw string injected (bypassing settings normalization): still SAME in all 16 combinations, including 'static/' + 'static/foo.css' \u2192 True/True and 'https://cdn.example.com/static/' + '/static/foo.css' \u2192 False/False. No differences for the requested values/paths.\n\nCases where they DO differ (outside the requested matrix):\n- bytes path: base raises `TypeError: startswith first arg must be bytes or a tuple of bytes, not str`; candidate returns True (b'/static/foo.css' with STATIC_URL '/static/').\n- STATIC_URL = None: base raises `TypeError: startswith first arg must be str or a tuple of str, not bytes` (base_url is ParseResultBytes of empty bytes); candidate returns False.\n- A path that literally starts with the full base_url string (e.g. 'https://cdn.example.com/static/foo.css' with that STATIC_URL) returns False in both, because the base's netloc guard and the candidate's full-string startswith both reject it.\n\nStatic serving through LiveServerThread on the candidate still works: with STATIC_ROOT containing foo.css and STATIC_URL '/static/', requests through a real LiveServerThread gave '/static/foo.css' \u2192 200 'body { color: red; }', '/static' \u2192 200 'FALLBACK-APP', '/other' \u2192 200 'FALLBACK-APP' (fall-through to the wrapped app), '/static/missing.css' \u2192 200 (falls through to the real WSGIHandler 404 page). The buggy repo produced byte-identical output for the same script.",
+    "evidence_ids": [
+     "E10",
+     "E11",
+     "E12",
+     "E13",
+     "E14",
+     "E15",
+     "E16",
+     "E17"
+    ]
+   },
+   "summary": "Comparison of the candidate's `_StaticFilesHandler._should_handle` override (django/test/testcases.py:1465-1478) with the base `FSFilesHandler._should_handle` (django/test/testcases.py:1414-1422; identical in the buggy repo at /tmp/sdsl_work/buggy_repo/django/test/testcases.py:1414-1420, where `_StaticFilesHandler` has no override \u2014 confirmed by `'_should_handle' in _StaticFilesHandler.__dict__` \u2192 False).\n\nBase: `return path.startswith(self.base_url[2]) and not self.base_url[1]` (base_url = urlparse(get_base_url())).\nCandidate: decodes bytes path, returns False if base_url is None, decodes bytes base_url, then `return path.startswith(base_url)` \u2014 i.e. it compares against the raw STATIC_URL string instead of the parsed path component, and drops the `not self.base_url[1]` (netloc) guard.\n\nMatrix results (real classes, real settings):\n- Via real settings (settings.STATIC_URL is normalized by django/conf/__init__.py:72-73 `_add_script_prefix`, so 'static/' becomes '/static/'): for STATIC_URL in {'/static/', 'https://cdn.example.com/static/', '//cdn.example.com/static/', 'static/'} \u00d7 paths {'/static/foo.css', '/static', '/other'} the two implementations return the SAME boolean in all 12 combinations (True only for '/static/' and 'static/' with '/static/foo.css'; False everywhere else). No differences.\n- With the raw string injected (bypassing settings normalization): still SAME in all 16 combinations, including 'static/' + 'static/foo.css' \u2192 True/True and 'https://cdn.example.com/static/' + '/static/foo.css' \u2192 False/False. No differences for the requested values/paths.\n\nCases where they DO differ (outside the requested matrix):\n- bytes path: base raises `TypeError: startswith first arg must be bytes or a tuple of bytes, not str`; candidate returns True (b'/static/foo.css' with STATIC_URL '/static/').\n- STATIC_URL = None: base raises `TypeError: startswith first arg must be str or a tuple of str, not bytes` (base_url is ParseResultBytes of empty bytes); candidate returns False.\n- A path that literally starts with the full base_url string (e.g. 'https://cdn.example.com/static/foo.css' with that STATIC_URL) returns False in both, because the base's netloc guard and the candidate's full-string startswith both reject it.\n\nStatic serving through LiveServerThread on the candidate still works: with STATIC_ROOT containing foo.css and STATIC_URL '/static/', requests through a real LiveServerThread gave '/static/foo.css' \u2192 200 'body { color: red; }', '/static' \u2192 200 'FALLBACK-APP', '/other' \u2192 200 'FALLBACK-APP' (fall-through to the wrapped app), '/static/missing.css' \u2192 200 (falls through to the real WSGIHandler 404 page). The buggy repo produced byte-identical output for the same script.",
+   "unclear": null,
+   "evidence": [],
+   "new_evidence_ids": [],
+   "errors": [],
+   "seconds": 85.3
+  },
+  {
+   "request": "The candidate patch adds `connections.close_all()` inside `LiveServerThread.terminate()` (django/test/testcases.py), called from the main thread before `self.httpd.server_close()`. Determine whether this can cause a regression: e.g., does it close the main thread's test connection in a way that breaks `LiveServerTestCase._tearDownClassInternal`'s subsequent `conn.dec_thread_sharing()` loop, or breaks the test runner's later `destroy_test_db`/`teardown_databases`? Test with a file-based sqlite DB and with an in-memory sqlite DB. Report concrete evidence.",
+   "ended_by": "report",
+   "rounds": 15,
+   "report": {
+    "summary": "Code path: candidate `LiveServerThread.terminate()` (django/test/testcases.py:1541-1548) now does `self.httpd.shutdown()`, then `connections.close_all()`, then `self.httpd.server_close()`, then `self.join()`. It is called from `LiveServerTestCase._tearDownClassInternal` (testcases.py:1612-1621), which immediately afterwards runs `for conn in cls.server_thread.connections_override.values(): conn.dec_thread_sharing()`, then `super().tearDownClass()`; the runner later calls `teardown_databases` \u2192 `destroy_test_db` (django/test/utils.py:345-356, django/db/backends/base/creation.py:259-287).\n\nWhy the two feared breakages do not occur:\n- `dec_thread_sharing()` (django/db/backends/base/base.py:538-542) only decrements `_thread_sharing_count` under a lock; it never inspects `connection`, so closing the connection first cannot make it fail. `connections_override` is only populated for in-memory sqlite connections (testcases.py:1578-1585), and for those `DatabaseWrapper.close()` is a deliberate no-op (django/db/backends/sqlite3/base.py:269-276 `if not self.is_in_memory_db(): BaseDatabaseWrapper.close(self)`), so `close_all()` in terminate() does not even close them.\n- `destroy_test_db()` starts with `self.connection.close()` (creation.py:264), so an already-closed connection is fine; `BaseDatabaseWrapper.close()` also returns early when `self.connection is None` (base.py:291-292) and `validate_thread_sharing()` passes in the main thread (base.py:544-558, `_thread_ident` matches).\n\nRuntime evidence (real DiscoverRunner + real LiveServerTestCase, instrumented terminate/dec_thread_sharing/destroy_test_db):\n- File-based test DB (TEST NAME=/tmp/.../test_db.sqlite3): `[terminate] BEFORE: main conn open: False | sharing_count: 0 | allow_thread_sharing: False | in_memory: False` \u2192 `[terminate] AFTER: main conn open: False`; `[destroy_test_db] called, conn open before: False` \u2192 `[destroy_test_db] ok`; `result: failures=0`. (The main connection was already closed by `TransactionTestCase._post_teardown`, testcases.py:1040-1041.)\n- In-memory sqlite (TEST NAME=':memory:' \u2192 file:memorydb_default?mode=memory&cache=shared): `[terminate] BEFORE: main conn open: True | sharing_count: 1 | allow_thread_sharing: True | in_memory: True` \u2192 `[terminate] AFTER: main conn open: True | sharing_count: 1`; `[dec_thread_sharing] ok for alias 'default', count now 0`; `[destroy_test_db] called, conn open before: True` \u2192 `[destroy_test_db] ok`; `result: failures=0`.\n- Forced worst case (test class re-opens the main connection in tearDownClass so it is OPEN when terminate() runs): file mode `[terminate] BEFORE: main conn open: True | sharing_count: 0 | allow_thread_sharing: False` \u2192 `[terminate] AFTER: main conn open: False` (close_all() really closed it), `[destroy_test_db] ok`, `failures=0`; memory mode `BEFORE: main conn open: True | sharing_count: 1 | allow_thread_sharing: True` \u2192 `AFTER: main conn open: True` (in-memory close is a no-op), `[dec_thread_sharing] ok ... count now 0`, `[destroy_test_db] ok`, `failures=0`.\n- Baseline without the forced re-open (teardown_regression.py, file mode): `[terminate] BEFORE: main-thread connection open: True | thread_sharing_count: 1 | allow_thread_sharing: True` \u2192 `AFTER: ... True | thread_sharing_count: 1`, `[dec_thread_sharing] ok`, `[destroy_test_db] ok`, `failures=0`.\n\nNo failure, exception or non-zero failure count was observed in any of these runs; the only observable effect of the added `close_all()` is that a main-thread connection that was still open at terminate() time gets closed (file-based sqlite case), which `destroy_test_db()` would have closed anyway.",
+    "evidence_ids": [
+     "E18",
+     "E19",
+     "E20",
+     "E21",
+     "E22",
+     "E23",
+     "E24",
+     "E25",
+     "E26",
+     "E27"
+    ]
+   },
+   "summary": "Code path: candidate `LiveServerThread.terminate()` (django/test/testcases.py:1541-1548) now does `self.httpd.shutdown()`, then `connections.close_all()`, then `self.httpd.server_close()`, then `self.join()`. It is called from `LiveServerTestCase._tearDownClassInternal` (testcases.py:1612-1621), which immediately afterwards runs `for conn in cls.server_thread.connections_override.values(): conn.dec_thread_sharing()`, then `super().tearDownClass()`; the runner later calls `teardown_databases` \u2192 `destroy_test_db` (django/test/utils.py:345-356, django/db/backends/base/creation.py:259-287).\n\nWhy the two feared breakages do not occur:\n- `dec_thread_sharing()` (django/db/backends/base/base.py:538-542) only decrements `_thread_sharing_count` under a lock; it never inspects `connection`, so closing the connection first cannot make it fail. `connections_override` is only populated for in-memory sqlite connections (testcases.py:1578-1585), and for those `DatabaseWrapper.close()` is a deliberate no-op (django/db/backends/sqlite3/base.py:269-276 `if not self.is_in_memory_db(): BaseDatabaseWrapper.close(self)`), so `close_all()` in terminate() does not even close them.\n- `destroy_test_db()` starts with `self.connection.close()` (creation.py:264), so an already-closed connection is fine; `BaseDatabaseWrapper.close()` also returns early when `self.connection is None` (base.py:291-292) and `validate_thread_sharing()` passes in the main thread (base.py:544-558, `_thread_ident` matches).\n\nRuntime evidence (real DiscoverRunner + real LiveServerTestCase, instrumented terminate/dec_thread_sharing/destroy_test_db):\n- File-based test DB (TEST NAME=/tmp/.../test_db.sqlite3): `[terminate] BEFORE: main conn open: False | sharing_count: 0 | allow_thread_sharing: False | in_memory: False` \u2192 `[terminate] AFTER: main conn open: False`; `[destroy_test_db] called, conn open before: False` \u2192 `[destroy_test_db] ok`; `result: failures=0`. (The main connection was already closed by `TransactionTestCase._post_teardown`, testcases.py:1040-1041.)\n- In-memory sqlite (TEST NAME=':memory:' \u2192 file:memorydb_default?mode=memory&cache=shared): `[terminate] BEFORE: main conn open: True | sharing_count: 1 | allow_thread_sharing: True | in_memory: True` \u2192 `[terminate] AFTER: main conn open: True | sharing_count: 1`; `[dec_thread_sharing] ok for alias 'default', count now 0`; `[destroy_test_db] called, conn open before: True` \u2192 `[destroy_test_db] ok`; `result: failures=0`.\n- Forced worst case (test class re-opens the main connection in tearDownClass so it is OPEN when terminate() runs): file mode `[terminate] BEFORE: main conn open: True | sharing_count: 0 | allow_thread_sharing: False` \u2192 `[terminate] AFTER: main conn open: False` (close_all() really closed it), `[destroy_test_db] ok`, `failures=0`; memory mode `BEFORE: main conn open: True | sharing_count: 1 | allow_thread_sharing: True` \u2192 `AFTER: main conn open: True` (in-memory close is a no-op), `[dec_thread_sharing] ok ... count now 0`, `[destroy_test_db] ok`, `failures=0`.\n- Baseline without the forced re-open (teardown_regression.py, file mode): `[terminate] BEFORE: main-thread connection open: True | thread_sharing_count: 1 | allow_thread_sharing: True` \u2192 `AFTER: ... True | thread_sharing_count: 1`, `[dec_thread_sharing] ok`, `[destroy_test_db] ok`, `failures=0`.\n\nNo failure, exception or non-zero failure count was observed in any of these runs; the only observable effect of the added `close_all()` is that a main-thread connection that was still open at terminate() time gets closed (file-based sqlite case), which `destroy_test_db()` would have closed anyway.",
+   "unclear": null,
+   "evidence": [],
+   "new_evidence_ids": [],
+   "errors": [],
+   "seconds": 97.6
+  },
+  {
+   "request": "The T0 trace shows the real Django WSGI stack (FSFilesHandler.__call__ -> get_path_info -> WSGIHandler.__call__ -> WSGIRequest.__init__ with 'ValueError: invalid literal for int() with base 10: '''), and it prints 'BUG_REPRODUCED' on both buggy and candidate. Find the exact script that produces this T0 trace (it may differ from /tmp/repro/reproduce.py). Report: its full source, its DATABASES config (file-based or ':memory:'), and exactly what condition makes it print BUG_REPRODUCED. Then determine whether ANY correct fix (one that closes the request thread's DB connection) could make it print BUG_NOT_REPRODUCED, or whether the script is inherently insensitive (e.g. in-memory sqlite where DatabaseWrapper.close() is a no-op). Give concrete evidence.",
+   "ended_by": "report",
+   "rounds": 15,
+   "report": {
+    "summary": "There is only ONE reproduction script in this sandbox: /tmp/repro/reproduce.py (list_scripts lists exactly that; `os.listdir('/tmp/repro')` shows only `reproduce.py`, 2680 bytes). Its full source is E2. There is no second/alternate script: a byte-grep of /tmp, /testbed, /pkg, /root, /home for 'BUG_REPRODUCED' returns only /tmp/repro/reproduce.py (plus my own scratch scripts), and greps for 'FSFilesHandler' / 'get_path_info' / 'invalid literal for int' / 'LiveServerThread' find no other candidate script anywhere.\n\nThe only trace artifact on disk is /tmp/sdsl_trace/C8.jsonl, and it is exactly the trace of /tmp/repro/reproduce.py (20 events, matching the C8 trace header \"events: 20\"). Its full content (E29) contains NO FSFilesHandler.__call__, NO get_path_info, NO WSGIHandler.__call__, NO WSGIRequest.__init__ and NO ValueError \u2014 the events are only: DatabaseAwareThreadingMixIn.process_request -> process_request_thread -> ServerHandler.close -> ConnectionHandler.close_all -> sqlite3 DatabaseWrapper.close (returns at line 275), then LiveServerThread.terminate -> close_all (AttributeError '_thread._local' object has no attribute 'default', caught) -> LiveServerThread.run's close_all -> DatabaseAwareThreadingMixIn.server_close. So the trace described in the request (FSFilesHandler.__call__ -> get_path_info -> WSGIHandler.__call__ -> WSGIRequest.__init__ with \"ValueError: invalid literal for int() with base 10: ''\") is not produced by any script present in this sandbox; I could not locate a script that produces it.\n\nDATABASES config of the actual T0 script: sqlite3 with NAME ':memory:' (reproduce.py lines 20-25) \u2014 in-memory, not file-based.\n\nCondition that makes it print BUG_REPRODUCED: `still_open = request_conn.connection is not None` after polling up to 5 s (lines 77-82, 86-89), where request_conn is the connection object the request thread obtained via connections[DEFAULT_DB_ALIAS].ensure_connection().\n\nCould any correct fix make it print BUG_NOT_REPRODUCED? No \u2014 the script is inherently insensitive. With an in-memory sqlite DB, sqlite3 DatabaseWrapper.close() is a deliberate no-op (django/db/backends/sqlite3/base.py:269-276: `if not self.is_in_memory_db(): BaseDatabaseWrapper.close(self)`), so `connection` can never become None no matter how correctly connections are closed. Direct probe: after ensure_connection(), `connection after close_all: True` and `connection after explicit conn.close(): True` (E3). The trace confirms the no-op branch is taken: DatabaseWrapper.close returns at line 275 (E29). The candidate's fix really does run and really does call close_all() in the request thread (E4/E29), yet the script still prints BUG_REPRODUCED (E1), identical to the unpatched repo (E5). Control experiment with the same logic but a FILE-based sqlite DB: BUG_NOT_REPRODUCED on the patched tree (E6) and BUG_REPRODUCED on the buggy tree (E7) \u2014 i.e. only a file-based DB makes the check able to observe the fix.",
+    "evidence_ids": [
+     "E2",
+     "E1",
+     "E3",
+     "E4",
+     "E5",
+     "E6",
+     "E7",
+     "E8",
+     "E28",
+     "E29",
+     "E30",
+     "E31"
+    ]
+   },
+   "summary": "There is only ONE reproduction script in this sandbox: /tmp/repro/reproduce.py (list_scripts lists exactly that; `os.listdir('/tmp/repro')` shows only `reproduce.py`, 2680 bytes). Its full source is E2. There is no second/alternate script: a byte-grep of /tmp, /testbed, /pkg, /root, /home for 'BUG_REPRODUCED' returns only /tmp/repro/reproduce.py (plus my own scratch scripts), and greps for 'FSFilesHandler' / 'get_path_info' / 'invalid literal for int' / 'LiveServerThread' find no other candidate script anywhere.\n\nThe only trace artifact on disk is /tmp/sdsl_trace/C8.jsonl, and it is exactly the trace of /tmp/repro/reproduce.py (20 events, matching the C8 trace header \"events: 20\"). Its full content (E29) contains NO FSFilesHandler.__call__, NO get_path_info, NO WSGIHandler.__call__, NO WSGIRequest.__init__ and NO ValueError \u2014 the events are only: DatabaseAwareThreadingMixIn.process_request -> process_request_thread -> ServerHandler.close -> ConnectionHandler.close_all -> sqlite3 DatabaseWrapper.close (returns at line 275), then LiveServerThread.terminate -> close_all (AttributeError '_thread._local' object has no attribute 'default', caught) -> LiveServerThread.run's close_all -> DatabaseAwareThreadingMixIn.server_close. So the trace described in the request (FSFilesHandler.__call__ -> get_path_info -> WSGIHandler.__call__ -> WSGIRequest.__init__ with \"ValueError: invalid literal for int() with base 10: ''\") is not produced by any script present in this sandbox; I could not locate a script that produces it.\n\nDATABASES config of the actual T0 script: sqlite3 with NAME ':memory:' (reproduce.py lines 20-25) \u2014 in-memory, not file-based.\n\nCondition that makes it print BUG_REPRODUCED: `still_open = request_conn.connection is not None` after polling up to 5 s (lines 77-82, 86-89), where request_conn is the connection object the request thread obtained via connections[DEFAULT_DB_ALIAS].ensure_connection().\n\nCould any correct fix make it print BUG_NOT_REPRODUCED? No \u2014 the script is inherently insensitive. With an in-memory sqlite DB, sqlite3 DatabaseWrapper.close() is a deliberate no-op (django/db/backends/sqlite3/base.py:269-276: `if not self.is_in_memory_db(): BaseDatabaseWrapper.close(self)`), so `connection` can never become None no matter how correctly connections are closed. Direct probe: after ensure_connection(), `connection after close_all: True` and `connection after explicit conn.close(): True` (E3). The trace confirms the no-op branch is taken: DatabaseWrapper.close returns at line 275 (E29). The candidate's fix really does run and really does call close_all() in the request thread (E4/E29), yet the script still prints BUG_REPRODUCED (E1), identical to the unpatched repo (E5). Control experiment with the same logic but a FILE-based sqlite DB: BUG_NOT_REPRODUCED on the patched tree (E6) and BUG_REPRODUCED on the buggy tree (E7) \u2014 i.e. only a file-based DB makes the check able to observe the fix.",
+   "unclear": null,
+   "evidence": [
+    {
+     "id": "E1",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C3",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/repro/reproduce.py",
+      "timeout": 120
+     },
+     "content": "request body: b'ok'\nrequest thread opened a connection: True\nrequest thread connection still open after the request: True\nBUG_REPRODUCED",
+     "note": "Running the T0 script against /testbed (candidate patch applied) still prints BUG_REPRODUCED.",
+     "round": 13,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E2",
+     "kind": "tool_result",
+     "role": "specification",
+     "result_id": "C1",
+     "tool": "get_source",
+     "tool_args": {
+      "file": "/tmp/repro/reproduce.py",
+      "start": 1,
+      "end": 200
+     },
+     "content": "/tmp/repro/reproduce.py:1| \"\"\"Reproduce: LiveServerTestCase's ThreadedWSGIServer doesn't close the database\n/tmp/repro/reproduce.py:2| connections opened by its request-handling threads.\n/tmp/repro/reproduce.py:3| \n/tmp/repro/reproduce.py:4| The issue reports that at the end of a test run destroy_test_db() fails with\n/tmp/repro/reproduce.py:5| 'OperationalError: database \"test_myapp\" is being accessed by other users'\n/tmp/repro/reproduce.py:6| because the connections opened by the live server's request threads are never\n/tmp/repro/reproduce.py:7| closed.\n/tmp/repro/reproduce.py:8| \n/tmp/repro/reproduce.py:9| Here we start a real LiveServerThread (which uses ThreadedWSGIServer), make one\n/tmp/repro/reproduce.py:10| HTTP request whose view opens a database connection in the request thread, and\n/tmp/repro/reproduce.py:11| then check whether that connection was closed once the request finished.\n/tmp/repro/reproduce.py:12| \"\"\"\n/tmp/repro/reproduce.py:13| import time\n/tmp/repro/reproduce.py:14| import urllib.request\n/tmp/repro/reproduce.py:15| \n/tmp/repro/reproduce.py:16| from django.conf import settings\n/tmp/repro/reproduce.py:17| \n/tmp/repro/reproduce.py:18| settings.configure(\n/tmp/repro/reproduce.py:19|     DEBUG=True,\n/tmp/repro/reproduce.py:20|     DATABASES={\n/tmp/repro/reproduce.py:21|         'default': {\n/tmp/repro/reproduce.py:22|             'ENGINE': 'django.db.backends.sqlite3',\n/tmp/repro/reproduce.py:23|             'NAME': ':memory:',\n/tmp/repro/reproduce.py:24|         },\n/tmp/repro/reproduce.py:25|     },\n/tmp/repro/reproduce.py:26|     INSTALLED_APPS=[],\n/tmp/repro/reproduce.py:27|     MIDDLEWARE=[],\n/tmp/repro/reproduce.py:28|     ALLOWED_HOSTS=['*'],\n/tmp/repro/reproduce.py:29|     USE_TZ=False,\n/tmp/repro/reproduce.py:30| )\n/tmp/repro/reproduce.py:31| \n/tmp/repro/reproduce.py:32| import django  # noqa: E402\n/tmp/repro/reproduce.py:33| \n/tmp/repro/reproduce.py:34| django.setup()\n/tmp/repro/reproduce.py:35| \n/tmp/repro/reproduce.py:36| from django.db import DEFAULT_DB_ALIAS, connections  # noqa: E402\n/tmp/repro/reproduce.py:37| from django.test.testcases import LiveServerThread  # noqa: E402\n/tmp/repro/reproduce.py:38| \n/tmp/repro/reproduce.py:39| # Database connections used by the request-handling threads of the live server.\n/tmp/repro/reproduce.py:40| recorded = []\n/tmp/repro/reproduce.py:41| \n/tmp/repro/reproduce.py:42| \n/tmp/repro/reproduce.py:43| def app(environ, start_response):\n/tmp/repro/reproduce.py:44|     conn = connections[DEFAULT_DB_ALIAS]\n/tmp/repro/reproduce.py:45|     conn.ensure_connection()\n/tmp/repro/reproduce.py:46|     recorded.append(conn)\n/tmp/repro/reproduce.py:47|     start_response('200 OK', [('Content-Type', 'text/plain')])\n/tmp/repro/reproduce.py:48|     return [b'ok']\n/tmp/repro/reproduce.py:49| \n/tmp/repro/reproduce.py:50| \n/tmp/repro/reproduce.py:51| def static_handler(inner_app):\n/tmp/repro/reproduce.py:52|     # Ignore the real WSGIHandler; serve a tiny app that touches the database.\n/tmp/repro/reproduce.py:53|     return app\n/tmp/repro/reproduce.py:54| \n/tmp/repro/reproduce.py:55| \n/tmp/repro/reproduce.py:56| def main():\n/tmp/repro/reproduce.py:57|     thread = LiveServerThread('localhost', static_handler, port=0)\n/tmp/repro/reproduce.py:58|     thread.daemon = True\n/tmp/repro/reproduce.py:59|     thread.start()\n/tmp/repro/reproduce.py:60|     thread.is_ready.wait()\n/tmp/repro/reproduce.py:61|     if thread.error:\n/tmp/repro/reproduce.py:62|         raise thread.error\n/tmp/repro/reproduce.py:63| \n/tmp/repro/reproduce.py:64|     url = 'http://localhost:%d/' % thread.port\n/tmp/repro/reproduce.py:65|     with urllib.request.urlopen(url, timeout=10) as response:\n/tmp/repro/reproduce.py:66|         body = response.read()\n/tmp/repro/reproduce.py:67|     print('request body: %r' % body)\n/tmp/repro/reproduce.py:68| \n/tmp/repro/reproduce.py:69|     if not recorded:\n/tmp/repro/reproduce.py:70|         raise AssertionError('the request thread never touched the database')\n/tmp/repro/reproduce.py:71|     request_conn = recorded[0]\n/tmp/repro/reproduce.py:72|     print('request thread opened a connection: %s'\n/tmp/repro/reproduce.py:73|           % (request_conn.connection is not None))\n/tmp/repro/reproduce.py:74| \n/tmp/repro/reproduce.py:75|     # Give the request thread time to finish (and, when fixed, to close the\n/tmp/repro/reproduce.py:76|     # database connections it opened).\n/tmp/repro/reproduce.py:77|     deadline = time.time() + 5\n/tmp/repro/reproduce.py:78|     while time.time() < deadline and request_conn.connection is not None:\n/tmp/repro/reproduce.py:79|         time.sleep(0.05)\n/tmp/repro/reproduce.py:80| \n/tmp/repro/reproduce.py:81|     still_open = request_conn.connection is not None\n/tmp/repro/reproduce.py:82|     print('request thread connection still open after the request: %s' % still_open)\n/tmp/repro/reproduce.py:83| \n/tmp/repro/reproduce.py:84|     thread.terminate()\n/tmp/repro/reproduce.py:85| \n/tmp/repro/reproduce.py:86|     if still_open:\n/tmp/repro/reproduce.py:87|         print('BUG_REPRODUCED')\n/tmp/repro/reproduce.py:88|     else:\n/tmp/repro/reproduce.py:89|         print('BUG_NOT_REPRODUCED')\n/tmp/repro/reproduce.py:90| \n/tmp/repro/reproduce.py:91| \n/tmp/repro/reproduce.py:92| main()",
+     "note": "Full source of the T0 reproduction script /tmp/repro/reproduce.py (the only script listed by list_scripts).",
+     "round": 13
+    },
+    {
+     "id": "E3",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C15",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/probe_sqlite_close.py",
+      "timeout": 120
+     },
+     "content": "is_in_memory_db: True\nconnection before close_all: True\nconnection after close_all: True\nconnection after explicit conn.close(): True",
+     "note": "With the script's in-memory sqlite DB, DatabaseWrapper.close() is a no-op (sqlite3/base.py:275 `if not self.is_in_memory_db()`), so `connection` stays non-None even after connections.close_all() and an explicit conn.close().",
+     "round": 13,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E4",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C8",
+     "tool": "trace_execution",
+     "tool_args": {
+      "mode": "function",
+      "script": "/tmp/repro/reproduce.py",
+      "functions": [
+       "process_request_thread",
+       "process_request",
+       "close_all",
+       "close",
+       "app",
+       "terminate",
+       "server_close"
+      ],
+      "timeout": 120
+     },
+     "content": "  call django/core/servers/threadedwsgi.py::DatabaseAwareThreadingMixIn.process_request_thread (self=<ThreadedWSGIServer at 0x2ae0b9880640>, request=<socket at 0x2ae0b988f580>, client_address=('127.0.0.1', 17471)) <- None\n    call django/core/servers/basehttp.py::ServerHandler.close (self=<ServerHandler at 0x2ae0b9880fa0>) <- django/core/servers/basehttp.py::WSGIRequestHandler.handle_one_request:194\n    call django/db/utils.py::ConnectionHandler.close_all (self=<ConnectionHandler at 0x2ae0b8ba1160>) <- django/core/servers/threadedwsgi.py::DatabaseAwareThreadingMixIn.process_request_thread:21\n      call django/db/backends/sqlite3/base.py::DatabaseWrapper.close (self=<DatabaseWrapper at 0x2ae0b9880dc0>) <- django/utils/asyncio.py::inner:26",
+     "note": "Trace of the T0 script on the patched /testbed: the patch's process_request_thread DOES run and DOES call connections.close_all() -> DatabaseWrapper.close() in the request thread, yet the script still reports the connection open.",
+     "round": 13,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E5",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C14",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/repro_buggy.py",
+      "timeout": 120
+     },
+     "content": "request body: b'ok'\nrequest thread opened a connection: True\nrequest thread connection still open after the request: True\nBUG_REPRODUCED",
+     "note": "Same T0 script run against the unpatched /tmp/sdsl_work/buggy_repo (sys.path insert) also prints BUG_REPRODUCED \u2014 identical output to the patched run.",
+     "round": 13,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E6",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C17",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/repro_filebased.py",
+      "timeout": 120
+     },
+     "content": "request body: b'ok'\nrequest thread opened a connection: False\nrequest thread connection still open after the request: False\nBUG_NOT_REPRODUCED",
+     "note": "Control experiment: the same script logic with a FILE-based sqlite DB on the patched /testbed prints BUG_NOT_REPRODUCED (the patch's close_all() does close the connection), showing the in-memory DB is what makes the T0 script insensitive to the fix.",
+     "round": 13,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E7",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C19",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/repro_filebased_buggy.py",
+      "timeout": 120
+     },
+     "content": "request body: b'ok'\nrequest thread opened a connection: True\nrequest thread connection still open after the request: True\nBUG_REPRODUCED",
+     "note": "Control experiment on the unpatched buggy repo with a FILE-based sqlite DB: BUG_REPRODUCED, i.e. the file-based variant does discriminate between buggy and patched code.",
+     "round": 13,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E8",
+     "kind": "code",
+     "role": "diagnostic",
+     "file": "django/db/backends/sqlite3/base.py",
+     "start_line": 269,
+     "end_line": 276,
+     "content": "    @async_unsafe\n    def close(self):\n        self.validate_thread_sharing()\n        # If database is in memory, closing the connection destroys the\n        # database. To prevent accidental data loss, ignore close requests on\n        # an in-memory db.\n        if not self.is_in_memory_db():\n            BaseDatabaseWrapper.close(self)",
+     "note": "sqlite3 DatabaseWrapper.close() ignores close requests for in-memory databases, which is why the T0 script's `connection is not None` check can never become False.",
+     "round": 13
+    }
+   ],
+   "new_evidence_ids": [],
+   "errors": [],
+   "seconds": 45.4
+  },
+  {
+   "request": "Check the candidate patch for semantic regressions in areas the test suite does not cover. Specifically: (1) Does the candidate's `get_path_info` change (django/core/handlers/wsgi.py) alter behavior for any input compared to the buggy version? Test with non-ASCII PATH_INFO, percent-encoded paths, and a str PATH_INFO. (2) Does the candidate's `_StaticFilesHandler._should_handle` override change static-file serving behavior for STATIC_URL values containing a host or a query string, or for MEDIA_URL handling? (3) Does the candidate's `DatabaseAwareThreadingMixIn.process_request_thread` closing connections break a request whose response is a StreamingHttpResponse that queries the DB lazily during iteration, or a request that uses the DB in a signal handler after the response? Report concrete evidence with real code runs.",
+   "ended_by": "report",
+   "rounds": 15,
+   "report": {
+    "summary": "(1) get_path_info (django/core/handlers/wsgi.py:152-157 candidate vs /tmp/sdsl_work/buggy_repo/django/core/handlers/wsgi.py:152-156): outputs are IDENTICAL for every input tested \u2014 ascii '/foo/bar', latin-1 str '/f\\xf3o' \u2192 '/f%F3o', mojibake '/f\\xc3\\xb3o' \u2192 '/f\u00f3o', '/foo%20bar', '/%E4%B8%AD%E6%96%87', '/%FF', '', missing key \u2192 '/', non-latin1 str \u2192 UnicodeEncodeError (raised by get_bytes_from_wsgi, not the new branch), bytes value \u2192 AttributeError. Same for WSGIRequest.path/path_info. The added `if isinstance(path_info, str): path_info = path_info.encode('iso-8859-1')` branch is dead code: get_bytes_from_wsgi always returns bytes (django/core/handlers/wsgi.py:191-201, `return value.encode('iso-8859-1')`), verified for all inputs. `.decode('utf-8')` equals the old `.decode()` (utf-8 default). No behavioral change found.\n\n(2) _StaticFilesHandler._should_handle override DOES change behavior in two situations:\n- STATIC_URL containing a query string, e.g. '/static/?v=1': base returns True for '/static/foo.css' and '/static/foo.css?v=1' (it compares against base_url[2] = '/static/'), candidate returns False (it compares against the raw string '/static/?v=1'). End-to-end through a real LiveServerThread with STATIC_ROOT containing foo.css: candidate serves 'FALLBACK-APP' for '/static/foo.css' and '/static/foo.css?v=1', while the buggy repo serves the actual file 'body { color: red; }' \u2014 a real static-serving regression.\n- A request path that literally starts with the full STATIC_URL string: with STATIC_URL='https://cdn.example.com/static/', path 'https://cdn.example.com/static/foo.css' \u2192 base False, candidate True; with '//cdn.example.com/static/', path '//cdn.example.com/static/foo.css' \u2192 base False, candidate True (the base's `not self.base_url[1]` netloc guard is dropped). For normal paths ('/static/foo.css', '/static', '/other') both return the same values for all four requested STATIC_URL values.\n- MEDIA_URL handling is unaffected: _MediaFilesHandler has no override and still uses the base FSFilesHandler._should_handle; results identical between candidate and buggy for '/media/', 'media/', host-based MEDIA_URLs and '/media/?v=1' (bytes path raises TypeError in both).\n\n(3) DatabaseAwareThreadingMixIn.process_request_thread's close_all() did NOT break either scenario: with a file-based sqlite test DB and a real LiveServerThread + real WSGIHandler, a StreamingHttpResponse whose generator queries the DB lazily during iteration returned 'chunk0=(1,)\\nchunk1=(1,)\\nchunk2=(1,)\\n' and a plain DB view returned 'plain=(2,)' on the candidate \u2014 byte-identical to the buggy repo. A request_finished signal handler that queries the DB after the response also succeeded on both ('[('request_finished', (42,)), ('request_finished', (42,))]'). The trace shows process_request_thread's close_all() runs only after the response has been fully produced/sent (the generator and signal handler execute inside the request thread before the finally block).",
+    "evidence_ids": [
+     "E32",
+     "E33",
+     "E34",
+     "E35",
+     "E36",
+     "E37",
+     "E38",
+     "E39",
+     "E40",
+     "E41",
+     "E42",
+     "E43"
+    ]
+   },
+   "summary": "(1) get_path_info (django/core/handlers/wsgi.py:152-157 candidate vs /tmp/sdsl_work/buggy_repo/django/core/handlers/wsgi.py:152-156): outputs are IDENTICAL for every input tested \u2014 ascii '/foo/bar', latin-1 str '/f\\xf3o' \u2192 '/f%F3o', mojibake '/f\\xc3\\xb3o' \u2192 '/f\u00f3o', '/foo%20bar', '/%E4%B8%AD%E6%96%87', '/%FF', '', missing key \u2192 '/', non-latin1 str \u2192 UnicodeEncodeError (raised by get_bytes_from_wsgi, not the new branch), bytes value \u2192 AttributeError. Same for WSGIRequest.path/path_info. The added `if isinstance(path_info, str): path_info = path_info.encode('iso-8859-1')` branch is dead code: get_bytes_from_wsgi always returns bytes (django/core/handlers/wsgi.py:191-201, `return value.encode('iso-8859-1')`), verified for all inputs. `.decode('utf-8')` equals the old `.decode()` (utf-8 default). No behavioral change found.\n\n(2) _StaticFilesHandler._should_handle override DOES change behavior in two situations:\n- STATIC_URL containing a query string, e.g. '/static/?v=1': base returns True for '/static/foo.css' and '/static/foo.css?v=1' (it compares against base_url[2] = '/static/'), candidate returns False (it compares against the raw string '/static/?v=1'). End-to-end through a real LiveServerThread with STATIC_ROOT containing foo.css: candidate serves 'FALLBACK-APP' for '/static/foo.css' and '/static/foo.css?v=1', while the buggy repo serves the actual file 'body { color: red; }' \u2014 a real static-serving regression.\n- A request path that literally starts with the full STATIC_URL string: with STATIC_URL='https://cdn.example.com/static/', path 'https://cdn.example.com/static/foo.css' \u2192 base False, candidate True; with '//cdn.example.com/static/', path '//cdn.example.com/static/foo.css' \u2192 base False, candidate True (the base's `not self.base_url[1]` netloc guard is dropped). For normal paths ('/static/foo.css', '/static', '/other') both return the same values for all four requested STATIC_URL values.\n- MEDIA_URL handling is unaffected: _MediaFilesHandler has no override and still uses the base FSFilesHandler._should_handle; results identical between candidate and buggy for '/media/', 'media/', host-based MEDIA_URLs and '/media/?v=1' (bytes path raises TypeError in both).\n\n(3) DatabaseAwareThreadingMixIn.process_request_thread's close_all() did NOT break either scenario: with a file-based sqlite test DB and a real LiveServerThread + real WSGIHandler, a StreamingHttpResponse whose generator queries the DB lazily during iteration returned 'chunk0=(1,)\\nchunk1=(1,)\\nchunk2=(1,)\\n' and a plain DB view returned 'plain=(2,)' on the candidate \u2014 byte-identical to the buggy repo. A request_finished signal handler that queries the DB after the response also succeeded on both ('[('request_finished', (42,)), ('request_finished', (42,))]'). The trace shows process_request_thread's close_all() runs only after the response has been fully produced/sent (the generator and signal handler execute inside the request thread before the finally block).",
+   "unclear": null,
+   "evidence": [],
+   "new_evidence_ids": [],
+   "errors": [],
+   "seconds": 79.6
+  }
+ ],
+ "investigator_notes": {
+  "index_build": "indexed 7074 classes, 24522 functions; 1 files not parsed",
+  "index_build_patched": "indexed 7076 classes, 24527 functions; 1 files not parsed",
+  "benzi": "off: disabled or no local copy at /Users/aratrikabhattacharya/Documents/Rutgers/SnR/SDSL/work/django__django-14011/candidate"
+ },
+ "errors": [
+  "'deepseek/deepseek-v4.1-flash-1017': finish_reason='length', no usable answer; saved to failed/",
+  "'deepseek/deepseek-v4.1-flash-1017': finish_reason='length', no usable answer; saved to failed/"
+ ],
+ "prompt_version": "desa-reviewer-v3",
+ "prompt_sha256": "a0938a787b59757be4ed81ec6559d3ba9fb9ae5bc66d4b28ccbe6bd2e74c4452",
+ "phase2_run": "20261213-215151",
+ "models": {
+  "reviewer": "deepseek/deepseek-v4.1-flash-1017",
+  "investigator": "deepseek/deepseek-v4.1-flash-1017"
+ },
+ "seconds": 1242.3,
+ "llm_totals": {
+  "calls": 97,
+  "cached_calls": 0,
+  "prompt_tokens": 4556447,
+  "completion_tokens": 305628,
+  "reasoning_tokens": 290740,
+  "cost_usd": 0.07774105099999998,
+  "failures": 2,
+  "retries": 0,
+  "seconds_waiting": 0.0,
+  "provider_mismatches": 0,
+  "loops_aborted": 0,
+  "loop_seconds": 0.0,
+  "served_providers": {
+   "Relace": 96,
+   "StepFun": 1
+  },
+  "by_role": {
+   "desa_reviewer": {
+    "calls": 14,
+    "cached_calls": 0,
+    "prompt_tokens": 460675,
+    "completion_tokens": 233941,
+    "cost_usd": 0.030032419999999997
+   },
+   "desa_investigator": {
+    "calls": 83,
+    "cached_calls": 0,
+    "prompt_tokens": 4095772,
+    "completion_tokens": 71687,
+    "cost_usd": 0.047708630999999994
+   }
+  }
+ },
+ "gold_free": true
+}

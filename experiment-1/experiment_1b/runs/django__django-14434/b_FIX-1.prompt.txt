@@ -1,0 +1,38 @@
+[system]
+You check whether a code patch does what a software issue asks. Answer every question with exactly one word: Yes or No.
+
+[user]
+ISSUE
+Statement created by _create_unique_sql makes references_column always false
+Description
+	
+This is due to an instance of Table is passed as an argument to Columns when a string is expected.
+
+WHAT THE PATCH DOES
+(A description of the patch, written from its code and the code around it.)
+This patch makes a single, targeted edit to `django.db.backends.base.schema.BaseDatabaseSchemaEditor._index_columns` (evidence DEF-09efdc63b4, DEF-cc406f6d87). Before the patch, the method passed its `table` argument straight through to the `Columns` DDL-reference constructor:
+
+    return Columns(table, columns, self.quote_name, col_suffixes=col_suffixes)
+
+After the patch, it first normalizes that argument (unified_diff in source_changes):
+
+    # If table is a Table instance, use its table name
+    table_name = table.table if isinstance(table, Table) else table
+    return Columns(table_name, columns, self.quote_name, col_suffixes=col_suffixes)
+
+The behavioral rule the patch establishes is: `_index_columns` must always hand `django.db.backends.ddl_references.Columns.__init__` a plain table-name string, even when a caller supplies a `django.db.backends.ddl_references.Table` wrapper object. The rule is conditional: it applies only when `isinstance(table, Table)` is true (new branch fact BR-18fc582918); otherwise the value is passed through unchanged, so string callers see no difference.
+
+Why this matters is visible in the linked, unchanged callers. `BaseDatabaseSchemaEditor._create_index_sql` calls `self._index_columns(table, columns, col_suffixes, opclasses)` with `table = model._meta.db_table`, a string (linked_code caller body; PS-c2033d3214 shows the `db_table` attribute flowing in). But `BaseDatabaseSchemaEditor._create_unique_sql` builds `table = Table(model._meta.db_table, self.quote_name)` and passes that *object* into `self._index_columns(table, columns, col_suffixes=(), opclasses=opclasses)` (linked_code caller body; PS-4b3dc2f7db records the `Call:Table` origin at line 1225). So before the patch, the unique-constraint path constructed `Columns` with a `Table` instance where a string was expected. The downstream `Columns.__init__` (linked_code callee) forwards the value to `super().__init__(table, columns)`, and the shown `TableColumns.__init__` stores it as `self.table`. The patch therefore intervenes exactly at the boundary between schema-editor SQL generation and the DDL-reference bookkeeping objects, unwrapping `Table.table` (new read fact RD-c17cb9667b; `Table.__init__` and `Table.rename_table_references` are the attr_writers of `.table`) so that `Columns` receives the same kind of value from both callers.
+
+The concrete failure mode being corrected is a reasonable inference rather than demonstrated behavior: the packet does not show the `Columns`/`TableColumns` comparison or rendering methods, so I cannot prove from the evidence that a `Table` instance in `self.table` broke reference tracking (e.g. `references_table`/`rename_table_references` string comparisons) or SQL rendering. What is demonstrated is the type inconsistency itself: one caller passes a string, the other passes a `Table` object, and the patch removes that inconsistency. The comment added by the patch (DOC-a2152b9437, "If table is a Table instance, use its table name") accurately describes the code; there is no conflict between comment and implementation.
+
+Reach of the edit: the changed method is called by `_create_index_sql` and `_create_unique_sql` in the base editor, and by the PostgreSQL override `django.db.backends.postgresql.schema.DatabaseSchemaEditor._index_columns`, which delegates to `super()._index_columns` when no opclasses are given (CL-b1e49d6444, CL-a2d0a31840, CL-a0f7427674). Statically reachable upstream code includes `_alter_field`, `alter_field`, `alter_unique_together`, `alter_index_together`, `_unique_sql`, `_field_indexes_sql`, `_model_indexes_sql`, `table_sql`, `create_model`, `add_field`, the MySQL `_delete_composed_index`, the PostgreSQL `_create_index_sql`/`_create_like_index_sql`/`_field_indexes_sql`/`_alter_field`, and the PostGIS `_create_index_sql` (affected_symbols, SR-* facts). These are unchanged code that may be influenced, not changes made by the patch. The signature of `_index_columns` is unchanged (params `self,table,columns,col_suffixes,opclasses` in both DEF facts), so no caller needed updating; the `Table` name was already available in the module (no file-level changes, and `_create_index_sql` already constructs `Table(...)`).
+
+Limits and uncertainties: no tests or reproduction scripts were added or changed (changed_artifacts is empty), so nothing in the packet shows the corrected behavior being exercised; the patch's effect on any specific migration or rename scenario is inferred, not observed. The analyzer's known blind spots note that dynamic dispatch and deeper callers were not examined, and the exact pre-patch misbehavior of `Columns` when given a `Table` instance is not directly shown in any linked body. Within what the evidence does show, the patch's intent is clear and narrowly scoped: normalize the `table` argument of `_index_columns` to a string table name before building the `Columns` reference object, so that all callers — in particular `_create_unique_sql`, which passes a `Table` instance — produce consistently-typed column DDL references.
+
+REQUIREMENT
+- FIX-1 (must change): The references_column check on the statement produced by _create_unique_sql returns true when called with the constraint's table and one of its columns, instead of always returning false.
+
+QUESTION
+Does this patch satisfy this requirement?
+Answer with exactly one word, Yes or No.

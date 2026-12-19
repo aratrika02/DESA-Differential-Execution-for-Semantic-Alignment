@@ -1,0 +1,48 @@
+{
+  "instance_id": "django__django-14011",
+  "report": {
+    "observed": "WHAT THE CODE LOOKS LIKE (unpatched base commit)\n- django/core/servers/basehttp.py:80-82: `class ThreadedWSGIServer(socketserver.ThreadingMixIn, WSGIServer)` has a body of exactly one statement, `daemon_threads = True`. It overrides nothing from ThreadingMixIn (no process_request_thread / process_request / close_request / server_close), so no code runs in the per-request thread to close that thread's database connections (E1).\n- django/test/testcases.py:1479 `server_class = ThreadedWSGIServer`; 1516-1521 `_create_server()` instantiates it with `allow_reuse_address=False`; 1490-1514 `run()` has the only cleanup, `finally: connections.close_all()`, which executes in the *server* thread (the one running serve_forever), not in the request threads; 1523-1528 `terminate()` only does httpd.shutdown()/server_close() and join() (E2).\n- django/test/testcases.py:1555-1605: LiveServerTestCase.setUpClass/_create_server_thread/_tearDownClassInternal/tearDownClass \u2014 teardown only terminates the server thread and decrements thread sharing on in-memory-sqlite overrides, then calls super().tearDownClass() which destroys the test DB. Nothing closes request-thread connections (E15).\n- django/db/__init__.py:34-42: `close_old_connections()` (close_if_unusable_or_obsolete) is connected to request_started/request_finished; django/http/response.py:281-292 shows HttpResponseBase.close() sends request_finished (E8, and C33).\n- django/core/servers/basehttp.py:101-118: ServerHandler.cleanup_headers keeps keep-alive only when `isinstance(self.request_handler.server, socketserver.ThreadingMixIn)` (E9).\n- django/core/servers/basehttp.py:199-215: module-level run() builds a ThreadingMixIn server and sets daemon_threads=True with a comment about not waiting for thread termination (E5).\n\nWHAT HAPPENS AT RUNTIME\n- Running the supplied /tmp/repro/reproduce.py (in-memory SQLite) prints \"request thread connection still open after the request: True\" / BUG_REPRODUCED (E14, E3).\n- A stronger probe I wrote (/tmp/sdsl_work/probe_threads2.py) used a FILE-backed SQLite DB (so close() really closes) and the real LiveServerThread, comparing the default ThreadedWSGIServer with the issue reporter's NonThreadedLiveServerThread (WSGIServer). Results (E10): threaded \u2014 request served in a separate thread (Thread-2, ident != server thread), connection still open after the request AND still open after terminate(); non-threaded \u2014 request served in the server thread itself, connection still open after the request but closed after terminate(). This exactly matches the reporter's claim that switching to WSGIServer made the error disappear, and shows the leak survives LiveServerThread.terminate()/tearDownClass, i.e. it is still open when destroy_test_db() runs.\n- Running the repo's own suite `tests/runtests.py servers.test_liveserverthread` passes: test_server_class ok, test_closes_connections SKIPPED (\"the sqlite backend's close() method is a no-op when using an in-memory database\") (E13). So the existing suite does not cover request-thread connections.\n\nSPECIFICATION MATERIAL FOUND\n- tests/servers/test_liveserverthread.py:1-47: test_closes_connections asserts a connection passed via connections_override is closed after the thread runs/terminates (the established \"LiveServerThread closes DB connections\" contract); test_server_class asserts the pluggable server_class is used (E4).\n- django/db/backends/sqlite3/features.py:81-88: the in-memory-sqlite skip of test_closes_connections, documenting that close() is a no-op there (E7).\n- docs/topics/testing/tools.txt:917-970: LiveServerTestCase \"launches a live Django server in the background on setup, and shuts it down on teardown\" (E6).\n- tests/servers/tests.py:92-98: LiveServerSingleThread/SingleThreadLiveServerTestCase \u2014 the reporter's workaround already exists as a supported extension point (E11).\n- tests/servers/tests.py:306-319: LiveServerThreadedTests docstring \"If LiveServerTestCase isn't threaded, these tests will hang\" \u2014 threading must be kept (E12).\n- basehttp.py:101-118 (E9) constrains any fix: the server must stay a ThreadingMixIn subclass or keep-alive is downgraded.",
+    "hypotheses": [
+      {
+        "statement": "The defect is that ThreadedWSGIServer (used by LiveServerThread) never closes the database connections opened by its per-request threads; LiveServerThread.run()'s `finally: connections.close_all()` runs in the server thread and therefore cannot close them, so they remain open through tearDownClass and destroy_test_db() fails with 'database ... is being accessed by other users'.",
+        "supporting": [
+          "E1",
+          "E2",
+          "E10",
+          "E14",
+          "E15"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The leak is not merely a shutdown race: with a file-backed DB the request-thread connection is still open even after LiveServerThread.terminate() has returned, so it is deterministic given a request that opens a connection, and the reported ~50% flakiness comes from whether a request thread happened to open a connection before teardown.",
+        "supporting": [
+          "E10",
+          "E2"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "A correct fix must keep the server threaded (ThreadingMixIn) \u2014 making it single-threaded would break LiveServerThreadedTests (sub-requests back into the live server) and would downgrade keep-alive in ServerHandler.cleanup_headers \u2014 while ensuring each request thread's connections are closed when that thread finishes.",
+        "supporting": [
+          "E12",
+          "E9",
+          "E11"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The existing test suite cannot catch this bug: the only test asserting connection closure (test_closes_connections) is skipped on in-memory SQLite and only covers connections_override, not connections opened inside request threads.",
+        "supporting": [
+          "E13",
+          "E4",
+          "E7"
+        ],
+        "contradicting": []
+      }
+    ],
+    "unclear": "I did not run the full servers test suite (tests/servers/tests.py) or a real LiveServerTestCase against a file-backed DB, so I have no direct observation of the actual OperationalError from destroy_test_db(); the link from \"connection still open after terminate()\" to that error is inferred from the issue text plus E10/E15. I also did not verify whether request_finished/close_old_connections fires inside the request thread for a real WSGIHandler request (my probe app bypassed the real handler), so it is unclear whether the per-request signal path already closes connections in some configurations and the leak only affects threads that outlive the response (keep-alive) or error paths. Finally, I did not inspect django/test/selenium.py's teardown beyond the search snippet, nor confirm how the fix should interact with daemon_threads=True and server_close().",
+    "inconclusive": false
+  },
+  "note": "agent's own conclusions; not for the spec writer"
+}

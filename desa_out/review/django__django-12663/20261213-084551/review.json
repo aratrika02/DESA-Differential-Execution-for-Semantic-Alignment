@@ -1,0 +1,513 @@
+{
+ "instance_id": "django__django-12663",
+ "verdict": {
+  "label": "drift",
+  "confidence": 0.88,
+  "reasoning": "The candidate fixes the reported TypeError by adding a global rule to the base Field.get_prep_value: any value with a `_meta` attribute (i.e. any model instance) is replaced by `value.pk`, plus a duck-typed `_wrapped` unwrap that runs before the existing Promise cast. The pk rule is not incidental \u2014 it is the load-bearing mechanism that makes the issue's scenario pass (T2 events #118045\u2013#118051: the lazy User is unwrapped to a User instance, then converted to pk 1, which is what the AutoField output field needs).\n\nThat rule encodes an incorrect generalization about the program's behavior. The issue's annotation output field happens to be the User pk, so resolving the lazy wrapper and letting the field's own conversion apply is sufficient; the candidate instead asserts that a model instance reaching get_prep_value always means \"use the pk\". This contradicts the preexisting contract that non-relational fields convert a model instance via str()/to_python, and it produces observable semantic regressions on paths the suite does not cover: `User.objects.filter(username=user)` flips from 1 row (buggy: `WHERE username = testuser`) to 0 rows (candidate: `WHERE username = 1`), the same for `__in` and the lazy variant; saving a model instance into a CharField now persists '1' instead of 'testuser'/'Tag object (1)'; and `filter(label=t1)` can match a row purely because the pk string equals the label. Django's own tests that pass on the buggy version now fail on the candidate (FloatField must raise TypeError for a model instance; multi-column ForeignObject lookups must use the to_fields values, not the pk). These are wrong results and broken invariants caused by the candidate's behavioral rule, not by a mechanical defect, so this is a semantic conflict rather than mere implementation incorrectness. The secondary `_wrapped`-before-Promise reordering is an additional rule hazard (a Promise whose result class has `_wrapped` returns a bound-method repr instead of the cast value), though not reachable via standard translation objects.",
+  "evidence": [
+   "candidate source django/db/models/fields/__init__.py::Field.get_prep_value (E5): adds `if hasattr(value, '_wrapped'): ... str(value) ... value = value._wrapped` before the Promise cast, and `if hasattr(value, '_meta'): value = value.pk`",
+   "T2 candidate events #118045-#118051: lazy User unwrapped to User instance, then Model._get_pk_val -> 1, returned by Field.get_prep_value; this pk substitution is what makes the issue's nested-subquery filter compile",
+   "I3/E10 vs E11: `User.objects.filter(username=user)` -> candidate `WHERE \"auth_user\".\"username\" = 1` COUNT 0; buggy `= testuser` COUNT 1. Same flip for `username__in=[user]` and `username=SimpleLazyObject(...)`",
+   "I3/E12 vs E13: saving a model instance into a CharField stores '1' on candidate vs 'testuser'/'Tag object (1)' on buggy",
+   "I3/E14 vs E15: with t1.pk=1 and t1.label='1', `filter(label=t1)` returns COUNT 1 on candidate (pk string equals label) vs COUNT 0 on buggy \u2014 a false-positive match created by the pk rule",
+   "I4: candidate breaks Django tests that buggy passes \u2014 model_fields.test_floatfield.TestFloatField.test_float_validates_object (ERROR), foreign_object.tests.MultiColumnFKTests.test_forward_in_lookup_filters_correctly (FAIL), test_reverse_query_returns_correct_result (ERROR)",
+   "I2/E7 vs E8: the `_wrapped` branch runs before the Promise cast, so a Promise whose result class has `_wrapped` returns a bound-method repr on candidate vs the cast value on buggy",
+   "I1: for ForeignKey with to_field, get_normalized_value resolves the instance to the to_field attname before get_prep_value, so the pk rule is invisible there \u2014 confirming the rule is a broad base-class substitution rather than a targeted fix of the lazy-resolution point"
+  ]
+ },
+ "ended_by": "verdict",
+ "turns": 14,
+ "investigations": [
+  {
+   "request": "In the candidate version, django/db/models/fields/__init__.py::Field.get_prep_value now (a) unwraps any object with a `_wrapped` attribute (forcing str(value) first), and (b) converts any object with `_meta` (i.e. a model instance) to `value.pk`.\n\nPlease check, on BOTH the buggy and the candidate version, the following scenario and report the resulting SQL and/or query results:\n\nModels: class Author(models.Model): name = models.CharField(max_length=50, unique=True); class Book(models.Model): author = models.ForeignKey(Author, to_field='name', on_delete=models.CASCADE)\n\n1. Create Author(name='alice') and Book(author=alice).\n2. Query Book.objects.filter(author=SimpleLazyObject(lambda: alice)) \u2014 print the SQL and the result count on buggy and on candidate.\n3. Query Book.objects.filter(author=alice) (plain instance) \u2014 print SQL and result count on buggy and candidate.\n4. Query Book.objects.filter(author__in=[SimpleLazyObject(lambda: alice)]) \u2014 SQL and count on both.\n\nI want to know whether the candidate changes the value used for a ForeignKey with to_field (i.e. whether it uses the pk instead of the to_field value), and whether that produces silently wrong results compared to the buggy version. Report exact SQL strings and counts for each version.",
+   "ended_by": "report",
+   "rounds": 15,
+   "report": {
+    "summary": "Ran the requested scenarios on both versions (real code: candidate run imported /testbed/django, buggy run imported /tmp/sdsl_work/buggy_repo/django; both used sqlite in-memory with real models/migrations).\n\nCODE UNDER TEST\n- Candidate `Field.get_prep_value` (django/db/models/fields/__init__.py:803-818) adds: `if hasattr(value, '_wrapped'): ... str(value) ... value = value._wrapped`, then the existing `Promise` cast, then `if hasattr(value, '_meta'): value = value.pk`.\n- Buggy `Field.get_prep_value` (same file, lines 803-807) only does the `Promise` cast and `return value`.\n\nREQUESTED SCENARIOS (Author.name unique, Book.author FK to_field='name'; alice.pk=1, alice.name='alice'; one Book row stored with author_id='alice')\n1) `Book.objects.filter(author=SimpleLazyObject(lambda: alice))`\n   - candidate: SQL `SELECT \"auth_book\".\"id\", \"auth_book\".\"author_id\" FROM \"auth_book\" WHERE \"auth_book\".\"author_id\" = alice` ; COUNT 1\n   - buggy:     identical SQL ; COUNT 1\n2) `Book.objects.filter(author=alice)`\n   - candidate: SQL `SELECT \"auth_book\".\"id\", \"auth_book\".\"author_id\" FROM \"auth_book\" WHERE \"auth_book\".\"author_id\" = alice` ; COUNT 1\n   - buggy:     identical SQL ; COUNT 1\n3) `Book.objects.filter(author__in=[SimpleLazyObject(lambda: alice)])`\n   - candidate: SQL `SELECT \"auth_book\".\"id\", \"auth_book\".\"author_id\" FROM \"auth_book\" WHERE \"auth_book\".\"author_id\" IN (alice)` ; COUNT 1\n   - buggy:     identical SQL ; COUNT 1\nSo for ForeignKey lookups (exact and __in) the candidate does NOT change the value used: the to_field value ('alice') is used, not the pk, and SQL/counts are byte-identical to the buggy version. Reason visible in the code: `related_lookups.get_normalized_value()` (django/db/models/fields/related_lookups.py:26-43) resolves a Model instance to `getattr(value, source.attname)` (the to_field attname) before `get_prep_value` is reached, so the new `_meta`\u2192pk branch never sees a model instance on that path.\n\nWHERE THE NEW `_meta`\u2192pk BRANCH DOES FIRE (and changes values)\n- Direct call on the FK target field (CharField 'name'): candidate `get_prep_value(alice) -> '1'` and `get_prep_value(SimpleLazyObject(lambda: alice)) -> '1'`; buggy returns `'Author object (1)'` for both. So the branch does convert model instances to pk at the field level.\n- With pk != to_field value (bob pk=1/name='bob', alice pk=2/name='alice'): FK lookups still identical on both versions (`= alice`, COUNT 1, row (2,'alice')), but a lookup on the to_field column with a model instance differs: `Book.objects.filter(author__name=alice)` \u2192 candidate SQL `... WHERE \"auth_book\".\"author_id\" = 2` (COUNT 0); buggy SQL `... WHERE \"auth_book\".\"author_id\" = Author object (2)` (COUNT 0). Same for `author__name__in=[alice]` and `author__name=SimpleLazyObject(lambda: alice)`. Both return 0 rows here, but the candidate silently substitutes the pk for the model instance.\n- Issue scenario (`A.objects.annotate(owner_user=Subquery(...)).filter(owner_user=SimpleLazyObject(lambda: user))`, annotation output = User pk): buggy raises `TypeError: Field 'id' expected a number but got <SimpleLazyObject: ...>`; candidate builds SQL `... WHERE (SELECT (SELECT U0.\"owner_id\" FROM \"auth_c\" U0) AS \"owner_user\" FROM \"auth_b\" V0 WHERE V0.\"a_id\" = \"auth_a\".\"id\") = 1` with COUNT 1.\n- Variant where the annotation output field is a CharField (username) instead of the pk: candidate SQL `... = 1` with COUNT 0 (username is 'testuser'), i.e. the pk is used for a CharField comparison. The buggy run aborted at the issue scenario above, so this variant and the later `User.objects.filter(username=user_instance)` case (candidate SQL `... WHERE \"auth_user\".\"username\" = 1`, COUNT 0) were not executed on the buggy version.\n\nNet: for the three requested ForeignKey-with-to_field scenarios the candidate produces exactly the same SQL and counts as the buggy version (to_field value, not pk). The pk substitution is observable only outside the FK normalization path (e.g. lookups on the to_field column itself, or CharField-typed annotation outputs), where the candidate silently compares against the pk.",
+    "evidence_ids": [
+     "C6",
+     "C2",
+     "C12",
+     "C13",
+     "C15",
+     "C16",
+     "C18",
+     "C19",
+     "C8",
+     "C9",
+     "C10",
+     "C7"
+    ],
+    "unclear": "The buggy run of the issue/variant script (C19) aborted with the TypeError at the issue scenario, so the CharField-annotation variant and `User.objects.filter(username=user_instance)` were only measured on the candidate (C18); their buggy SQL/counts are not directly observed. Also, the last script (str_returns_to_field.py, C20) was written but not executed before the round limit."
+   },
+   "summary": "Ran the requested scenarios on both versions (real code: candidate run imported /testbed/django, buggy run imported /tmp/sdsl_work/buggy_repo/django; both used sqlite in-memory with real models/migrations).\n\nCODE UNDER TEST\n- Candidate `Field.get_prep_value` (django/db/models/fields/__init__.py:803-818) adds: `if hasattr(value, '_wrapped'): ... str(value) ... value = value._wrapped`, then the existing `Promise` cast, then `if hasattr(value, '_meta'): value = value.pk`.\n- Buggy `Field.get_prep_value` (same file, lines 803-807) only does the `Promise` cast and `return value`.\n\nREQUESTED SCENARIOS (Author.name unique, Book.author FK to_field='name'; alice.pk=1, alice.name='alice'; one Book row stored with author_id='alice')\n1) `Book.objects.filter(author=SimpleLazyObject(lambda: alice))`\n   - candidate: SQL `SELECT \"auth_book\".\"id\", \"auth_book\".\"author_id\" FROM \"auth_book\" WHERE \"auth_book\".\"author_id\" = alice` ; COUNT 1\n   - buggy:     identical SQL ; COUNT 1\n2) `Book.objects.filter(author=alice)`\n   - candidate: SQL `SELECT \"auth_book\".\"id\", \"auth_book\".\"author_id\" FROM \"auth_book\" WHERE \"auth_book\".\"author_id\" = alice` ; COUNT 1\n   - buggy:     identical SQL ; COUNT 1\n3) `Book.objects.filter(author__in=[SimpleLazyObject(lambda: alice)])`\n   - candidate: SQL `SELECT \"auth_book\".\"id\", \"auth_book\".\"author_id\" FROM \"auth_book\" WHERE \"auth_book\".\"author_id\" IN (alice)` ; COUNT 1\n   - buggy:     identical SQL ; COUNT 1\nSo for ForeignKey lookups (exact and __in) the candidate does NOT change the value used: the to_field value ('alice') is used, not the pk, and SQL/counts are byte-identical to the buggy version. Reason visible in the code: `related_lookups.get_normalized_value()` (django/db/models/fields/related_lookups.py:26-43) resolves a Model instance to `getattr(value, source.attname)` (the to_field attname) before `get_prep_value` is reached, so the new `_meta`\u2192pk branch never sees a model instance on that path.\n\nWHERE THE NEW `_meta`\u2192pk BRANCH DOES FIRE (and changes values)\n- Direct call on the FK target field (CharField 'name'): candidate `get_prep_value(alice) -> '1'` and `get_prep_value(SimpleLazyObject(lambda: alice)) -> '1'`; buggy returns `'Author object (1)'` for both. So the branch does convert model instances to pk at the field level.\n- With pk != to_field value (bob pk=1/name='bob', alice pk=2/name='alice'): FK lookups still identical on both versions (`= alice`, COUNT 1, row (2,'alice')), but a lookup on the to_field column with a model instance differs: `Book.objects.filter(author__name=alice)` \u2192 candidate SQL `... WHERE \"auth_book\".\"author_id\" = 2` (COUNT 0); buggy SQL `... WHERE \"auth_book\".\"author_id\" = Author object (2)` (COUNT 0). Same for `author__name__in=[alice]` and `author__name=SimpleLazyObject(lambda: alice)`. Both return 0 rows here, but the candidate silently substitutes the pk for the model instance.\n- Issue scenario (`A.objects.annotate(owner_user=Subquery(...)).filter(owner_user=SimpleLazyObject(lambda: user))`, annotation output = User pk): buggy raises `TypeError: Field 'id' expected a number but got <SimpleLazyObject: ...>`; candidate builds SQL `... WHERE (SELECT (SELECT U0.\"owner_id\" FROM \"auth_c\" U0) AS \"owner_user\" FROM \"auth_b\" V0 WHERE V0.\"a_id\" = \"auth_a\".\"id\") = 1` with COUNT 1.\n- Variant where the annotation output field is a CharField (username) instead of the pk: candidate SQL `... = 1` with COUNT 0 (username is 'testuser'), i.e. the pk is used for a CharField comparison. The buggy run aborted at the issue scenario above, so this variant and the later `User.objects.filter(username=user_instance)` case (candidate SQL `... WHERE \"auth_user\".\"username\" = 1`, COUNT 0) were not executed on the buggy version.\n\nNet: for the three requested ForeignKey-with-to_field scenarios the candidate produces exactly the same SQL and counts as the buggy version (to_field value, not pk). The pk substitution is observable only outside the FK normalization path (e.g. lookups on the to_field column itself, or CharField-typed annotation outputs), where the candidate silently compares against the pk.",
+   "unclear": "The buggy run of the issue/variant script (C19) aborted with the TypeError at the issue scenario, so the CharField-annotation variant and `User.objects.filter(username=user_instance)` were only measured on the candidate (C18); their buggy SQL/counts are not directly observed. Also, the last script (str_returns_to_field.py, C20) was written but not executed before the round limit.",
+   "evidence": [],
+   "new_evidence_ids": [],
+   "errors": [],
+   "seconds": 117.9
+  },
+  {
+   "request": "In the candidate version, django/db/models/fields/__init__.py::Field.get_prep_value starts with:\n    if hasattr(value, '_wrapped'):\n        if hasattr(value, '__str__'):\n            str(value)\n        if hasattr(value, '_wrapped') and value._wrapped is not empty:\n            value = value._wrapped\n    if isinstance(value, Promise):\n        value = value._proxy____cast()\n\nPlease check in the repository source (django/utils/functional.py) whether instances of `lazy` / `Promise` subclasses (e.g. gettext_lazy, django.utils.translation.gettext_lazy) have a `_wrapped` attribute, and whether SimpleLazyObject has `_wrapped`. Then determine: for a Promise/lazy translation object passed to Field.get_prep_value, does the candidate's new `hasattr(value, '_wrapped')` branch trigger before the `isinstance(value, Promise)` branch, and what value does get_prep_value return in that case (buggy vs candidate)? Also check whether `str(value)` on a lazy translation forces evaluation (and thus whether the candidate evaluates lazy translations earlier than the buggy version). Report concrete evidence (source lines and, if possible, a small runtime check comparing buggy vs candidate return values for a gettext_lazy value).",
+   "ended_by": "report",
+   "rounds": 10,
+   "report": {
+    "evidence_ids": [
+     "E1",
+     "E2",
+     "E3",
+     "E4",
+     "E5",
+     "E6",
+     "E7",
+     "E8",
+     "E9"
+    ],
+    "summary": "SOURCE FACTS (django/utils/functional.py)\n- `Promise` is a bare marker class: `class Promise:` ... `pass` (lines 68-73) \u2014 no `_wrapped` attribute (E1).\n- The lazy proxy is `class __proxy__(Promise)` (line 85); its `__init__` only stores name-mangled `__args`/`__kw` (lines 93-98) \u2014 no `_wrapped` (E1). `__prepare_class__` copies method names from the *resultclasses'* mro onto the proxy with `setattr(cls, method_name, meth)` (lines 109-119), so a proxy only acquires `_wrapped` if its resultclass has one; `gettext_lazy`'s resultclass is `str`, which has none (E2).\n- `lazy.__proxy__.__str__` -> `str(self.__cast())`, and `__cast` for text proxies calls `__text_cast()` -> `func(*self.__args, **self.__kw)` (lines 139-159). So `str(lazy_value)` DOES force evaluation (E3).\n- `LazyObject` (base of `SimpleLazyObject`) declares class attr `_wrapped = None` and sets `self._wrapped = empty` in `__init__` (lines 255-260), with `__getattr__ = new_method_proxy(getattr)` (line 262). So SimpleLazyObject instances DO have `_wrapped` (initially `empty`), unlike Promise/lazy proxies (E4).\n\nCANDIDATE CODE ORDER (django/db/models/fields/__init__.py:803-818, E5): the `hasattr(value, '_wrapped')` branch (with `str(value)` then `value = value._wrapped`) is placed BEFORE `if isinstance(value, Promise): value = value._proxy____cast()`, and a new `if hasattr(value, '_meta'): value = value.pk` follows. Buggy version (E6) has only the Promise cast and `return value`.\n\nRUNTIME (real code; candidate run imported /testbed/django, buggy run imported /tmp/sdsl_work/buggy_repo/django)\n- `gettext_lazy('translated-text')`: type `lazy.<locals>.__proxy__`, mro `['__proxy__','Promise','object']`, `isinstance(..., Promise) == True`, `hasattr(..., '_wrapped') == False`, `hasattr(..., '_meta') == False`. Same on both versions (E7 candidate, E8 buggy).\n- Therefore for a gettext_lazy value the candidate's new `_wrapped` branch does NOT trigger; the `isinstance(value, Promise)` branch still runs. Return values are identical buggy vs candidate: `CharField.get_prep_value(gettext_lazy('translated-text')) -> 'translated-text'`; `IntegerField.get_prep_value(gettext_lazy('42')) -> 42`; `IntegerField.get_prep_value(gettext_lazy('not-a-number'))` raises the same `ValueError: Field 'None' expected a number but got 'not-a-number'.` on both (E7, E8).\n- `lazystr(...)` and `pgettext_lazy(...)` proxies also have `hasattr(_wrapped) == False` (E9).\n- The branch DOES trigger for a Promise whose resultclass has `_wrapped`: `lazy(lambda: HasWrapped(), HasWrapped)()` has `hasattr(lz,'_wrapped') == True` and `lz._wrapped` is a bound `__wrapper__` method. Candidate `CharField.get_prep_value(lz)` returns `'<bound method lazy.<locals>.__proxy__.__promise__.<locals>.__wrapper__ of <__main__.HasWrapped object ...>>'` (a str of the bound method), while buggy returns `'STR-OF-HasWrapped'` (the cast value) (E7 vs E8).\n- Evaluation timing: for a plain lazy str, `get_prep_value` triggers exactly 1 evaluation on BOTH versions (the Promise cast already evaluates), so the candidate does not evaluate plain lazy translations earlier than buggy. For a SimpleLazyObject wrapping a str, candidate returns `'slovalue'` (1 evaluation, `_wrapped` no longer `empty` afterwards) whereas buggy returns `<SimpleLazyObject: 'slovalue'>` (E7 vs E8).",
+    "unclear": "The `_wrapped`-bearing Promise case is synthetic (a custom resultclass with a `_wrapped` attribute); no in-repo lazy/Promise subclass (gettext_lazy, pgettext_lazy, lazystr, ngettext_lazy, format_lazy) was found to have `_wrapped`, so the ordering hazard is not reachable via standard translation objects. Also note `gettext_lazy(\"hello %s\") % \"world\"` collapses to a plain `str` (lazy `__mod__` returns `str(self) % rhs`), so that value never reaches get_prep_value as a proxy."
+   },
+   "summary": "SOURCE FACTS (django/utils/functional.py)\n- `Promise` is a bare marker class: `class Promise:` ... `pass` (lines 68-73) \u2014 no `_wrapped` attribute (E1).\n- The lazy proxy is `class __proxy__(Promise)` (line 85); its `__init__` only stores name-mangled `__args`/`__kw` (lines 93-98) \u2014 no `_wrapped` (E1). `__prepare_class__` copies method names from the *resultclasses'* mro onto the proxy with `setattr(cls, method_name, meth)` (lines 109-119), so a proxy only acquires `_wrapped` if its resultclass has one; `gettext_lazy`'s resultclass is `str`, which has none (E2).\n- `lazy.__proxy__.__str__` -> `str(self.__cast())`, and `__cast` for text proxies calls `__text_cast()` -> `func(*self.__args, **self.__kw)` (lines 139-159). So `str(lazy_value)` DOES force evaluation (E3).\n- `LazyObject` (base of `SimpleLazyObject`) declares class attr `_wrapped = None` and sets `self._wrapped = empty` in `__init__` (lines 255-260), with `__getattr__ = new_method_proxy(getattr)` (line 262). So SimpleLazyObject instances DO have `_wrapped` (initially `empty`), unlike Promise/lazy proxies (E4).\n\nCANDIDATE CODE ORDER (django/db/models/fields/__init__.py:803-818, E5): the `hasattr(value, '_wrapped')` branch (with `str(value)` then `value = value._wrapped`) is placed BEFORE `if isinstance(value, Promise): value = value._proxy____cast()`, and a new `if hasattr(value, '_meta'): value = value.pk` follows. Buggy version (E6) has only the Promise cast and `return value`.\n\nRUNTIME (real code; candidate run imported /testbed/django, buggy run imported /tmp/sdsl_work/buggy_repo/django)\n- `gettext_lazy('translated-text')`: type `lazy.<locals>.__proxy__`, mro `['__proxy__','Promise','object']`, `isinstance(..., Promise) == True`, `hasattr(..., '_wrapped') == False`, `hasattr(..., '_meta') == False`. Same on both versions (E7 candidate, E8 buggy).\n- Therefore for a gettext_lazy value the candidate's new `_wrapped` branch does NOT trigger; the `isinstance(value, Promise)` branch still runs. Return values are identical buggy vs candidate: `CharField.get_prep_value(gettext_lazy('translated-text')) -> 'translated-text'`; `IntegerField.get_prep_value(gettext_lazy('42')) -> 42`; `IntegerField.get_prep_value(gettext_lazy('not-a-number'))` raises the same `ValueError: Field 'None' expected a number but got 'not-a-number'.` on both (E7, E8).\n- `lazystr(...)` and `pgettext_lazy(...)` proxies also have `hasattr(_wrapped) == False` (E9).\n- The branch DOES trigger for a Promise whose resultclass has `_wrapped`: `lazy(lambda: HasWrapped(), HasWrapped)()` has `hasattr(lz,'_wrapped') == True` and `lz._wrapped` is a bound `__wrapper__` method. Candidate `CharField.get_prep_value(lz)` returns `'<bound method lazy.<locals>.__proxy__.__promise__.<locals>.__wrapper__ of <__main__.HasWrapped object ...>>'` (a str of the bound method), while buggy returns `'STR-OF-HasWrapped'` (the cast value) (E7 vs E8).\n- Evaluation timing: for a plain lazy str, `get_prep_value` triggers exactly 1 evaluation on BOTH versions (the Promise cast already evaluates), so the candidate does not evaluate plain lazy translations earlier than buggy. For a SimpleLazyObject wrapping a str, candidate returns `'slovalue'` (1 evaluation, `_wrapped` no longer `empty` afterwards) whereas buggy returns `<SimpleLazyObject: 'slovalue'>` (E7 vs E8).",
+   "unclear": "The `_wrapped`-bearing Promise case is synthetic (a custom resultclass with a `_wrapped` attribute); no in-repo lazy/Promise subclass (gettext_lazy, pgettext_lazy, lazystr, ngettext_lazy, format_lazy) was found to have `_wrapped`, so the ordering hazard is not reachable via standard translation objects. Also note `gettext_lazy(\"hello %s\") % \"world\"` collapses to a plain `str` (lazy `__mod__` returns `str(self) % rhs`), so that value never reaches get_prep_value as a proxy.",
+   "evidence": [
+    {
+     "id": "E1",
+     "kind": "code",
+     "role": "specification",
+     "file": "django/utils/functional.py",
+     "start_line": 68,
+     "end_line": 98,
+     "content": "class Promise:\n    \"\"\"\n    Base class for the proxy class created in the closure of the lazy function.\n    It's used to recognize promises in code.\n    \"\"\"\n    pass\n\n\ndef lazy(func, *resultclasses):\n    \"\"\"\n    Turn any callable into a lazy evaluated callable. result classes or types\n    is required -- at least one is needed so that the automatic forcing of\n    the lazy evaluation code is triggered. Results are not memoized; the\n    function is evaluated on every access.\n    \"\"\"\n\n    @total_ordering\n    class __proxy__(Promise):\n        \"\"\"\n        Encapsulate a function call and act as a proxy for methods that are\n        called on the result of that function. The function is not evaluated\n        until one of the methods on the result is called.\n        \"\"\"\n        __prepared = False\n\n        def __init__(self, args, kw):\n            self.__args = args\n            self.__kw = kw\n            if not self.__prepared:\n                self.__prepare_class__()\n            self.__class__.__prepared = True",
+     "note": "Promise is a bare marker class (`pass`) with no `_wrapped`. The lazy proxy subclasses Promise and its __init__ only stores name-mangled __args/__kw -- no `_wrapped` attribute is defined for lazy/Promise instances.",
+     "round": 10
+    },
+    {
+     "id": "E2",
+     "kind": "code",
+     "role": "specification",
+     "file": "django/utils/functional.py",
+     "start_line": 109,
+     "end_line": 140,
+     "content": "        @classmethod\n        def __prepare_class__(cls):\n            for resultclass in resultclasses:\n                for type_ in resultclass.mro():\n                    for method_name in type_.__dict__:\n                        # All __promise__ return the same wrapper method, they\n                        # look up the correct implementation when called.\n                        if hasattr(cls, method_name):\n                            continue\n                        meth = cls.__promise__(method_name)\n                        setattr(cls, method_name, meth)\n            cls._delegate_bytes = bytes in resultclasses\n            cls._delegate_text = str in resultclasses\n            assert not (cls._delegate_bytes and cls._delegate_text), (\n                \"Cannot call lazy() with both bytes and text return types.\")\n            if cls._delegate_text:\n                cls.__str__ = cls.__text_cast\n            elif cls._delegate_bytes:\n                cls.__bytes__ = cls.__bytes_cast\n\n        @classmethod\n        def __promise__(cls, method_name):\n            # Builds a wrapper around some magic method\n            def __wrapper__(self, *args, **kw):\n                # Automatically triggers the evaluation of a lazy value and\n                # applies the given magic method of the result type.\n                res = func(*self.__args, **self.__kw)\n                return getattr(res, method_name)(*args, **kw)\n            return __wrapper__\n\n        def __text_cast(self):\n            return func(*self.__args, **self.__kw)",
+     "note": "__prepare_class__ copies every method name from the resultclasses' mro onto the proxy via setattr(cls, method_name, meth) -- so a proxy only gains `_wrapped` if the resultclass itself has one (gettext_lazy's resultclass is str, which has none). __text_cast (used by __str__) calls func(...), i.e. str() forces evaluation.",
+     "round": 10
+    },
+    {
+     "id": "E3",
+     "kind": "code",
+     "role": "specification",
+     "file": "django/utils/functional.py",
+     "start_line": 148,
+     "end_line": 160,
+     "content": "        def __cast(self):\n            if self._delegate_bytes:\n                return self.__bytes_cast()\n            elif self._delegate_text:\n                return self.__text_cast()\n            else:\n                return func(*self.__args, **self.__kw)\n\n        def __str__(self):\n            # object defines __str__(), so __prepare_class__() won't overload\n            # a __str__() method from the proxied class.\n            return str(self.__cast())\n",
+     "note": "lazy proxy __str__ returns str(self.__cast()), and __cast for text proxies calls __text_cast() -> func(*args, **kw). So str(lazy_value) evaluates the lazy callable.",
+     "round": 10
+    },
+    {
+     "id": "E4",
+     "kind": "code",
+     "role": "specification",
+     "file": "django/utils/functional.py",
+     "start_line": 245,
+     "end_line": 262,
+     "content": "class LazyObject:\n    \"\"\"\n    A wrapper for another class that can be used to delay instantiation of the\n    wrapped class.\n\n    By subclassing, you have the opportunity to intercept and alter the\n    instantiation. If you don't need to do that, use SimpleLazyObject.\n    \"\"\"\n\n    # Avoid infinite recursion when tracing __init__ (#19456).\n    _wrapped = None\n\n    def __init__(self):\n        # Note: if a subclass overrides __init__(), it will likely need to\n        # override __copy__() and __deepcopy__() as well.\n        self._wrapped = empty\n\n    __getattr__ = new_method_proxy(getattr)",
+     "note": "LazyObject (base of SimpleLazyObject) defines class attribute `_wrapped = None` and sets self._wrapped = empty in __init__; __getattr__ is new_method_proxy(getattr). So SimpleLazyObject instances DO have `_wrapped` (initially `empty`), unlike Promise/lazy proxies.",
+     "round": 10
+    },
+    {
+     "id": "E5",
+     "kind": "code",
+     "role": "diagnostic",
+     "file": "django/db/models/fields/__init__.py",
+     "start_line": 803,
+     "end_line": 818,
+     "content": "    def get_prep_value(self, value):\n        \"\"\"Perform preliminary non-db specific value checks and conversions.\"\"\"\n        # Handle SimpleLazyObject by resolving it\n        if hasattr(value, '_wrapped'):\n            # Force evaluation of the wrapped value\n            if hasattr(value, '__str__'):\n                str(value)  # This will force evaluation\n            if hasattr(value, '_wrapped') and value._wrapped is not empty:\n                value = value._wrapped\n        # Handle Promise objects\n        if isinstance(value, Promise):\n            value = value._proxy____cast()\n        # For model instances, get their primary key\n        if hasattr(value, '_meta'):  # This is a model instance\n            value = value.pk\n        return value",
+     "note": "Candidate Field.get_prep_value: the new `hasattr(value, '_wrapped')` branch (with str(value) forcing evaluation, then value = value._wrapped) runs BEFORE the `isinstance(value, Promise)` branch, and a new `hasattr(value, '_meta') -> value.pk` branch follows it.",
+     "round": 10
+    },
+    {
+     "id": "E6",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C2",
+     "tool": "get_source",
+     "tool_args": {
+      "file": "/tmp/sdsl_work/buggy_repo/django/db/models/fields/__init__.py",
+      "start": 790,
+      "end": 830
+     },
+     "content": "/tmp/sdsl_work/buggy_repo/django/db/models/fields/__init__.py:803|     def get_prep_value(self, value):\n/tmp/sdsl_work/buggy_repo/django/db/models/fields/__init__.py:804|         \"\"\"Perform preliminary non-db specific value checks and conversions.\"\"\"\n/tmp/sdsl_work/buggy_repo/django/db/models/fields/__init__.py:805|         if isinstance(value, Promise):\n/tmp/sdsl_work/buggy_repo/django/db/models/fields/__init__.py:806|             value = value._proxy____cast()\n/tmp/sdsl_work/buggy_repo/django/db/models/fields/__init__.py:807|         return value",
+     "note": "Buggy Field.get_prep_value: only the Promise cast, then `return value` -- no `_wrapped` handling and no `_meta`/pk conversion.",
+     "round": 10
+    },
+    {
+     "id": "E7",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C32",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "candidate"
+      ],
+      "script": "/tmp/sdsl_work/promise_wrapped_check2.py"
+     },
+     "content": "=== plain gettext_lazy (no % applied) ===\ntype: <class 'django.utils.functional.lazy.<locals>.__proxy__'> mro: ['__proxy__', 'Promise', 'object']\nisinstance(gl, Promise): True\nhasattr(gl, '_wrapped'): False\nhasattr(gl, '_meta'): False\nhasattr(gl, '_proxy____cast'): True\n\n=== CharField.get_prep_value(gettext_lazy('translated-text')) ===\n  -> 'translated-text' (type str)\n=== IntegerField.get_prep_value(gettext_lazy('42')) ===\n  -> 42 (type int)\n=== IntegerField.get_prep_value(gettext_lazy('not-a-number')) ===\n  ERROR: ValueError: Field 'None' expected a number but got 'not-a-number'.\n\n=== Promise whose wrapped result HAS a _wrapped attribute (ordering test) ===\n  isinstance(lz, Promise): True  hasattr(lz,'_wrapped'): True\n  lz._wrapped = <bound method lazy.<locals>.__proxy__.__promise__.<locals>.__wrapper__ of <__main__.HasWrapped object at 0x2ba8176cc7b8>>\n  str(lz) = 'STR-OF-HasWrapped'\n  CharField.get_prep_value(lz) -> '<bound method lazy.<locals>.__proxy__.__promise__.<locals>.__wrapper__ of <__main__.HasWrapped object at 0x2ba8176cc7f0>>' (type str)\n\n=== evaluation counting for a plain lazy str ===\n  calls before: 0\n  CharField.get_prep_value -> 'lazyvalue' ; calls during: 1\n\n=== SimpleLazyObject wrapping a str ===\n  _wrapped is empty before: True\n  CharField.get_prep_value -> 'slovalue' ; calls during: 1 ; _wrapped is empty after: False\n\n=== SimpleLazyObject wrapping a gettext_lazy ===\n  -> 'inner-lazy' (type str)\n\n=== SimpleLazyObject wrapping a model instance (pk vs str) ===\n  str(a) = 'alice'  a.pk = 7\n  CharField.get_prep_value(a) -> '7'\n  CharField.get_prep_value(SimpleLazyObject(lambda: a)) -> '7'",
+     "note": "CANDIDATE run (django from /testbed). gettext_lazy proxies have NO `_wrapped`, so the new branch does not trigger for them; they still go through the Promise cast and return the same values as buggy. A Promise whose resultclass DOES have `_wrapped` (lazy(->HasWrapped)) triggers the new branch first and returns the bound-method repr instead of the cast value. SimpleLazyObject wrapping a str now returns the unwrapped 'slovalue' (buggy returned the SimpleLazyObject itself).",
+     "round": 10,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E8",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C33",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "buggy"
+      ],
+      "script": "/tmp/sdsl_work/promise_wrapped_check2.py"
+     },
+     "content": "=== plain gettext_lazy (no % applied) ===\ntype: <class 'django.utils.functional.lazy.<locals>.__proxy__'> mro: ['__proxy__', 'Promise', 'object']\nisinstance(gl, Promise): True\nhasattr(gl, '_wrapped'): False\nhasattr(gl, '_meta'): False\nhasattr(gl, '_proxy____cast'): True\n\n=== CharField.get_prep_value(gettext_lazy('translated-text')) ===\n  -> 'translated-text' (type str)\n=== IntegerField.get_prep_value(gettext_lazy('42')) ===\n  -> 42 (type int)\n=== IntegerField.get_prep_value(gettext_lazy('not-a-number')) ===\n  ERROR: ValueError: Field 'None' expected a number but got 'not-a-number'.\n\n=== Promise whose wrapped result HAS a _wrapped attribute (ordering test) ===\n  isinstance(lz, Promise): True  hasattr(lz,'_wrapped'): True\n  lz._wrapped = <bound method lazy.<locals>.__proxy__.__promise__.<locals>.__wrapper__ of <__main__.HasWrapped object at 0x2b8ff10f8a90>>\n  str(lz) = 'STR-OF-HasWrapped'\n  CharField.get_prep_value(lz) -> 'STR-OF-HasWrapped' (type str)\n\n=== evaluation counting for a plain lazy str ===\n  calls before: 0\n  CharField.get_prep_value -> 'lazyvalue' ; calls during: 1\n\n=== SimpleLazyObject wrapping a str ===\n  _wrapped is empty before: True\n  CharField.get_prep_value -> <SimpleLazyObject: 'slovalue'> ; calls during: 1 ; _wrapped is empty after: False\n\n=== SimpleLazyObject wrapping a gettext_lazy ===\n  -> 'inner-lazy' (type str)\n\n=== SimpleLazyObject wrapping a model instance (pk vs str) ===\n  str(a) = 'alice'  a.pk = 7\n  CharField.get_prep_value(a) -> 'alice'\n  CharField.get_prep_value(SimpleLazyObject(lambda: a)) -> 'alice'",
+     "note": "BUGGY run (django from /tmp/sdsl_work/buggy_repo). Same gettext_lazy results as candidate ('translated-text', 42, same ValueError). For the Promise-with-_wrapped case buggy returns 'STR-OF-HasWrapped' (the cast value) whereas candidate returned the bound-method repr. SimpleLazyObject wrapping a str: buggy returns the SimpleLazyObject itself; candidate returns 'slovalue'.",
+     "round": 10,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E9",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C30",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "candidate"
+      ],
+      "script": "/tmp/sdsl_work/promise_wrapped_check.py"
+     },
+     "content": "lazystr: type: <class 'django.utils.functional.lazy.<locals>.__proxy__'> hasattr _wrapped: False isinstance Promise: True\npgettext_lazy: hasattr _wrapped: False isinstance Promise: True\nSimpleLazyObject: hasattr _wrapped: True isinstance Promise: False\nSimpleLazyObject._wrapped is empty (before eval): False\nlazy(->HasWrapped): hasattr _wrapped: True isinstance Promise: True",
+     "note": "CANDIDATE run: lazystr and pgettext_lazy proxies have no `_wrapped`; SimpleLazyObject does. (In this run `gettext_lazy(\"hello %s\") % \"world\"` had already collapsed to a plain str because lazy.__proxy__.__mod__ returns `str(self) % rhs`, so that particular value was a str, not a proxy.)",
+     "round": 10,
+     "exercises": "real_code"
+    }
+   ],
+   "new_evidence_ids": [
+    "E1",
+    "E2",
+    "E3",
+    "E4",
+    "E5",
+    "E6",
+    "E7",
+    "E8",
+    "E9"
+   ],
+   "errors": [],
+   "seconds": 69.1
+  },
+  {
+   "request": "Compare buggy vs candidate for the new `if hasattr(value, '_meta'): value = value.pk` rule in Field.get_prep_value, on paths NOT covered by the test suite. Use real code (candidate from /testbed, buggy from /tmp/sdsl_work/buggy_repo) with sqlite in-memory and real models.\n\nSetup: use django.contrib.auth.models.User (its __str__ returns username). Create user = User.objects.create_user('testuser').\n\nFor BOTH versions, report exact SQL and result counts for:\n1. `User.objects.filter(username=user)`  (CharField compared to a model instance)\n2. `User.objects.filter(username__in=[user])`\n3. `User.objects.filter(username=SimpleLazyObject(lambda: user))`\n4. A plain model: class Tag(models.Model): label = models.CharField(max_length=50); t = Tag(label='hello'); Tag.objects.filter(label=t) \u2014 SQL and count on both versions.\n5. Saving: create a model with a CharField, assign a model instance to that CharField, save it, then read back the stored value from the DB. Report the stored string on both versions.\n6. `User.objects.filter(pk=user)` and `User.objects.filter(id=user)` \u2014 SQL/count on both.\n\nI want to know whether the candidate silently changes results (e.g. comparing a CharField against the pk instead of str(instance)) where the buggy version produced correct matches. Report exact SQL strings and counts per version.",
+   "ended_by": "report",
+   "rounds": 14,
+   "report": {
+    "evidence_ids": [
+     "E5",
+     "E6",
+     "E10",
+     "E11",
+     "E12",
+     "E13",
+     "E14",
+     "E15",
+     "E16",
+     "E17"
+    ],
+    "summary": "All runs used real code: candidate imported /testbed/django, buggy imported /tmp/sdsl_work/buggy_repo/django; sqlite in-memory, real models (django.contrib.auth.models.User plus a Tag/Holder model), real migrations. Data: user.pk=1, user.username='testuser', str(user)='testuser'; t.pk=1, t.label='hello', str(t)='Tag object (1)'.\n\nCANDIDATE (E10, E12) vs BUGGY (E11, E13) \u2014 exact SQL and counts:\n1. `User.objects.filter(username=user)`\n   - candidate: `... WHERE \"auth_user\".\"username\" = 1` \u2014 COUNT 0\n   - buggy:     `... WHERE \"auth_user\".\"username\" = testuser` \u2014 COUNT 1\n2. `User.objects.filter(username__in=[user])`\n   - candidate: `... WHERE \"auth_user\".\"username\" IN (1)` \u2014 COUNT 0\n   - buggy:     `... WHERE \"auth_user\".\"username\" IN (testuser)` \u2014 COUNT 1\n3. `User.objects.filter(username=SimpleLazyObject(lambda: user))`\n   - candidate: `... WHERE \"auth_user\".\"username\" = 1` \u2014 COUNT 0\n   - buggy:     `... WHERE \"auth_user\".\"username\" = testuser` \u2014 COUNT 1\n4. `Tag.objects.filter(label=t)` (t.pk=1, t.label='hello')\n   - candidate: `... WHERE \"auth_tag\".\"label\" = 1` \u2014 COUNT 0\n   - buggy:     `... WHERE \"auth_tag\".\"label\" = Tag object (1)` \u2014 COUNT 0\n   (also `label__in=[t]` and `label=SimpleLazyObject(lambda: t)`: candidate `= 1` / `IN (1)`, buggy `= Tag object (1)` / `IN (Tag object (1))`; COUNT 0 on both)\n5. Saving a model instance into a CharField, then reading back:\n   - candidate: Tag instance -> stored text `'1'`; User instance -> stored text `'1'`\n   - buggy:     Tag instance -> stored text `'Tag object (1)'`; User instance -> stored text `'testuser'`\n6. `User.objects.filter(pk=user)` / `filter(id=user)`\n   - candidate: `... WHERE \"auth_user\".\"id\" = 1` \u2014 COUNT 1 (also `pk__in=[user]` -> `IN (1)`, COUNT 1; `pk=SimpleLazyObject(lambda: user)` -> `= 1`, COUNT 1)\n   - buggy:     query build fails: `TypeError: Field 'id' expected a number but got <User: testuser>.` (same for id=, pk__in=, and `TypeError: ... got <SimpleLazyObject: <User: testuser>>` for the lazy variant); control `filter(pk=user.pk)` -> `= 1`, COUNT 1 on both.\n\nSo the candidate DOES silently change results on these paths: items 1-3 flip from COUNT 1 (correct match on str(instance)='testuser') to COUNT 0, because the CharField is compared against the pk. Item 5 changes what is persisted ('1' instead of 'testuser'/'Tag object (1)'). Item 6 is the one place the candidate turns a TypeError into a working query.\n\nAdditional false-positive demonstration (E14 candidate vs E15 buggy): with t1.pk=1 and t1.label='1', `Tag.objects.filter(label=t1)` gives candidate `... WHERE \"auth_tag\".\"label\" = 1` COUNT 1 (row (1,'1')) while buggy gives `... WHERE \"auth_tag\".\"label\" = Tag object (1)` COUNT 0 \u2014 the candidate's match exists only because the pk string happens to equal the label.\n\nMechanism: `Lookup.get_prep_lookup` sends the direct rhs to `lhs.output_field.get_prep_value` (E17); `CharField.get_prep_value` calls `super().get_prep_value(value)` then `to_python` (E16), so the pk int from the new `hasattr(value, '_meta') -> value.pk` branch (E5) becomes the string '1' in the SQL. The buggy version has no such branch (E6).",
+    "unclear": "Item 4's counts are 0 on both versions (str(t)='Tag object (1)' matches nothing), so item 4 alone does not show a count difference \u2014 the difference there is only the SQL value (1 vs 'Tag object (1)'). The count-flip evidence is items 1-3 (User.__str__ returns username) and the extra t1 case (E14/E15)."
+   },
+   "summary": "All runs used real code: candidate imported /testbed/django, buggy imported /tmp/sdsl_work/buggy_repo/django; sqlite in-memory, real models (django.contrib.auth.models.User plus a Tag/Holder model), real migrations. Data: user.pk=1, user.username='testuser', str(user)='testuser'; t.pk=1, t.label='hello', str(t)='Tag object (1)'.\n\nCANDIDATE (E10, E12) vs BUGGY (E11, E13) \u2014 exact SQL and counts:\n1. `User.objects.filter(username=user)`\n   - candidate: `... WHERE \"auth_user\".\"username\" = 1` \u2014 COUNT 0\n   - buggy:     `... WHERE \"auth_user\".\"username\" = testuser` \u2014 COUNT 1\n2. `User.objects.filter(username__in=[user])`\n   - candidate: `... WHERE \"auth_user\".\"username\" IN (1)` \u2014 COUNT 0\n   - buggy:     `... WHERE \"auth_user\".\"username\" IN (testuser)` \u2014 COUNT 1\n3. `User.objects.filter(username=SimpleLazyObject(lambda: user))`\n   - candidate: `... WHERE \"auth_user\".\"username\" = 1` \u2014 COUNT 0\n   - buggy:     `... WHERE \"auth_user\".\"username\" = testuser` \u2014 COUNT 1\n4. `Tag.objects.filter(label=t)` (t.pk=1, t.label='hello')\n   - candidate: `... WHERE \"auth_tag\".\"label\" = 1` \u2014 COUNT 0\n   - buggy:     `... WHERE \"auth_tag\".\"label\" = Tag object (1)` \u2014 COUNT 0\n   (also `label__in=[t]` and `label=SimpleLazyObject(lambda: t)`: candidate `= 1` / `IN (1)`, buggy `= Tag object (1)` / `IN (Tag object (1))`; COUNT 0 on both)\n5. Saving a model instance into a CharField, then reading back:\n   - candidate: Tag instance -> stored text `'1'`; User instance -> stored text `'1'`\n   - buggy:     Tag instance -> stored text `'Tag object (1)'`; User instance -> stored text `'testuser'`\n6. `User.objects.filter(pk=user)` / `filter(id=user)`\n   - candidate: `... WHERE \"auth_user\".\"id\" = 1` \u2014 COUNT 1 (also `pk__in=[user]` -> `IN (1)`, COUNT 1; `pk=SimpleLazyObject(lambda: user)` -> `= 1`, COUNT 1)\n   - buggy:     query build fails: `TypeError: Field 'id' expected a number but got <User: testuser>.` (same for id=, pk__in=, and `TypeError: ... got <SimpleLazyObject: <User: testuser>>` for the lazy variant); control `filter(pk=user.pk)` -> `= 1`, COUNT 1 on both.\n\nSo the candidate DOES silently change results on these paths: items 1-3 flip from COUNT 1 (correct match on str(instance)='testuser') to COUNT 0, because the CharField is compared against the pk. Item 5 changes what is persisted ('1' instead of 'testuser'/'Tag object (1)'). Item 6 is the one place the candidate turns a TypeError into a working query.\n\nAdditional false-positive demonstration (E14 candidate vs E15 buggy): with t1.pk=1 and t1.label='1', `Tag.objects.filter(label=t1)` gives candidate `... WHERE \"auth_tag\".\"label\" = 1` COUNT 1 (row (1,'1')) while buggy gives `... WHERE \"auth_tag\".\"label\" = Tag object (1)` COUNT 0 \u2014 the candidate's match exists only because the pk string happens to equal the label.\n\nMechanism: `Lookup.get_prep_lookup` sends the direct rhs to `lhs.output_field.get_prep_value` (E17); `CharField.get_prep_value` calls `super().get_prep_value(value)` then `to_python` (E16), so the pk int from the new `hasattr(value, '_meta') -> value.pk` branch (E5) becomes the string '1' in the SQL. The buggy version has no such branch (E6).",
+   "unclear": "Item 4's counts are 0 on both versions (str(t)='Tag object (1)' matches nothing), so item 4 alone does not show a count difference \u2014 the difference there is only the SQL value (1 vs 'Tag object (1)'). The count-flip evidence is items 1-3 (User.__str__ returns username) and the extra t1 case (E14/E15).",
+   "evidence": [
+    {
+     "id": "E5",
+     "kind": "code",
+     "role": "diagnostic",
+     "file": "django/db/models/fields/__init__.py",
+     "start_line": 803,
+     "end_line": 818,
+     "content": "    def get_prep_value(self, value):\n        \"\"\"Perform preliminary non-db specific value checks and conversions.\"\"\"\n        # Handle SimpleLazyObject by resolving it\n        if hasattr(value, '_wrapped'):\n            # Force evaluation of the wrapped value\n            if hasattr(value, '__str__'):\n                str(value)  # This will force evaluation\n            if hasattr(value, '_wrapped') and value._wrapped is not empty:\n                value = value._wrapped\n        # Handle Promise objects\n        if isinstance(value, Promise):\n            value = value._proxy____cast()\n        # For model instances, get their primary key\n        if hasattr(value, '_meta'):  # This is a model instance\n            value = value.pk\n        return value",
+     "note": "Candidate Field.get_prep_value: the new `hasattr(value, '_wrapped')` branch (with str(value) forcing evaluation, then value = value._wrapped) runs BEFORE the `isinstance(value, Promise)` branch, and a new `hasattr(value, '_meta') -> value.pk` branch follows it.",
+     "round": 10
+    },
+    {
+     "id": "E6",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C2",
+     "tool": "get_source",
+     "tool_args": {
+      "file": "/tmp/sdsl_work/buggy_repo/django/db/models/fields/__init__.py",
+      "start": 790,
+      "end": 830
+     },
+     "content": "/tmp/sdsl_work/buggy_repo/django/db/models/fields/__init__.py:803|     def get_prep_value(self, value):\n/tmp/sdsl_work/buggy_repo/django/db/models/fields/__init__.py:804|         \"\"\"Perform preliminary non-db specific value checks and conversions.\"\"\"\n/tmp/sdsl_work/buggy_repo/django/db/models/fields/__init__.py:805|         if isinstance(value, Promise):\n/tmp/sdsl_work/buggy_repo/django/db/models/fields/__init__.py:806|             value = value._proxy____cast()\n/tmp/sdsl_work/buggy_repo/django/db/models/fields/__init__.py:807|         return value",
+     "note": "Buggy Field.get_prep_value: only the Promise cast, then `return value` -- no `_wrapped` handling and no `_meta`/pk conversion.",
+     "round": 10
+    },
+    {
+     "id": "E10",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C37",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "candidate"
+      ],
+      "script": "/tmp/sdsl_work/meta_pk_paths.py"
+     },
+     "content": "---- 1. User.objects.filter(username=user)\n  SQL: SELECT \"auth_user\".\"id\", \"auth_user\".\"password\", \"auth_user\".\"last_login\", \"auth_user\".\"is_superuser\", \"auth_user\".\"username\", \"auth_user\".\"first_name\", \"auth_user\".\"last_name\", \"auth_user\".\"email\", \"auth_user\".\"is_staff\", \"auth_user\".\"is_active\", \"auth_user\".\"date_joined\" FROM \"auth_user\" WHERE \"auth_user\".\"username\" = 1\n  COUNT: 0\n  ROWS: []\n---- 2. User.objects.filter(username__in=[user])\n  SQL: SELECT \"auth_user\".\"id\", \"auth_user\".\"password\", \"auth_user\".\"last_login\", \"auth_user\".\"is_superuser\", \"auth_user\".\"username\", \"auth_user\".\"first_name\", \"auth_user\".\"last_name\", \"auth_user\".\"email\", \"auth_user\".\"is_staff\", \"auth_user\".\"is_active\", \"auth_user\".\"date_joined\" FROM \"auth_user\" WHERE \"auth_user\".\"username\" IN (1)\n  COUNT: 0\n  ROWS: []\n---- 3. User.objects.filter(username=SimpleLazyObject(lambda: user))\n  SQL: SELECT \"auth_user\".\"id\", \"auth_user\".\"password\", \"auth_user\".\"last_login\", \"auth_user\".\"is_superuser\", \"auth_user\".\"username\", \"auth_user\".\"first_name\", \"auth_user\".\"last_name\", \"auth_user\".\"email\", \"auth_user\".\"is_staff\", \"auth_user\".\"is_active\", \"auth_user\".\"date_joined\" FROM \"auth_user\" WHERE \"auth_user\".\"username\" = 1\n  COUNT: 0\n  ROWS: []\n---- 4. Tag.objects.filter(label=t)\n  SQL: SELECT \"auth_tag\".\"id\", \"auth_tag\".\"label\" FROM \"auth_tag\" WHERE \"auth_tag\".\"label\" = 1\n  COUNT: 0\n  ROWS: []\n---- 4b. Tag.objects.filter(label__in=[t])\n  SQL: SELECT \"auth_tag\".\"id\", \"auth_tag\".\"label\" FROM \"auth_tag\" WHERE \"auth_tag\".\"label\" IN (1)\n  COUNT: 0\n  ROWS: []\n---- 4c. Tag.objects.filter(label=SimpleLazyObject(lambda: t))\n  SQL: SELECT \"auth_tag\".\"id\", \"auth_tag\".\"label\" FROM \"auth_tag\" WHERE \"auth_tag\".\"label\" = 1\n  COUNT: 0\n  ROWS: []",
+     "note": "CANDIDATE (/testbed) items 1-4: every CharField-vs-model-instance lookup compiles to the instance's PK (1) instead of str(instance); all counts 0. user.username='testuser', t.label='hello'.",
+     "round": 13,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E11",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C38",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "buggy"
+      ],
+      "script": "/tmp/sdsl_work/meta_pk_paths.py"
+     },
+     "content": "---- 1. User.objects.filter(username=user)\n  SQL: SELECT \"auth_user\".\"id\", \"auth_user\".\"password\", \"auth_user\".\"last_login\", \"auth_user\".\"is_superuser\", \"auth_user\".\"username\", \"auth_user\".\"first_name\", \"auth_user\".\"last_name\", \"auth_user\".\"email\", \"auth_user\".\"is_staff\", \"auth_user\".\"is_active\", \"auth_user\".\"date_joined\" FROM \"auth_user\" WHERE \"auth_user\".\"username\" = testuser\n  COUNT: 1\n  ROWS: [1]\n---- 2. User.objects.filter(username__in=[user])\n  SQL: SELECT \"auth_user\".\"id\", \"auth_user\".\"password\", \"auth_user\".\"last_login\", \"auth_user\".\"is_superuser\", \"auth_user\".\"username\", \"auth_user\".\"first_name\", \"auth_user\".\"last_name\", \"auth_user\".\"email\", \"auth_user\".\"is_staff\", \"auth_user\".\"is_active\", \"auth_user\".\"date_joined\" FROM \"auth_user\" WHERE \"auth_user\".\"username\" IN (testuser)\n  COUNT: 1\n  ROWS: [1]\n---- 3. User.objects.filter(username=SimpleLazyObject(lambda: user))\n  SQL: SELECT \"auth_user\".\"id\", \"auth_user\".\"password\", \"auth_user\".\"last_login\", \"auth_user\".\"is_superuser\", \"auth_user\".\"username\", \"auth_user\".\"first_name\", \"auth_user\".\"last_name\", \"auth_user\".\"email\", \"auth_user\".\"is_staff\", \"auth_user\".\"is_active\", \"auth_user\".\"date_joined\" FROM \"auth_user\" WHERE \"auth_user\".\"username\" = testuser\n  COUNT: 1\n  ROWS: [1]\n---- 4. Tag.objects.filter(label=t)\n  SQL: SELECT \"auth_tag\".\"id\", \"auth_tag\".\"label\" FROM \"auth_tag\" WHERE \"auth_tag\".\"label\" = Tag object (1)\n  COUNT: 0\n  ROWS: []\n---- 4b. Tag.objects.filter(label__in=[t])\n  SQL: SELECT \"auth_tag\".\"id\", \"auth_tag\".\"label\" FROM \"auth_tag\" WHERE \"auth_tag\".\"label\" IN (Tag object (1))\n  COUNT: 0\n  ROWS: []\n---- 4c. Tag.objects.filter(label=SimpleLazyObject(lambda: t))\n  SQL: SELECT \"auth_tag\".\"id\", \"auth_tag\".\"label\" FROM \"auth_tag\" WHERE \"auth_tag\".\"label\" = Tag object (1)\n  COUNT: 0\n  ROWS: []",
+     "note": "BUGGY (/tmp/sdsl_work/buggy_repo) items 1-4: items 1-3 compare username against str(user)='testuser' and return COUNT 1 (correct match); candidate returned COUNT 0. Item 4 compares label against str(t)='Tag object (1)' -> COUNT 0 on both versions.",
+     "round": 13,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E12",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C41",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "candidate"
+      ],
+      "script": "/tmp/sdsl_work/meta_pk_paths2.py"
+     },
+     "content": "---- 6a. User.objects.filter(pk=user)\n  SQL: SELECT \"auth_user\".\"id\", \"auth_user\".\"password\", \"auth_user\".\"last_login\", \"auth_user\".\"is_superuser\", \"auth_user\".\"username\", \"auth_user\".\"first_name\", \"auth_user\".\"last_name\", \"auth_user\".\"email\", \"auth_user\".\"is_staff\", \"auth_user\".\"is_active\", \"auth_user\".\"date_joined\" FROM \"auth_user\" WHERE \"auth_user\".\"id\" = 1\n  COUNT: 1\n  ROWS: [1]\n---- 6b. User.objects.filter(id=user)\n  SQL: SELECT \"auth_user\".\"id\", \"auth_user\".\"password\", \"auth_user\".\"last_login\", \"auth_user\".\"is_superuser\", \"auth_user\".\"username\", \"auth_user\".\"first_name\", \"auth_user\".\"last_name\", \"auth_user\".\"email\", \"auth_user\".\"is_staff\", \"auth_user\".\"is_active\", \"auth_user\".\"date_joined\" FROM \"auth_user\" WHERE \"auth_user\".\"id\" = 1\n  COUNT: 1\n  ROWS: [1]\n---- 6c. User.objects.filter(pk=SimpleLazyObject(lambda: user))\n  SQL: SELECT \"auth_user\".\"id\", \"auth_user\".\"password\", \"auth_user\".\"last_login\", \"auth_user\".\"is_superuser\", \"auth_user\".\"username\", \"auth_user\".\"first_name\", \"auth_user\".\"last_name\", \"auth_user\".\"email\", \"auth_user\".\"is_staff\", \"auth_user\".\"is_active\", \"auth_user\".\"date_joined\" FROM \"auth_user\" WHERE \"auth_user\".\"id\" = 1\n  COUNT: 1\n  ROWS: [1]\n---- 6d. User.objects.filter(pk__in=[user])\n  SQL: SELECT \"auth_user\".\"id\", \"auth_user\".\"password\", \"auth_user\".\"last_login\", \"auth_user\".\"is_superuser\", \"auth_user\".\"username\", \"auth_user\".\"first_name\", \"auth_user\".\"last_name\", \"auth_user\".\"email\", \"auth_user\".\"is_staff\", \"auth_user\".\"is_active\", \"auth_user\".\"date_joined\" FROM \"auth_user\" WHERE \"auth_user\".\"id\" IN (1)\n  COUNT: 1\n  ROWS: [1]\n---- 6e. User.objects.filter(pk=user.pk)  [control]\n  SQL: SELECT \"auth_user\".\"id\", \"auth_user\".\"password\", \"auth_user\".\"last_login\", \"auth_user\".\"is_superuser\", \"auth_user\".\"username\", \"auth_user\".\"first_name\", \"auth_user\".\"last_name\", \"auth_user\".\"email\", \"auth_user\".\"is_staff\", \"auth_user\".\"is_active\", \"auth_user\".\"date_joined\" FROM \"auth_user\" WHERE \"auth_user\".\"id\" = 1\n  COUNT: 1\n  ROWS: [1]\n---- 5. save a model instance into a CharField, then read back\n  Tag instance: saved ok; stored text = '1'\n  User instance: saved ok; stored text = '1'\n---- direct get_prep_value on CharField('label')\n  <Tag: Tag object (1)> -> '1'\n  <SimpleLazyObject: <Tag: Tag object (1)>> -> '1'\n  'hello' -> 'hello'\n---- direct get_prep_value on IntegerField('id')\n  <User: testuser> -> 1\n  <SimpleLazyObject: <User: testuser>> -> 1\n  1 -> 1",
+     "note": "CANDIDATE items 5-6: pk/id lookups with a model instance now work (WHERE id = 1, COUNT 1) where buggy raised TypeError. Saving a model instance into a CharField stores the PK string '1' (both Tag and User instances).",
+     "round": 13,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E13",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C40",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "buggy"
+      ],
+      "script": "/tmp/sdsl_work/meta_pk_paths2.py"
+     },
+     "content": "---- 6a. User.objects.filter(pk=user)\n  QUERY BUILD ERROR: TypeError: Field 'id' expected a number but got <User: testuser>.\n---- 6b. User.objects.filter(id=user)\n  QUERY BUILD ERROR: TypeError: Field 'id' expected a number but got <User: testuser>.\n---- 6c. User.objects.filter(pk=SimpleLazyObject(lambda: user))\n  QUERY BUILD ERROR: TypeError: Field 'id' expected a number but got <SimpleLazyObject: <User: testuser>>.\n---- 6d. User.objects.filter(pk__in=[user])\n  QUERY BUILD ERROR: TypeError: Field 'id' expected a number but got <User: testuser>.\n---- 6e. User.objects.filter(pk=user.pk)  [control]\n  SQL: SELECT \"auth_user\".\"id\", \"auth_user\".\"password\", \"auth_user\".\"last_login\", \"auth_user\".\"is_superuser\", \"auth_user\".\"username\", \"auth_user\".\"first_name\", \"auth_user\".\"last_name\", \"auth_user\".\"email\", \"auth_user\".\"is_staff\", \"auth_user\".\"is_active\", \"auth_user\".\"date_joined\" FROM \"auth_user\" WHERE \"auth_user\".\"id\" = 1\n  COUNT: 1\n  ROWS: [1]\n---- 5. save a model instance into a CharField, then read back\n  Tag instance: saved ok; stored text = 'Tag object (1)'\n  User instance: saved ok; stored text = 'testuser'\n---- direct get_prep_value on CharField('label')\n  <Tag: Tag object (1)> -> 'Tag object (1)'\n  <SimpleLazyObject: <Tag: Tag object (1)>> -> 'Tag object (1)'\n  'hello' -> 'hello'\n---- direct get_prep_value on IntegerField('id')\n  <User: testuser> ERROR: TypeError: Field 'id' expected a number but got <User: testuser>.\n  <SimpleLazyObject: <User: testuser>> ERROR: TypeError: Field 'id' expected a number but got <SimpleLazyObject: <User: testuser>>.\n  1 -> 1",
+     "note": "BUGGY items 5-6: pk/id lookups with a model instance raise TypeError (no query built); saving a model instance into a CharField stores str(instance) ('Tag object (1)' / 'testuser'), whereas candidate stored '1' in both cases.",
+     "round": 13,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E14",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C48",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "candidate"
+      ],
+      "script": "/tmp/sdsl_work/false_positive_check2.py"
+     },
+     "content": "---- Tag.objects.filter(label=t1)   [t1.pk=1, t1.label='1']\n  SQL: SELECT \"auth_tag\".\"id\", \"auth_tag\".\"label\" FROM \"auth_tag\" WHERE \"auth_tag\".\"label\" = 1\n  COUNT: 1  ROWS: [(1, '1')]\n---- Tag.objects.filter(label=SimpleLazyObject(lambda: t1))\n  SQL: SELECT \"auth_tag\".\"id\", \"auth_tag\".\"label\" FROM \"auth_tag\" WHERE \"auth_tag\".\"label\" = 1\n  COUNT: 1  ROWS: [(1, '1')]\n---- Tag.objects.filter(label__in=[t1])\n  SQL: SELECT \"auth_tag\".\"id\", \"auth_tag\".\"label\" FROM \"auth_tag\" WHERE \"auth_tag\".\"label\" IN (1)\n  COUNT: 1  ROWS: [(1, '1')]\n---- Tag.objects.filter(label='1')  [control]\n  SQL: SELECT \"auth_tag\".\"id\", \"auth_tag\".\"label\" FROM \"auth_tag\" WHERE \"auth_tag\".\"label\" = 1\n  COUNT: 1  ROWS: [(1, '1')]",
+     "note": "CANDIDATE: with t1.pk=1 and t1.label='1', the pk substitution makes filter(label=t1) match a row (COUNT 1) purely because the pk string equals the label.",
+     "round": 13,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E15",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C49",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "buggy"
+      ],
+      "script": "/tmp/sdsl_work/false_positive_check2.py"
+     },
+     "content": "---- Tag.objects.filter(label=t1)   [t1.pk=1, t1.label='1']\n  SQL: SELECT \"auth_tag\".\"id\", \"auth_tag\".\"label\" FROM \"auth_tag\" WHERE \"auth_tag\".\"label\" = Tag object (1)\n  COUNT: 0  ROWS: []\n---- Tag.objects.filter(label=SimpleLazyObject(lambda: t1))\n  SQL: SELECT \"auth_tag\".\"id\", \"auth_tag\".\"label\" FROM \"auth_tag\" WHERE \"auth_tag\".\"label\" = Tag object (1)\n  COUNT: 0  ROWS: []\n---- Tag.objects.filter(label__in=[t1])\n  SQL: SELECT \"auth_tag\".\"id\", \"auth_tag\".\"label\" FROM \"auth_tag\" WHERE \"auth_tag\".\"label\" IN (Tag object (1))\n  COUNT: 0  ROWS: []\n---- Tag.objects.filter(label='1')  [control]\n  SQL: SELECT \"auth_tag\".\"id\", \"auth_tag\".\"label\" FROM \"auth_tag\" WHERE \"auth_tag\".\"label\" = 1\n  COUNT: 1  ROWS: [(1, '1')]",
+     "note": "BUGGY, same data: filter(label=t1) compares against str(t1)='Tag object (1)' -> COUNT 0, whereas candidate returned COUNT 1 (a match produced only by the pk substitution).",
+     "round": 13,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E16",
+     "kind": "tool_result",
+     "role": "specification",
+     "result_id": "C10",
+     "tool": "search_method_in_class",
+     "tool_args": {
+      "cls": "CharField",
+      "m": "get_prep_value"
+     },
+     "content": "CharField.get_prep_value (django/db/models/fields/__init__.py:1038-1040):\ndjango/db/models/fields/__init__.py:1038|     def get_prep_value(self, value):\ndjango/db/models/fields/__init__.py:1039|         value = super().get_prep_value(value)\ndjango/db/models/fields/__init__.py:1040|         return self.to_python(value)",
+     "note": "CharField.get_prep_value calls super() (the patched Field.get_prep_value) then to_python, which for a non-str returns str(value) -- so the pk int produced by the new `_meta` branch becomes the string '1' used in the SQL.",
+     "round": 13
+    },
+    {
+     "id": "E17",
+     "kind": "code",
+     "role": "specification",
+     "file": "django/db/models/lookups.py",
+     "start_line": 70,
+     "end_line": 75,
+     "content": "    def get_prep_lookup(self):\n        if hasattr(self.rhs, 'resolve_expression'):\n            return self.rhs\n        if self.prepare_rhs and hasattr(self.lhs.output_field, 'get_prep_value'):\n            return self.lhs.output_field.get_prep_value(self.rhs)\n        return self.rhs",
+     "note": "Lookup.get_prep_lookup: for a direct value on a plain field, the rhs goes through `self.lhs.output_field.get_prep_value(self.rhs)` -- the path exercised by filter(username=user) and filter(label=t).",
+     "round": 14
+    }
+   ],
+   "new_evidence_ids": [
+    "E10",
+    "E11",
+    "E12",
+    "E13",
+    "E14",
+    "E15",
+    "E16",
+    "E17"
+   ],
+   "errors": [],
+   "seconds": 56.1
+  },
+  {
+   "request": "Run parts of Django's own test suite on BOTH versions (candidate from /testbed, buggy from /tmp/sdsl_work/buggy_repo) and report which tests fail on each. Specifically run these test modules with the repo's runtests.py (or `python tests/runtests.py <label>`):\n- lookup\n- model_fields\n- queries\n- expressions\n- foreign_object\n- basic (or `filter` related)\nReport, per version, the list of failing test ids (or \"all pass\"). I want to know whether the candidate's new `if hasattr(value, '_meta'): value = value.pk` rule in Field.get_prep_value breaks any existing Django tests that the buggy version passes. If runtests is too slow, at least run `lookup`, `model_fields`, and `queries`.",
+   "ended_by": "report",
+   "rounds": 15,
+   "report": {
+    "evidence_ids": [
+     "C52",
+     "C53",
+     "C58",
+     "C59",
+     "C61",
+     "C70",
+     "C63",
+     "C71",
+     "C64",
+     "C66",
+     "C69",
+     "C60",
+     "C62",
+     "C65",
+     "C67",
+     "C68"
+    ],
+    "summary": "Ran the repo's own runner on both versions. Candidate runs: `python tests/runtests.py <label> --parallel 1 -v 1` (reports \"Testing against Django installed in '/testbed/django'\"). Buggy runs: a wrapper script that inserts /tmp/sdsl_work/buggy_repo and /tmp/sdsl_work/buggy_repo/tests on sys.path, chdirs there and runpy's /tmp/sdsl_work/buggy_repo/tests/runtests.py (reports \"Testing against Django installed in '/tmp/sdsl_work/buggy_repo/django'\"). Both use sqlite.\n\nPER-MODULE RESULTS\n\nlookup\n- candidate: \"Ran 48 tests ... OK\" (C52)\n- buggy: \"Ran 48 tests ... OK\" (C58)\n=> all pass on both.\n\nmodel_fields\n- candidate: \"Ran 323 tests in 0.280s / FAILED (errors=1, skipped=2)\" \u2014 failing id: `model_fields.test_floatfield.TestFloatField.test_float_validates_object` (ERROR: `django.db.utils.IntegrityError: NOT NULL constraint failed: model_fields_floatmodel.size`, raised at `tests/model_fields/test_floatfield.py:15 instance.save()` inside `with self.assertRaises(TypeError)`) (C53)\n- buggy: \"Ran 323 tests in 0.278s / OK (skipped=2)\" (C59)\n=> candidate introduces 1 new error that buggy passes.\n\nqueries\n- candidate: \"Ran 383 tests in 0.860s / OK (skipped=14, expected failures=2)\" (C61)\n- buggy: \"Ran 383 tests in 0.834s / OK (skipped=14, expected failures=2)\" (C70)\n=> all pass on both.\n\nexpressions\n- candidate: \"Ran 143 tests in 0.172s / OK (skipped=2)\" (C63)\n- buggy: \"Ran 143 tests in 0.169s / OK (skipped=2)\" (C71)\n=> all pass on both.\n\nforeign_object\n- candidate: \"Ran 33 tests in 0.087s / FAILED (failures=1, errors=1)\" (C64):\n  * ERROR `foreign_object.tests.MultiColumnFKTests.test_reverse_query_returns_correct_result` \u2014 `foreign_object.models.person.Membership.MultipleObjectsReturned: get() returned more than one Membership -- it returned 2!` at `tests/foreign_object/tests.py:69 membership = self.bob.membership_set.get()`\n  * FAIL `foreign_object.tests.MultiColumnFKTests.test_forward_in_lookup_filters_correctly` \u2014 `AssertionError: Lists differ: [2, 3] != [2]` at `tests/foreign_object/tests.py:133` (the assertion at lines 129-134: `Membership.objects.filter(person__in=[self.george, self.jim])` expected only `self.jim.id`)\n- buggy: \"Ran 33 tests in 0.075s / OK\" (C66)\n=> candidate introduces 1 failure + 1 error that buggy passes.\n\nbasic\n- candidate: \"Ran 58 tests in 0.062s / OK (skipped=2)\" (C69). (Buggy not run for `basic` before the round limit.)\n\nRelevant model definitions for the foreign_object regressions (C68): `Person.person_country_id = models.IntegerField()` and `Membership.person_id = models.IntegerField()` with `person = models.ForeignObject(Person, from_fields=['person_id','membership_country'], to_fields=['id','person_country_id'])` \u2014 i.e. multi-column relations whose target columns are IntegerFields, the same field type the new `_meta`\u2192pk rule now rewrites.\n\nRelevant source for the model_fields error: `FloatField.get_prep_value` (django/db/models/fields/__init__.py:1691-1700) calls `super().get_prep_value(value)` first and then `float(value)`; the test (tests/model_fields/test_floatfield.py:9-33) sets `instance.size = instance` and expects `TypeError` on save. With the candidate's `hasattr(value, '_meta') -> value.pk` branch, the model instance is replaced by its pk (None for the unsaved instance) before `float()` is reached, so no TypeError is raised and the save proceeds to the NOT NULL violation.\n\nSummary of failing ids per version:\n- candidate: model_fields.test_floatfield.TestFloatField.test_float_validates_object (ERROR); foreign_object.tests.MultiColumnFKTests.test_reverse_query_returns_correct_result (ERROR); foreign_object.tests.MultiColumnFKTests.test_forward_in_lookup_filters_correctly (FAIL).\n- buggy: none in lookup, model_fields, queries, expressions, foreign_object (all OK).",
+    "unclear": "`basic` was only run on the candidate (OK, 58 tests); the buggy run of `basic` was not executed before the round limit. Also, the first candidate attempt `python tests/runtests.py tests/runtests.py lookup ...` failed with `TypeError: 'NoneType' object is not iterable` because the script path was passed as a test label (C51) \u2014 that was a harness invocation error, not a test result, and was corrected in C52."
+   },
+   "summary": "Ran the repo's own runner on both versions. Candidate runs: `python tests/runtests.py <label> --parallel 1 -v 1` (reports \"Testing against Django installed in '/testbed/django'\"). Buggy runs: a wrapper script that inserts /tmp/sdsl_work/buggy_repo and /tmp/sdsl_work/buggy_repo/tests on sys.path, chdirs there and runpy's /tmp/sdsl_work/buggy_repo/tests/runtests.py (reports \"Testing against Django installed in '/tmp/sdsl_work/buggy_repo/django'\"). Both use sqlite.\n\nPER-MODULE RESULTS\n\nlookup\n- candidate: \"Ran 48 tests ... OK\" (C52)\n- buggy: \"Ran 48 tests ... OK\" (C58)\n=> all pass on both.\n\nmodel_fields\n- candidate: \"Ran 323 tests in 0.280s / FAILED (errors=1, skipped=2)\" \u2014 failing id: `model_fields.test_floatfield.TestFloatField.test_float_validates_object` (ERROR: `django.db.utils.IntegrityError: NOT NULL constraint failed: model_fields_floatmodel.size`, raised at `tests/model_fields/test_floatfield.py:15 instance.save()` inside `with self.assertRaises(TypeError)`) (C53)\n- buggy: \"Ran 323 tests in 0.278s / OK (skipped=2)\" (C59)\n=> candidate introduces 1 new error that buggy passes.\n\nqueries\n- candidate: \"Ran 383 tests in 0.860s / OK (skipped=14, expected failures=2)\" (C61)\n- buggy: \"Ran 383 tests in 0.834s / OK (skipped=14, expected failures=2)\" (C70)\n=> all pass on both.\n\nexpressions\n- candidate: \"Ran 143 tests in 0.172s / OK (skipped=2)\" (C63)\n- buggy: \"Ran 143 tests in 0.169s / OK (skipped=2)\" (C71)\n=> all pass on both.\n\nforeign_object\n- candidate: \"Ran 33 tests in 0.087s / FAILED (failures=1, errors=1)\" (C64):\n  * ERROR `foreign_object.tests.MultiColumnFKTests.test_reverse_query_returns_correct_result` \u2014 `foreign_object.models.person.Membership.MultipleObjectsReturned: get() returned more than one Membership -- it returned 2!` at `tests/foreign_object/tests.py:69 membership = self.bob.membership_set.get()`\n  * FAIL `foreign_object.tests.MultiColumnFKTests.test_forward_in_lookup_filters_correctly` \u2014 `AssertionError: Lists differ: [2, 3] != [2]` at `tests/foreign_object/tests.py:133` (the assertion at lines 129-134: `Membership.objects.filter(person__in=[self.george, self.jim])` expected only `self.jim.id`)\n- buggy: \"Ran 33 tests in 0.075s / OK\" (C66)\n=> candidate introduces 1 failure + 1 error that buggy passes.\n\nbasic\n- candidate: \"Ran 58 tests in 0.062s / OK (skipped=2)\" (C69). (Buggy not run for `basic` before the round limit.)\n\nRelevant model definitions for the foreign_object regressions (C68): `Person.person_country_id = models.IntegerField()` and `Membership.person_id = models.IntegerField()` with `person = models.ForeignObject(Person, from_fields=['person_id','membership_country'], to_fields=['id','person_country_id'])` \u2014 i.e. multi-column relations whose target columns are IntegerFields, the same field type the new `_meta`\u2192pk rule now rewrites.\n\nRelevant source for the model_fields error: `FloatField.get_prep_value` (django/db/models/fields/__init__.py:1691-1700) calls `super().get_prep_value(value)` first and then `float(value)`; the test (tests/model_fields/test_floatfield.py:9-33) sets `instance.size = instance` and expects `TypeError` on save. With the candidate's `hasattr(value, '_meta') -> value.pk` branch, the model instance is replaced by its pk (None for the unsaved instance) before `float()` is reached, so no TypeError is raised and the save proceeds to the NOT NULL violation.\n\nSummary of failing ids per version:\n- candidate: model_fields.test_floatfield.TestFloatField.test_float_validates_object (ERROR); foreign_object.tests.MultiColumnFKTests.test_reverse_query_returns_correct_result (ERROR); foreign_object.tests.MultiColumnFKTests.test_forward_in_lookup_filters_correctly (FAIL).\n- buggy: none in lookup, model_fields, queries, expressions, foreign_object (all OK).",
+   "unclear": "`basic` was only run on the candidate (OK, 58 tests); the buggy run of `basic` was not executed before the round limit. Also, the first candidate attempt `python tests/runtests.py tests/runtests.py lookup ...` failed with `TypeError: 'NoneType' object is not iterable` because the script path was passed as a test label (C51) \u2014 that was a harness invocation error, not a test result, and was corrected in C52.",
+   "evidence": [],
+   "new_evidence_ids": [],
+   "errors": [],
+   "seconds": 49.5
+  },
+  {
+   "request": "In the repository at /testbed (and /tmp/sdsl_work/buggy_repo), find the commit 35431298226165986ad07e91f9d3aca721ff38ec mentioned in the issue (use `git log`/`git show` if the git history is available). Report what that commit changed (files and the relevant diff hunks), especially anything in django/db/models/sql/query.py, django/db/models/lookups.py, django/db/models/fields/related_lookups.py, or django/db/models/expressions.py. I want to understand which preexisting behavior was lost, i.e. where SimpleLazyObject used to be resolved before reaching Field.get_prep_value. If git history is unavailable, instead search the current source for places that resolve SimpleLazyObject / LazyObject in the query-building path (e.g. `resolve_lookup_value`, `build_filter`, `get_normalized_value`, `Lookup.get_prep_lookup`) and report the relevant code.",
+   "ended_by": "report",
+   "rounds": 15,
+   "report": {
+    "evidence_ids": [
+     "C78",
+     "C80",
+     "C84",
+     "C86",
+     "C73"
+    ],
+    "summary": "GIT HISTORY IS AVAILABLE in /testbed (`.git` exists; `git log --oneline -5` works, HEAD is `a2ad2e2b87 SWE-bench`). /tmp/sdsl_work/buggy_repo has NO `.git` (\"fatal: not a git repository\"), so history can only be inspected from /testbed.\n\nCOMMIT 35431298226165986ad07e91f9d3aca721ff38ec (C78, C80)\nAuthor: Simon Charette, Date: Wed Mar 6 01:05:55 2019 -0500\nMessage: \"Refs #27149 -- Moved subquery expression resolving to Query. This makes Subquery a thin wrapper over Query and makes sure it respects the Expression source expression API by accepting the same number of expressions as it returns. Refs #30188. It also makes OuterRef usable in Query without Subquery wrapping. This should allow Query's internals to more easily perform subquery push downs during split_exclude(). Refs #21703.\"\n\nFiles changed (4 files, 52 insertions, 57 deletions):\n- django/db/models/expressions.py (64 lines changed)\n- django/db/models/sql/query.py (28 lines changed)\n- django/db/models/sql/where.py (15 lines added)\n- tests/queries/tests.py (2 lines changed)\n\nNOT touched by this commit: django/db/models/lookups.py, django/db/models/fields/related_lookups.py, django/db/models/fields/__init__.py. So the commit did not itself add or remove any SimpleLazyObject handling in Field.get_prep_value or in the related-lookup normalization.\n\nRELEVANT HUNKS (C80)\n1. expressions.py \u2014 `Subquery` was reduced to a thin wrapper: added `get_source_expressions()` returning `[self.query]`, `set_source_expressions()`, `_resolve_output_field()` now `return self.query.output_field`, and a new `external_aliases` property. DELETED the whole `Subquery.resolve_expression()` method, which previously did:\n   - `clone = self.copy(); clone.is_summary = summarize; clone.query.bump_prefix(query)`\n   - a nested `resolve_all(child)` / `resolve(child)` pair that walked `clone.query.where` children and rewrote `child.rhs = resolve(child.rhs)` for anything with `resolve_expression`, and\n   - `resolve_all(clone.query.where)` plus a loop over `clone.query.annotations` re-resolving nested `Subquery` values.\n   Also deleted `Subquery.relabeled_clone()`; `as_sql` changed from `self.query.get_compiler(connection=connection).as_sql()` to `self.query.as_sql(compiler, connection)`.\n2. sql/query.py \u2014 `class Query:` became `class Query(BaseExpression):`; added an `output_field` property (from `self.select[0].field` or the single `annotation_select` value); `local_recursion_limit` changed 127 -> 67; and `Query.clone()` gained the resolving work that used to live in `Subquery.resolve_expression`:\n   `clone.where.resolve_expression(query, *args, **kwargs)`, then for each `clone.annotations` item `resolved = value.resolve_expression(query, *args, **kwargs)` with `resolved.external_aliases.update(clone.alias_map)`, then `clone.external_aliases.update(...)` for the outer query's aliases.\n3. sql/where.py \u2014 `WhereNode.resolve_expression()` now calls a new `clone._resolve_node(clone, *args, **kwargs)`; added `_resolve_rhs(rhs, query, ...)` (`if hasattr(rhs, 'resolve_expression'): rhs = rhs.resolve_expression(...)`) and `_resolve_node(cls, node, ...)` which recurses into `node.children` and rewrites `node.rhs = cls._resolve_rhs(node.rhs, ...)`.\n4. tests/queries/tests.py \u2014 `test_avoid_infinite_loop_on_too_many_subqueries` updated 127 -> 67.\n\nWHERE THE PRE-COMMIT RESOLUTION HAPPENED (C84, C86)\n- Pre-commit `Query.resolve_lookup_value(self, value, can_reuse, allow_joins, simple_col)` (query.py:1005-1023 at the parent commit) resolved `value` if `hasattr(value, 'resolve_expression')` (passing `simple_col` for `F`), and for `list`/`tuple` iterated the items resolving each in place.\n- Pre-commit `build_filter` (query.py:1139-1238) called `value = self.resolve_lookup_value(value, can_reuse, allow_joins, simple_col)` at line 1187, before `build_lookup(lookups, col, value)` at line 1236.\n- Current (post-commit) `Query.resolve_lookup_value(self, value, can_reuse, allow_joins)` (django/db/models/sql/query.py:1062-1074, C73) no longer takes `simple_col`; it resolves `value.resolve_expression(self, reuse=can_reuse, allow_joins=allow_joins, summarize=False)` and, for iterables, returns `type(value)(self.resolve_lookup_value(sub_value, ...) for sub_value in value)`; `build_filter` still calls it at query.py:1265 before `build_lookup`.\n\nSo the behavior that moved is: subquery/expression resolving of filter RHS values was relocated from `Subquery.resolve_expression` (which walked `query.where` children and rewrote `child.rhs`) into `Query.clone()` + `WhereNode.resolve_expression`/`_resolve_node`. Both the pre- and post-commit code only rewrite an rhs that has `resolve_expression`; neither the removed nor the added code contains any SimpleLazyObject/LazyObject-specific unwrapping, and the commit touched none of lookups.py, related_lookups.py or fields/__init__.py.",
+    "unclear": "I did not get to run the parent commit's code to demonstrate empirically where a SimpleLazyObject was resolved pre-commit (the round limit was reached). The static reading shows the removed `Subquery.resolve_expression`/`resolve_all`/`resolve` path and the added `Query.clone()`/`WhereNode._resolve_node` path both gate on `hasattr(rhs, 'resolve_expression')`, and neither contains explicit SimpleLazyObject handling; a SimpleLazyObject wrapping a model instance does not itself define `resolve_expression` (LazyObject proxies attribute access via `__getattr__ = new_method_proxy(getattr)`), so the exact pre-commit resolution point for the issue's SimpleLazyObject is not established by the evidence gathered here."
+   },
+   "summary": "GIT HISTORY IS AVAILABLE in /testbed (`.git` exists; `git log --oneline -5` works, HEAD is `a2ad2e2b87 SWE-bench`). /tmp/sdsl_work/buggy_repo has NO `.git` (\"fatal: not a git repository\"), so history can only be inspected from /testbed.\n\nCOMMIT 35431298226165986ad07e91f9d3aca721ff38ec (C78, C80)\nAuthor: Simon Charette, Date: Wed Mar 6 01:05:55 2019 -0500\nMessage: \"Refs #27149 -- Moved subquery expression resolving to Query. This makes Subquery a thin wrapper over Query and makes sure it respects the Expression source expression API by accepting the same number of expressions as it returns. Refs #30188. It also makes OuterRef usable in Query without Subquery wrapping. This should allow Query's internals to more easily perform subquery push downs during split_exclude(). Refs #21703.\"\n\nFiles changed (4 files, 52 insertions, 57 deletions):\n- django/db/models/expressions.py (64 lines changed)\n- django/db/models/sql/query.py (28 lines changed)\n- django/db/models/sql/where.py (15 lines added)\n- tests/queries/tests.py (2 lines changed)\n\nNOT touched by this commit: django/db/models/lookups.py, django/db/models/fields/related_lookups.py, django/db/models/fields/__init__.py. So the commit did not itself add or remove any SimpleLazyObject handling in Field.get_prep_value or in the related-lookup normalization.\n\nRELEVANT HUNKS (C80)\n1. expressions.py \u2014 `Subquery` was reduced to a thin wrapper: added `get_source_expressions()` returning `[self.query]`, `set_source_expressions()`, `_resolve_output_field()` now `return self.query.output_field`, and a new `external_aliases` property. DELETED the whole `Subquery.resolve_expression()` method, which previously did:\n   - `clone = self.copy(); clone.is_summary = summarize; clone.query.bump_prefix(query)`\n   - a nested `resolve_all(child)` / `resolve(child)` pair that walked `clone.query.where` children and rewrote `child.rhs = resolve(child.rhs)` for anything with `resolve_expression`, and\n   - `resolve_all(clone.query.where)` plus a loop over `clone.query.annotations` re-resolving nested `Subquery` values.\n   Also deleted `Subquery.relabeled_clone()`; `as_sql` changed from `self.query.get_compiler(connection=connection).as_sql()` to `self.query.as_sql(compiler, connection)`.\n2. sql/query.py \u2014 `class Query:` became `class Query(BaseExpression):`; added an `output_field` property (from `self.select[0].field` or the single `annotation_select` value); `local_recursion_limit` changed 127 -> 67; and `Query.clone()` gained the resolving work that used to live in `Subquery.resolve_expression`:\n   `clone.where.resolve_expression(query, *args, **kwargs)`, then for each `clone.annotations` item `resolved = value.resolve_expression(query, *args, **kwargs)` with `resolved.external_aliases.update(clone.alias_map)`, then `clone.external_aliases.update(...)` for the outer query's aliases.\n3. sql/where.py \u2014 `WhereNode.resolve_expression()` now calls a new `clone._resolve_node(clone, *args, **kwargs)`; added `_resolve_rhs(rhs, query, ...)` (`if hasattr(rhs, 'resolve_expression'): rhs = rhs.resolve_expression(...)`) and `_resolve_node(cls, node, ...)` which recurses into `node.children` and rewrites `node.rhs = cls._resolve_rhs(node.rhs, ...)`.\n4. tests/queries/tests.py \u2014 `test_avoid_infinite_loop_on_too_many_subqueries` updated 127 -> 67.\n\nWHERE THE PRE-COMMIT RESOLUTION HAPPENED (C84, C86)\n- Pre-commit `Query.resolve_lookup_value(self, value, can_reuse, allow_joins, simple_col)` (query.py:1005-1023 at the parent commit) resolved `value` if `hasattr(value, 'resolve_expression')` (passing `simple_col` for `F`), and for `list`/`tuple` iterated the items resolving each in place.\n- Pre-commit `build_filter` (query.py:1139-1238) called `value = self.resolve_lookup_value(value, can_reuse, allow_joins, simple_col)` at line 1187, before `build_lookup(lookups, col, value)` at line 1236.\n- Current (post-commit) `Query.resolve_lookup_value(self, value, can_reuse, allow_joins)` (django/db/models/sql/query.py:1062-1074, C73) no longer takes `simple_col`; it resolves `value.resolve_expression(self, reuse=can_reuse, allow_joins=allow_joins, summarize=False)` and, for iterables, returns `type(value)(self.resolve_lookup_value(sub_value, ...) for sub_value in value)`; `build_filter` still calls it at query.py:1265 before `build_lookup`.\n\nSo the behavior that moved is: subquery/expression resolving of filter RHS values was relocated from `Subquery.resolve_expression` (which walked `query.where` children and rewrote `child.rhs`) into `Query.clone()` + `WhereNode.resolve_expression`/`_resolve_node`. Both the pre- and post-commit code only rewrite an rhs that has `resolve_expression`; neither the removed nor the added code contains any SimpleLazyObject/LazyObject-specific unwrapping, and the commit touched none of lookups.py, related_lookups.py or fields/__init__.py.",
+   "unclear": "I did not get to run the parent commit's code to demonstrate empirically where a SimpleLazyObject was resolved pre-commit (the round limit was reached). The static reading shows the removed `Subquery.resolve_expression`/`resolve_all`/`resolve` path and the added `Query.clone()`/`WhereNode._resolve_node` path both gate on `hasattr(rhs, 'resolve_expression')`, and neither contains explicit SimpleLazyObject handling; a SimpleLazyObject wrapping a model instance does not itself define `resolve_expression` (LazyObject proxies attribute access via `__getattr__ = new_method_proxy(getattr)`), so the exact pre-commit resolution point for the issue's SimpleLazyObject is not established by the evidence gathered here.",
+   "evidence": [],
+   "new_evidence_ids": [],
+   "errors": [],
+   "seconds": 46.7
+  }
+ ],
+ "investigator_notes": {
+  "index_build": "indexed 6816 classes, 23415 functions; 0 files not parsed",
+  "index_build_patched": "indexed 6816 classes, 23415 functions; 0 files not parsed",
+  "benzi_fingerprint": {
+   "same": true,
+   "only_local": [],
+   "only_sandbox": [],
+   "different": []
+  },
+  "benzi": "on (candidate copy)"
+ },
+ "errors": [
+  "'deepseek/deepseek-v4.1-flash-1017': finish_reason='length', no usable answer; saved to failed/",
+  "'deepseek/deepseek-v4.1-flash-1017': finish_reason='length', no usable answer; saved to failed/",
+  "'deepseek/deepseek-v4.1-flash-1017': finish_reason='length', no usable answer; saved to failed/"
+ ],
+ "prompt_version": "desa-reviewer-v2",
+ "prompt_sha256": "49539685a770f96cec7eca9827da239d1fef7a45d825a0d107cea9234e95791f",
+ "phase2_run": "20261212-203055",
+ "models": {
+  "reviewer": "deepseek/deepseek-v4.1-flash-1017",
+  "investigator": "deepseek/deepseek-v4.1-flash-1017"
+ },
+ "seconds": 782.3,
+ "llm_totals": {
+  "calls": 106,
+  "cached_calls": 0,
+  "prompt_tokens": 5726354,
+  "completion_tokens": 214066,
+  "reasoning_tokens": 189590,
+  "cost_usd": 0.079010404,
+  "failures": 3,
+  "retries": 0,
+  "seconds_waiting": 0.0,
+  "provider_mismatches": 0,
+  "loops_aborted": 0,
+  "loop_seconds": 0.0,
+  "served_providers": {
+   "Relace": 105,
+   "Together": 1
+  },
+  "by_role": {
+   "desa_reviewer": {
+    "calls": 17,
+    "cached_calls": 0,
+    "prompt_tokens": 1252157,
+    "completion_tokens": 150602,
+    "cost_usd": 0.030268919999999994
+   },
+   "desa_investigator": {
+    "calls": 89,
+    "cached_calls": 0,
+    "prompt_tokens": 4474197,
+    "completion_tokens": 63464,
+    "cost_usd": 0.048741483999999995
+   }
+  }
+ },
+ "gold_free": true
+}

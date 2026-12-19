@@ -1,0 +1,56 @@
+{
+  "instance_id": "django__django-14434",
+  "report": {
+    "observed": "WHAT THE CODE DOES (facts)\n\n1. `BaseDatabaseSchemaEditor._create_unique_sql` (django/db/backends/base/schema.py:1225-1265) builds `table = Table(model._meta.db_table, self.quote_name)` (line 1244) \u2014 a `Table` *object* \u2014 and then passes that object to `self._index_columns(table, columns, col_suffixes=(), opclasses=opclasses)` (line 1254). The same object is also used as the Statement's `table` part (line 1259), which is correct there. [E1]\n\n2. `_index_columns` (schema.py:1068-1069) forwards its `table` argument unchanged into `Columns(table, columns, self.quote_name, col_suffixes=col_suffixes)`. [E2]\n\n3. `TableColumns.references_column` / `rename_column_references` (ddl_references.py:60-74) compare `self.table == table` where the argument is a plain table-name string. `Table` defines no `__eq__` (ddl_references.py:42-57), so a `Table` object never equals a string. [E3][E15]\n\n4. Real run of the repro (C12/E7): SQL is correct \u2014 `CREATE UNIQUE INDEX \"repro_uniq_name\" ON \"repro_uniquemodel\" (\"name\")` \u2014 but `columns part .table` is `<Table '\"repro_uniquemodel\"'>`, `columns part .references_column('repro_uniquemodel','name')` is False, the whole statement's `references_column` is False with an explicit name, and the unnamed variant's `columns` part is also False. [E7]\n\n5. Real `create_model` on a model with `unique_together` (C26/E12): the deferred statement's `columns` part reports False, while the whole statement reports True only because its `IndexName` `name` part holds the plain table name. [E12]\n\n6. Real `BaseDatabaseSchemaEditor.remove_field` body (only `execute()` stubbed, because SQLite overrides `remove_field` with `_remake_table`) on a model with a named `UniqueConstraint(condition=...)` (C30/E13): the deferred `CREATE UNIQUE INDEX \"repro_cond_uniq\" ON \"repro_condmodel\" (\"name\",\"other\") WHERE ...` is NOT discarded after `remove_field(model, 'name')` \u2014 it survives in `editor.deferred_sql`. This is the user-visible consequence. [E13]\n\n7. Control: with a plain table-name string, the real `Columns` class behaves correctly (True for a listed column, False for another table or an unlisted column, and `rename_column_references` rewrites the column), and the real `_create_index_sql` statement (which passes the string, schema.py:1038/1052) reports `references_column` True. With a `Table` object, `str()` is identical but all reference queries fail. [E16]\n\n8. Consumers that rely on this: `remove_field` (schema.py:556-559) and `alter_field` (schema.py:699-702) both call `references_column` / `rename_column_references` with `model._meta.db_table`, a plain string. [E5][E10]\n\n9. Where the affected statements come from: `table_sql` defers `_create_unique_sql` for every `unique_together` (schema.py:150-156), and `_unique_sql` defers it for conditional/covering/functional unique constraints (schema.py:1204-1214). [E11]\n\n10. Existing tests: `ColumnsTests` constructs `Columns` with a plain string and asserts `references_column` semantics (tests/backends/test_ddl_references.py:36-45) [E6]; `test_add_field_remove_field` asserts `editor.deferred_sql == []` after removing a unique field (tests/schema/tests.py:528-537) [E8]; `test_rename_column_renames_deferred_sql_references` asserts every deferred statement reports False for renamed columns (tests/schema/tests.py:3838-3853) [E9]; tests/schema/tests.py:3272-3277 calls `_create_unique_sql` with an explicit name but never checks `references_column` [E18]. `Statement`'s docstring states its purpose is to keep references that \"might have to be adjusted ... if they're referencing a table or column that is removed\" (ddl_references.py:166-188) [E17]. No documentation mentions `references_column` (C32).",
+    "hypotheses": [
+      {
+        "statement": "The root cause is that _create_unique_sql passes a Table object where _index_columns/Columns expect a plain table-name string, so Columns.table is a Table and every `self.table == table` comparison is False; the fix must make the `columns` part hold the db_table string (as _create_index_sql does) while keeping the Statement's `table` part a Table object.",
+        "supporting": [
+          "E1",
+          "E2",
+          "E3",
+          "E15",
+          "E7",
+          "E16",
+          "E4"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The user-visible effect is that a deferred unique statement created by _create_unique_sql (e.g. for a named UniqueConstraint with condition/include/opclasses/expressions) is not discarded by remove_field() when its column is dropped, and is not rewritten by alter_field() when its column is renamed.",
+        "supporting": [
+          "E13",
+          "E5",
+          "E10",
+          "E12",
+          "E3"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The bug is masked for unnamed unique_together constraints because the IndexName `name` part holds the plain table name and makes the whole Statement report references_column True; therefore a fix must not regress that path, and the existing tests test_add_field_remove_field and test_rename_column_renames_deferred_sql_references must stay green.",
+        "supporting": [
+          "E12",
+          "E14",
+          "E8",
+          "E9",
+          "E6"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "A correct fix must keep the generated SQL text unchanged (str(statement) is already correct) and must keep Columns' documented/tested semantics: True for a listed column of the same table, False for another table or an unlisted column, and rename_column_references rewriting the column list.",
+        "supporting": [
+          "E7",
+          "E16",
+          "E6",
+          "E17"
+        ],
+        "contradicting": []
+      }
+    ],
+    "unclear": "The end-to-end remove_field run on SQLite could not be executed through the real SQLite path: sqlite3's schema editor overrides remove_field with _remake_table, and calling the base implementation directly on SQLite produced invalid SQL (`ALTER TABLE ... DROP COLUMN ... CASCADE` -> OperationalError). So the discard/rename failure was demonstrated with the real base remove_field body but with execute() stubbed (E13, E14). Also, the exact set of backends where the surviving deferred statement causes a hard failure (rather than being harmless) was not verified; and whether the intended fix should also make Table/TableColumns tolerant of Table objects (rather than only changing the caller) is not settled by the evidence.",
+    "inconclusive": false
+  },
+  "note": "agent's own conclusions; not for the spec writer"
+}

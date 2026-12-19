@@ -1,0 +1,54 @@
+{
+ "report": {
+  "summary": "The patch rewrites `Include.run` in `sphinx/directives/other.py` so that, for every non-\"standard\" (`<...>`) include, Sphinx now reads the included file itself, emits the `source-read` event for it, writes the (possibly modified) text to a temporary file, and hands that temp file to docutils' `Include.run`. Consequences observed in builds: `source-read` handlers now fire for included files (and can rewrite their content), the recorded build dependencies and the `source` attributes of nodes coming from the include point at a temp file instead of the real included file, and the include's own encoding/error handling is bypassed for the initial read. The `<...>` standard-include branch is untouched.",
+  "changes": [
+   {
+    "where": "sphinx/directives/other.py::Include.run (lines 380-390)",
+    "condition": "Any `.. include::` whose argument does not start with '<' and end with '>' (i.e. every real file include, both relative and source-root-absolute), and where `self.env.path2doc(filename)` returns a non-None docname (the included file has a configured source suffix, e.g. `inc.rst`).",
+    "before": "No `source-read` event was emitted for the included file; only the top-level document got one, from `SphinxStandaloneReader.read_source` (sphinx/io.py:112-115). The included file's text was read by docutils' `Include.run` and used verbatim.",
+    "after": "`self.env.events.emit('source-read', docname, arg)` is emitted with the included file's docname and its full text, and `text = arg[0]` is used afterwards, so `source-read` handlers can rewrite the included content. Verified: with a handler that replaces 'Included' with 'MODIFIED' for docname 'inc', the patched build emits events ['inc', 'index', 'inc'] and the HTML contains 'MODIFIED' (C30), while the unpatched build emits only ['inc', 'index'] and the HTML contains the original 'Included doc content' (C31).",
+    "who_is_affected": "Any extension/user connecting to `source-read` (e.g. sphinx/ext/duration.py:84 `on_source_read`, sphinx/ext/intersphinx.py:691 `install_dispatcher`, doc/conf.py:235 `linkify_issues_in_changelog`), and any project whose included files are themselves documents (have a source suffix)."
+   },
+   {
+    "where": "sphinx/directives/other.py::Include.run (lines 392-403)",
+    "condition": "Same non-'<...>' include path, unconditionally (the temp-file step is not guarded by the `if docname:` check).",
+    "before": "`self.arguments[0]` stayed the resolved real filename (`filename` from `relfn2path`) and was passed straight to `super().run()`; docutils then did `record_dependencies.add(path)`, set `literal_block(source=path)`, used `path` in the circular-inclusion log and in `insert_input(include_lines, path)`.",
+    "after": "`self.arguments[0]` is replaced by a `tempfile.NamedTemporaryFile(delete=False)` path containing the (possibly event-modified) text, and that temp path is what docutils sees. Observed effects: `env.dependencies['index']` becomes ['../../../tmp1viqn8ve', '../../../tmp8jezt1nd'] instead of ['inc.inc', 'inc.rst'] (C30 vs C31); doctree nodes from the include have `source=/tmp/tmp1viqn8ve` instead of `source=/tmp/sdsl_work/proj/src/inc.rst` (C30 vs C31). The temp file is unlinked after `super().run()` returns (line 403).",
+    "who_is_affected": "Incremental rebuilds: `BuildEnvironment.get_outdated_files` checks `self.dependencies[docname]` mtimes (sphinx/environment/__init__.py:496-510) and `DependenciesCollector.process_doc` records them (sphinx/environment/collectors/dependencies.py:33-47); the recorded paths are now temp files that no longer exist, so editing an included file no longer marks the parent document outdated. Also anything reading node `source` attributes (e.g. `:linenos:`/literal blocks, warning locations, `sphinx.ext.duration`/tracebacks) now reports a temp path."
+   },
+   {
+    "where": "sphinx/directives/other.py::Include.run (lines 380-383)",
+    "condition": "Non-'<...>' include where the file is read by the new `open(filename, encoding=encoding)` call, with `encoding = self.options.get('encoding', self.state.document.settings.input_encoding)`.",
+    "before": "The file was opened only once, by docutils' `io.FileInput(source_path=path, encoding=encoding, error_handler=e_handler)` where `e_handler = self.state.document.settings.input_encoding_error_handler` (the Sphinx `UnicodeDecodeErrorHandler` registered in sphinx/builders/__init__.py:494-495), and `OSError`/`UnicodeEncodeError` were converted into `self.severe(...)` directive errors.",
+    "after": "The file is opened twice: first by the new plain `open()` (no error handler, no `record_dependencies`), then again by docutils on the temp copy. A missing/unreadable included file now raises a bare `OSError`/`FileNotFoundError` from the new `open()` before docutils' `self.severe('Problems with \"include\" directive path: ...')` handling can run, and a decode error is raised by the plain `open()`/`read()` rather than through the `sphinx` codec error handler. The `:encoding:` option is honoured in both reads, but the new read uses `self.state.document.settings.input_encoding` as default while docutils uses the same setting, so the default encoding is unchanged.",
+    "who_is_affected": "Projects with a missing or undecodable included file: the error type/message and the warning-vs-exception behaviour change; also `:literal:`/`:code:` includes, which are now read twice (once by the new code, once by docutils from the temp file)."
+   },
+   {
+    "where": "sphinx/directives/other.py::Include.run (lines 371-375)",
+    "condition": "Includes whose argument starts with '<' and ends with '>' (docutils standard includes such as `.. include:: <isonum.txt>`).",
+    "before": "`return super().run()` immediately, no path processing.",
+    "after": "Unchanged: the early return at lines 372-375 still precedes all new code, so standard includes get no `source-read` event, no temp file, and no extra read.",
+    "who_is_affected": "Unchanged behaviour for standard includes."
+   },
+   {
+    "where": "sphinx/directives/other.py::Include.run (lines 386-390)",
+    "condition": "Non-'<...>' include where `self.env.path2doc(filename)` returns None (the included file has no configured source suffix, e.g. `inc.inc`).",
+    "before": "No `source-read` event for the included file.",
+    "after": "The `if docname:` guard skips the event, but the temp-file round trip at lines 392-403 still happens, so dependencies and node `source` attributes still point at the temp file. Verified: in the patched build `inc.inc` produced dependency '../../../tmp8jezt1nd' and `paragraph source=/tmp/tmp8jezt1nd` (C30), versus 'inc.inc' / the real path in the unpatched build (C31).",
+    "who_is_affected": "Projects including non-document fragments (`.inc`, `.txt` without a source suffix): no new event, but dependency tracking and source attribution change."
+   },
+   {
+    "where": "sphinx/directives/other.py::Include.run (lines 393-403)",
+    "condition": "Every non-'<...>' include, at the end of the run.",
+    "before": "No temporary files were created; `self.arguments[0]` remained the real filename after `run()` returned.",
+    "after": "A new file is created in the system temp directory for each include and deleted with `os.unlink(tmp.name)` after `super().run()`. `import tempfile` and `import os` are now function-local imports. If `super().run()` raises, the `os.unlink` is not reached, leaving the temp file behind. `self.arguments[0]` is left pointing at the (now deleted) temp path.",
+    "who_is_affected": "Filesystem side effects of every build that uses `.. include::`; also any code inspecting `self.arguments[0]` after the directive runs."
+   }
+  ]
+ },
+ "evidence": [],
+ "ended_by": "report",
+ "rounds": 20,
+ "error": null,
+ "prompt_version": "desa-patch-analysis-v1"
+}

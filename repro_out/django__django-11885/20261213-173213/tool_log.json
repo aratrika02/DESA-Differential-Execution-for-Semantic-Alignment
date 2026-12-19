@@ -1,0 +1,160 @@
+[
+ {
+  "id": "C1",
+  "tool": "get_source",
+  "args": {
+   "file": "django/db/models/deletion.py",
+   "start": 1,
+   "end": 120
+  },
+  "chars": 8455,
+  "seconds": 0.8
+ },
+ {
+  "id": "C2",
+  "tool": "get_file_tree",
+  "args": {
+   "dir": "tests",
+   "depth": 1
+  },
+  "chars": 18825,
+  "seconds": 0.4
+ },
+ {
+  "id": "C3",
+  "tool": "get_source",
+  "args": {
+   "file": "django/db/models/deletion.py",
+   "start": 120,
+   "end": 400
+  },
+  "chars": 18641,
+  "seconds": 0.6
+ },
+ {
+  "id": "C4",
+  "tool": "get_source",
+  "args": {
+   "file": "django/db/models/deletion.py",
+   "start": 193,
+   "end": 250
+  },
+  "chars": 5276,
+  "seconds": 0.6
+ },
+ {
+  "id": "C5",
+  "tool": "get_source",
+  "args": {
+   "file": "tests/delete/models.py",
+   "start": 1,
+   "end": 60
+  },
+  "chars": 3626,
+  "seconds": 0.6
+ },
+ {
+  "id": "C6",
+  "tool": "search_code_in_file",
+  "args": {
+   "c": "fast_deletes",
+   "file": "tests/delete/tests.py"
+  },
+  "chars": 928,
+  "seconds": 0.6
+ },
+ {
+  "id": "C7",
+  "tool": "search_method_in_file",
+  "args": {
+   "m": "_raw_delete",
+   "file": "django/db/models/query.py"
+  },
+  "chars": 596,
+  "seconds": 0.5
+ },
+ {
+  "id": "C8",
+  "tool": "search_code_in_file",
+  "args": {
+   "c": "class FastDeleteTests",
+   "file": "tests/delete/tests.py"
+  },
+  "chars": 431,
+  "seconds": 0.5
+ },
+ {
+  "id": "C9",
+  "tool": "get_source",
+  "args": {
+   "file": "tests/delete/tests.py",
+   "start": 492,
+   "end": 560
+  },
+  "chars": 4580,
+  "seconds": 0.5
+ },
+ {
+  "id": "C10",
+  "tool": "get_source",
+  "args": {
+   "file": "tests/delete/models.py",
+   "start": 60,
+   "end": 200
+  },
+  "chars": 4642,
+  "seconds": 0.5
+ },
+ {
+  "id": "C11",
+  "tool": "write_script",
+  "args": {
+   "name": "repro_combine_fast_deletes.py",
+   "content": "\"\"\"Reproduce: Collector issues one fast-delete query per relation instead of\ncombining them per table (issue \"Combine fast delete queries\").\"\"\"\nimport os\nimport sys\nimport tempfile\n\n# --- a throw-away app package outside the repository, so that reverse\n# --- relations are registered and the fast-delete path is reachable.\ntmpdir = tempfile.mkdtemp(prefix='repro_app_')\npkg = os.path.join(tmpdir, 'reproapp')\nos.makedirs(pkg)\nwith open(os.path.join(pkg, '__init__.py'), 'w'):\n    pass\nwith open(os.path.join(pkg, 'models.py'), 'w') as fh:\n    fh.write(\n        \"from django.db import models\\n\"\n        \"\\n\"\n        \"\\n\"\n        \"class Person(models.Model):\\n\"\n        \"    friends = models.ManyToManyField('self')\\n\"\n        \"\\n\"\n        \"\\n\"\n        \"class User(models.Model):\\n\"\n        \"    pass\\n\"\n        \"\\n\"\n        \"\\n\"\n        \"class Entry(models.Model):\\n\"\n        \"    created_by = models.ForeignKey(User, models.CASCADE)\\n\"\n        \"    updated_by = models.ForeignKey(User, models.CASCADE)\\n\"\n    )\nsys.path.insert(0, tmpdir)\n\nimport django  # noqa: E402\nfrom django.conf import settings  # noqa: E402\n\nsettings.configure(\n    INSTALLED_APPS=['reproapp'],\n    DATABASES={'default': {\n        'ENGINE': 'django.db.backends.sqlite3',\n        'NAME': ':memory:',\n    }},\n    USE_TZ=True,\n)\ndjango.setup()\n\nfrom django.db import connection  # noqa: E402\nfrom django.test.utils import CaptureQueriesContext  # noqa: E402\nfrom reproapp.models import Entry, Person, User  # noqa: E402\n\nwith connection.schema_editor() as editor:\n    editor.create_model(Person)\n    editor.create_model(User)\n    editor.create_model(Entry)\n\n\ndef delete_statements(ctx):\n    return [q['sql'] for q in ctx.captured_queries\n            if q['sql'].lstrip().upper().startswith('DELETE')]\n\n\ndef table_of(sql):\n    # DELETE FROM \"table\" WHERE ...\n    return sql.split('\"')[1]\n\n\ndef report(title, ctx):\n    stmts = delete_statements(ctx)\n    print('=== %s ===' % title)\n    for sql in stmts:\n        print('  ' + sql)\n    counts = {}\n    for sql in stmts:\n        table = table_of(sql)\n        counts[table] = counts.get(table, 0) + 1\n    print('  DELETE statements per table: %s' % counts)\n    return counts\n\n\n# --- scenario 1: self-referential m2m (person_friends has two FKs to person)\np1 = Person.objects.create()\np2 = Person.objects.create()\np1.friends.add(p2)\nwith CaptureQueriesContext(connection) as ctx1:\n    p1.delete()\ncounts1 = report('person.delete() with self-referential m2m', ctx1)\n\n# --- scenario 2: two foreign keys from Entry to User\nu = User.objects.create()\nEntry.objects.create(created_by=u, updated_by=u)\nwith CaptureQueriesContext(connection) as ctx2:\n    u.delete()\ncounts2 = report('user.delete() with two FKs from Entry', ctx2)\n\nthrough_table = Person.friends.through._meta.db_table\nentry_table = Entry._meta.db_table\n\nduplicated = []\nif counts1.get(through_table, 0) > 1:\n    duplicated.append('%s: %d separate DELETE queries'\n                      % (through_table, counts1[through_table]))\nif counts2.get(entry_table, 0) > 1:\n    duplicated.append('%s: %d separate DELETE queries'\n                      % (entry_table, counts2[entry_table]))\n\nif duplicated:\n    print('Fast deletes were not combined per table: %s' % '; '.join(duplicated))\n    print('BUG_REPRODUCED')\nelse:\n    print('Fast deletes were combined per table.')\n    print('BUG_NOT_REPRODUCED')\n"
+  },
+  "chars": 53,
+  "seconds": 0.4
+ },
+ {
+  "id": "C12",
+  "tool": "run_python",
+  "args": {
+   "script": "/tmp/sdsl_work/repro_combine_fast_deletes.py"
+  },
+  "chars": 979,
+  "seconds": 1.3
+ },
+ {
+  "id": "C13",
+  "tool": "get_source",
+  "args": {
+   "file": "/tmp/sdsl_work/repro_combine_fast_deletes.py",
+   "start": 30,
+   "end": 55
+  },
+  "chars": 1897,
+  "seconds": 0.3
+ },
+ {
+  "id": "C14",
+  "tool": "write_script",
+  "args": {
+   "content": "\"\"\"Reproduce: Collector issues one fast-delete query per relation instead of\ncombining them per table (issue \"Combine fast delete queries\").\n\nExpected (per the issue), for a self-referential m2m and for two FKs pointing\nat the same table, one DELETE per table using OR:\n\n    DELETE FROM person_friends WHERE from_id = :id OR to_id = :id\n    DELETE FROM person WHERE id = :id\n    DELETE FROM entry WHERE created_by_id = :id OR updated_by_id = :id\n    DELETE FROM user WHERE id = :id\n\nObserved in this checkout: two separate DELETE statements per table.\n\"\"\"\nimport os\nimport sys\nimport tempfile\n\n# --- a throw-away app package outside the repository, so that reverse\n# --- relations are registered and the fast-delete path is reachable.\ntmpdir = tempfile.mkdtemp(prefix='repro_app_')\npkg = os.path.join(tmpdir, 'reproapp')\nos.makedirs(pkg)\nwith open(os.path.join(pkg, '__init__.py'), 'w'):\n    pass\nwith open(os.path.join(pkg, 'models.py'), 'w') as fh:\n    fh.write(\n        \"from django.db import models\\n\"\n        \"\\n\"\n        \"\\n\"\n        \"class Person(models.Model):\\n\"\n        \"    friends = models.ManyToManyField('self')\\n\"\n        \"\\n\"\n        \"\\n\"\n        \"class User(models.Model):\\n\"\n        \"    pass\\n\"\n        \"\\n\"\n        \"\\n\"\n        \"class Entry(models.Model):\\n\"\n        \"    created_by = models.ForeignKey(User, models.CASCADE)\\n\"\n        \"    updated_by = models.ForeignKey(User, models.CASCADE)\\n\"\n    )\nsys.path.insert(0, tmpdir)\n\nimport django  # noqa: E402\nfrom django.conf import settings  # noqa: E402\n\nsettings.configure(\n    INSTALLED_APPS=['reproapp'],\n    DATABASES={'default': {\n        'ENGINE': 'django.db.backends.sqlite3',\n        'NAME': ':memory:',\n    }},\n    USE_TZ=True,\n)\ndjango.setup()\n\nfrom django.db import connection  # noqa: E402\nfrom django.test.utils import CaptureQueriesContext  # noqa: E402\nfrom reproapp.models import Entry, Person, User  # noqa: E402\n\nwith connection.schema_editor() as editor:\n    editor.create_model(Person)\n    editor.create_model(User)\n    editor.create_model(Entry)\n\n\ndef delete_statements(ctx):\n    return [q['sql'] for q in ctx.captured_queries\n            if q['sql'].lstrip().upper().startswith('DELETE')]\n\n\ndef table_of(sql):\n    # DELETE FROM \"table\" WHERE ...\n    return sql.split('\"')[1]\n\n\ndef report(title, ctx):\n    stmts = delete_statements(ctx)\n    print('=== %s ===' % title)\n    for sql in stmts:\n        print('  ' + sql)\n    counts = {}\n    for sql in stmts:\n        table = table_of(sql)\n        counts[table] = counts.get(table, 0) + 1\n    print('  DELETE statements per table: %s' % counts)\n    return stmts, counts\n\n\n# --- scenario 1: self-referential m2m (person_friends has two FKs to person)\np1 = Person.objects.create()\np2 = Person.objects.create()\np1.friends.add(p2)\nwith CaptureQueriesContext(connection) as ctx1:\n    p1.delete()\nstmts1, counts1 = report('person.delete() with self-referential m2m', ctx1)\n\n# --- scenario 2: two foreign keys from Entry to User\nu = User.objects.create()\nEntry.objects.create(created_by=u, updated_by=u)\nwith CaptureQueriesContext(connection) as ctx2:\n    u.delete()\nstmts2, counts2 = report('user.delete() with two FKs from Entry', ctx2)\n\n# --- sanity checks: the scenario really ran and used the fast-delete path\n# (a fast delete filters on the FK column, not on the pk of the related table).\nassert Person.objects.count() == 1, 'person.delete() did not delete the person'\nassert User.objects.count() == 0, 'user.delete() did not delete the user'\nassert Entry.objects.count() == 0, 'user.delete() did not cascade to Entry'\nthrough_table = Person.friends.through._meta.db_table\nentry_table = Entry._meta.db_table\nassert any('from_person_id' in sql for sql in stmts1), stmts1\nassert any('created_by_id' in sql for sql in stmts2), stmts2\n\nduplicated = []\nif counts1.get(through_table, 0) > 1:\n    duplicated.append('%s: %d separate DELETE queries'\n                      % (through_table, counts1[through_table]))\nif counts2.get(entry_table, 0) > 1:\n    duplicated.append('%s: %d separate DELETE queries'\n                      % (entry_table, counts2[entry_table]))\n\nif duplicated:\n    print('Fast deletes were not combined per table: %s' % '; '.join(duplicated))\n    print('BUG_REPRODUCED')\nelse:\n    print('Fast deletes were combined per table.')\n    print('BUG_NOT_REPRODUCED')\n",
+   "name": "repro_combine_fast_deletes.py"
+  },
+  "chars": 53,
+  "seconds": 0.4
+ },
+ {
+  "id": "C15",
+  "tool": "run_python",
+  "args": {
+   "script": "/tmp/sdsl_work/repro_combine_fast_deletes.py",
+   "args": [
+    "--run2"
+   ]
+  },
+  "chars": 985,
+  "seconds": 1.2
+ }
+]

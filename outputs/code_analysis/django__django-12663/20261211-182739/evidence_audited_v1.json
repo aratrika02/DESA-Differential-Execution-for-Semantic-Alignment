@@ -1,0 +1,255 @@
+{
+  "instance_id": "django__django-12663",
+  "evidence": [
+    {
+      "id": "E1",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/models/lookups.py",
+      "start_line": 70,
+      "end_line": 75,
+      "content": "    def get_prep_lookup(self):\n        if hasattr(self.rhs, 'resolve_expression'):\n            return self.rhs\n        if self.prepare_rhs and hasattr(self.lhs.output_field, 'get_prep_value'):\n            return self.lhs.output_field.get_prep_value(self.rhs)\n        return self.rhs",
+      "note": "Lookup.get_prep_lookup: the RHS of a lookup is only left alone if it has resolve_expression; otherwise it is handed to lhs.output_field.get_prep_value(). A SimpleLazyObject wrapping a model instance has no resolve_expression, so it goes to the field's prep.",
+      "round": 6,
+      "audit_flags": [
+        {
+          "kind": "claim_beyond_content",
+          "reason": "The excerpt shows the lookup preparation branches but does not establish that SimpleLazyObject lacks resolve_expression."
+        }
+      ]
+    },
+    {
+      "id": "E2",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/models/fields/__init__.py",
+      "start_line": 803,
+      "end_line": 807,
+      "content": "    def get_prep_value(self, value):\n        \"\"\"Perform preliminary non-db specific value checks and conversions.\"\"\"\n        if isinstance(value, Promise):\n            value = value._proxy____cast()\n        return value",
+      "note": "Field.get_prep_value only unwraps lazy values that are instances of django.utils.functional.Promise (calls _proxy____cast). SimpleLazyObject/LazyObject is not a Promise subclass, so it is passed through unchanged to subclass get_prep_value implementations.",
+      "round": 6,
+      "audit_flags": [
+        {
+          "kind": "claim_beyond_content",
+          "reason": "The excerpt shows Promise unwrapping but does not show that SimpleLazyObject or LazyObject is not a Promise subclass."
+        }
+      ]
+    },
+    {
+      "id": "E3",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/models/sql/query.py",
+      "start_line": 1271,
+      "end_line": 1275,
+      "content": "        clause = self.where_class()\n        if reffed_expression:\n            condition = self.build_lookup(lookups, reffed_expression, value)\n            clause.add(condition, AND)\n            return clause, []",
+      "note": "build_filter: when the filter name refers to an annotation/expression (reffed_expression), the lookup is built with that expression as lhs and the unresolved/user value as rhs -> build_lookup -> Lookup.__init__ -> get_prep_lookup.",
+      "round": 6,
+      "audit_flags": [
+        {
+          "kind": "claim_beyond_content",
+          "reason": "The excerpt shows build_lookup receives value but does not establish that value is unresolved or how it originated."
+        }
+      ]
+    },
+    {
+      "id": "E4",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C17",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/repro2.py"
+      },
+      "content": "Traceback (most recent call last):\n  File \"/testbed/django/db/models/fields/__init__.py\", line 1772, in get_prep_value\n    return int(value)\nTypeError: int() argument must be a string, a bytes-like object or a number, not 'SimpleLazyObject'\n\nThe above exception was the direct cause of the following exception:\n\nTraceback (most recent call last):\n  File \"/tmp/sdsl_work/repro2.py\", line 54, in <module>\n    qs = A.objects.annotate(owner_user=Subquery(owner_user)).filter(owner_user=user)\n  File \"/testbed/django/db/models/query.py\", line 928, in filter\n  File \"/testbed/django/db/models/sql/query.py\", line 1273, in build_filter\n    condition = self.build_lookup(lookups, reffed_expression, value)\n  File \"/testbed/django/db/models/sql/query.py\", line 1163, in build_lookup\n    lookup = lookup_class(lhs, rhs)\n  File \"/testbed/django/db/models/lookups.py\", line 24, in __init__\n    self.rhs = self.get_prep_lookup()\n  File \"/testbed/django/db/models/lookups.py\", line 74, in get_prep_lookup\n    return self.lhs.output_field.get_prep_value(self.rhs)\n  File \"/testbed/django/db/models/fields/__init__.py\", line 1776, in get_prep_value\n    ) from e\nTypeError: Field 'id' expected a number but got <SimpleLazyObject: <User: testuser>>.",
+      "note": "Running the issue's exact queryset against the real Django code on sqlite (script adapted only to run 'migrate' without run_syncdb) reproduces the failure: filtering an annotation (a Subquery whose output_field is the related id IntegerField) against a SimpleLazyObject raises TypeError in IntegerField.get_prep_value.",
+      "round": 11,
+      "exercises": "real_code",
+      "audit_flags": []
+    },
+    {
+      "id": "E5",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/models/fields/related_lookups.py",
+      "start_line": 102,
+      "end_line": 117,
+      "content": "class RelatedLookupMixin:\n    def get_prep_lookup(self):\n        if not isinstance(self.lhs, MultiColSource) and not hasattr(self.rhs, 'resolve_expression'):\n            # If we get here, we are dealing with single-column relations.\n            self.rhs = get_normalized_value(self.rhs, self.lhs)[0]\n            # We need to run the related field's get_prep_value(). Consider case\n            # ForeignKey to IntegerField given value 'abc'. The ForeignKey itself\n            # doesn't have validation for non-integers, so we must run validation\n            # using the target field.\n            if self.prepare_rhs and hasattr(self.lhs.output_field, 'get_path_info'):\n                # Get the target field. We can safely assume there is only one\n                # as we don't get to the direct value branch otherwise.\n                target_field = self.lhs.output_field.get_path_info()[-1].target_fields[-1]\n                self.rhs = target_field.get_prep_value(self.rhs)\n\n        return super().get_prep_lookup()",
+      "note": "Existing established behavior for the analogous relational path: RelatedExact/RelatedLookupMixin normalizes a model-like RHS (get_normalized_value accepts isinstance(value, Model), and a LazyObject reports the wrapped class via __class__) and then delegates to the target field's get_prep_value. Related lookups therefore keep working with lazy model instances; the non-related path in Lookup.get_prep_lookup does not normalize.",
+      "round": 11,
+      "audit_flags": [
+        {
+          "kind": "claim_beyond_content",
+          "reason": "The excerpt shows RelatedLookupMixin calling get_normalized_value but does not show that function's model handling or LazyObject's proxied __class__ behavior."
+        }
+      ]
+    },
+    {
+      "id": "E6",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C32",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/explore2.py"
+      },
+      "content": "A plain User against nested-subquery annot RAISED TypeError: Field 'id' expected a number but got <User: u1>.\nB SimpleLazyObject(User) against annot     RAISED TypeError: Field 'id' expected a number but got <SimpleLazyObject: <User: u1>>.\nC pk int against annot                     OK: SELECT \"auth_a\".\"id\", (SELECT (SELECT U0.\"owner_id\" FROM \"auth_c\" U0) AS \"owner_user\" FROM \"auth_b\" V0 WHERE V0.\"a_id\" = \"auth_a\".\"id\") AS \"owner_user\" FROM \"auth_a\" WHERE (SELECT (SELECT U0.\"owner_id\" FROM \"auth_c\" U0) AS \"owner_user\" FROM \"auth_b\" V0 WHERE V0.\"a_id\" = \"auth_a\".\"id\") = 1\nD lazy User against simple subquery annot  RAISED TypeError: Field 'id' expected a number but got <SimpleLazyObject: <User: u1>>\nD2 plain User against simple subquery annot RAISED TypeError: Field 'id' expected a number but got <User: u1>.\nE lazy User against plain FK owner=        OK: SELECT \"auth_c\".\"id\", \"auth_c\".\"owner_id\" FROM \"auth_c\" WHERE \"auth_c\".\"owner_id\" = 1\nF lazy int against owner_id=               RAISED TypeError: 'int' object is not iterable",
+      "note": "Real-code comparison of paths: filtering an FK-typed annotation/expression with a model instance fails for BOTH a plain User and a SimpleLazyObject (so the wrapper is not the only culprit -- the annotation's AutoField output_field never normalizes a model instance to its pk), while filtering a real ForeignKey column with a lazy User instance works (case E, related-lookup path), and filtering a plain int column with a lazily-wrapped int fails differently. Depends on the ordering of the related-lookup normalization vs the target-field prep.",
+      "round": 20,
+      "exercises": "real_code",
+      "audit_flags": [
+        {
+          "kind": "claim_beyond_content",
+          "reason": "The runtime output shows which comparisons succeed or fail but does not demonstrate the stated ordering-based explanation."
+        }
+      ]
+    },
+    {
+      "id": "E7",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C30",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/explore.py"
+      },
+      "content": "1 plain FK filter OK: SELECT \"auth_c\".\"id\", \"auth_c\".\"owner_id\" FROM \"auth_c\" WHERE \"auth_c\".\"owner_id\" = 1\n2 owner_id lazy pk filter RAISED: TypeError 'int' object is not iterable\n3 annotation: <django.db.models.expressions.Subquery object at 0x2af40e63b5f8>\n  output_field: auth.User.id <class 'django.db.models.fields.AutoField'>\n  lookup for 'exact': <class 'django.db.models.lookups.Exact'>",
+      "note": "The nested-subquery annotation's output_field is the target AutoField (auth.User.id) and its 'exact' lookup is the plain lookups.Exact (not RelatedExact), confirming the failing path goes through Lookup.get_prep_lookup -> AutoField/IntegerField.get_prep_value with no model normalization. Case 2 shows a separate pre-existing failure when a lazily wrapped pk int is passed to a plain int column lookup.",
+      "round": 20,
+      "exercises": "real_code",
+      "audit_flags": [
+        {
+          "kind": "claim_beyond_content",
+          "reason": "The output identifies the annotation's output field and lookup class but does not itself show that the lookup performs no model-to-primary-key normalization."
+        }
+      ]
+    },
+    {
+      "id": "E8",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/models/sql/query.py",
+      "start_line": 1081,
+      "end_line": 1084,
+      "content": "        if self.annotations:\n            expression, expression_lookups = refs_expression(lookup_splitted, self.annotations)\n            if expression:\n                return expression_lookups, (), expression",
+      "note": "Query.solve_lookup_type: when the lookup name matches an annotation, the annotation expression is returned as reffed_expression with empty parts. build_filter then skips join setup and calls build_lookup(lookups, reffed_expression, value), i.e. the annotation itself becomes the lookup LHS - this is exactly the branch that the issue's queryset takes (see trace in E4).",
+      "round": 25,
+      "audit_flags": [
+        {
+          "kind": "claim_beyond_content",
+          "reason": "The excerpt shows annotation lookup resolution but does not show build_filter skipping join setup or taking the issue's branch."
+        }
+      ]
+    },
+    {
+      "id": "E9",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/models/expressions.py",
+      "start_line": 1037,
+      "end_line": 1038,
+      "content": "    def _resolve_output_field(self):\n        return self.query.output_field",
+      "note": "Subquery._resolve_output_field returns self.query.output_field; for the nested `values('owner_user')` the inner query's output_field is the FK target field (auth.User.id AutoField, confirmed in E7), so the LHS output field of the lookup is a plain AutoField rather than a ForeignKey, which is why the plain Exact lookup (not RelatedExact) is used and no model->pk normalization happens.",
+      "round": 25,
+      "audit_flags": [
+        {
+          "kind": "claim_beyond_content",
+          "reason": "The excerpt shows Subquery returning its query's output_field but does not identify the nested values selection or its concrete output field."
+        }
+      ]
+    },
+    {
+      "id": "E10",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/models/fields/__init__.py",
+      "start_line": 1767,
+      "end_line": 1776,
+      "content": "    def get_prep_value(self, value):\n        value = super().get_prep_value(value)\n        if value is None:\n            return None\n        try:\n            return int(value)\n        except (TypeError, ValueError) as e:\n            raise e.__class__(\n                \"Field '%s' expected a number but got %r.\" % (self.name, value),\n            ) from e",
+      "note": "IntegerField.get_prep_value (inherited by AutoField/User.id): after super() (which only unwraps Promise) it calls int(value); a SimpleLazyObject (or a plain model instance) has no __int__, so TypeError is raised and re-raised as \"Field 'id' expected a number but got ...\". This is the exact frame from the traceback.",
+      "round": 25,
+      "audit_flags": [
+        {
+          "kind": "claim_beyond_content",
+          "reason": "The excerpt shows IntegerField converting with int and re-raising conversion errors but does not establish AutoField inheritance or the claimed runtime behavior for these values."
+        }
+      ]
+    },
+    {
+      "id": "E11",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/models/fields/related_lookups.py",
+      "start_line": 26,
+      "end_line": 43,
+      "content": "def get_normalized_value(value, lhs):\n    from django.db.models import Model\n    if isinstance(value, Model):\n        value_list = []\n        sources = lhs.output_field.get_path_info()[-1].target_fields\n        for source in sources:\n            while not isinstance(value, source.model) and source.remote_field:\n                source = source.remote_field.model._meta.get_field(source.remote_field.field_name)\n            try:\n                value_list.append(getattr(value, source.attname))\n            except AttributeError:\n                # A case like Restaurant.objects.filter(place=restaurant_instance),\n                # where place is a OneToOneField and the primary key of Restaurant.\n                return (value.pk,)\n        return tuple(value_list)\n    if not isinstance(value, tuple):\n        return (value,)\n    return value",
+      "note": "get_normalized_value defines the established rule for turning a model-like RHS into column value(s): isinstance(value, Model) -> take source attnames, falling back to value.pk. Because LazyObject proxies __class__, a SimpleLazyObject wrapping a model passes this isinstance check (confirmed by case E in E5/E6 where filter(owner=lazy_user) works). Any fix should preserve this normalization path and its behavior for lazy model instances.",
+      "round": 25,
+      "audit_flags": [
+        {
+          "kind": "fix_requirement",
+          "reason": "The note explicitly says what any fix should preserve rather than only describing what the excerpt shows."
+        }
+      ]
+    },
+    {
+      "id": "E12",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/model_fields/test_promises.py",
+      "start_line": 16,
+      "end_line": 34,
+      "content": "class PromiseTest(SimpleTestCase):\n\n    def test_AutoField(self):\n        lazy_func = lazy(lambda: 1, int)\n        self.assertIsInstance(AutoField(primary_key=True).get_prep_value(lazy_func()), int)\n\n    def test_BinaryField(self):\n        lazy_func = lazy(lambda: b'', bytes)\n        self.assertIsInstance(BinaryField().get_prep_value(lazy_func()), bytes)\n\n    def test_BooleanField(self):\n        lazy_func = lazy(lambda: True, bool)\n        self.assertIsInstance(BooleanField().get_prep_value(lazy_func()), bool)\n\n    def test_CharField(self):\n        lazy_func = lazy(lambda: '', str)\n        self.assertIsInstance(CharField().get_prep_value(lazy_func()), str)\n        lazy_func = lazy(lambda: 0, int)\n        self.assertIsInstance(CharField().get_prep_value(lazy_func()), str)",
+      "note": "Existing tests covering lazy-value coercion in Field.get_prep_value: only `lazy()` promises are exercised (they are Promise instances, unwrapped by Field.get_prep_value). No test covers SimpleLazyObject/LazyObject here, and none asserts that a model instance normalizes to its pk; a fix must keep these lazy()->int/str/etc. conversions working.",
+      "round": 25,
+      "audit_flags": [
+        {
+          "kind": "fix_requirement",
+          "reason": "The note explicitly says what a fix must keep rather than only describing the tests shown."
+        }
+      ]
+    },
+    {
+      "id": "E13",
+      "kind": "tool_result",
+      "role": "specification",
+      "result_id": "C17",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/repro2.py"
+      },
+      "content": "TypeError: Field 'id' expected a number but got <SimpleLazyObject: <User: testuser>>.",
+      "note": "Not applicable to the issue's expected behavior; kept as a placeholder only if needed. Prefer E4/E6/E7 diagnostics.",
+      "round": 25,
+      "exercises": "real_code",
+      "audit_flags": [
+        {
+          "kind": "placeholder",
+          "reason": "The note says the item is not applicable and the content only repeats an error already recorded elsewhere."
+        }
+      ]
+    },
+    {
+      "id": "A1",
+      "kind": "tool_result",
+      "role": "specification",
+      "result_id": "C3",
+      "tool": "search_code",
+      "tool_args": "{\"c\": \"SimpleLazyObject\"}",
+      "content": "django/contrib/auth/middleware.py:20|             \"'django.contrib.sessions.middleware.SessionMiddleware' before \"\ndjango/contrib/auth/middleware.py:21|             \"'django.contrib.auth.middleware.AuthenticationMiddleware'.\"\ndjango/contrib/auth/middleware.py:22|         )\ndjango/contrib/auth/middleware.py:23|         request.user = SimpleLazyObject(lambda: get_user(request))",
+      "note": "This shows a production caller supplies request.user as a SimpleLazyObject, making queryset compatibility relevant to normal Django usage.",
+      "added_by": "auditor"
+    },
+    {
+      "id": "A2",
+      "kind": "tool_result",
+      "role": "specification",
+      "result_id": "C8",
+      "tool": "get_source",
+      "tool_args": "{\"end\": 360, \"file\": \"django/utils/functional.py\", \"start\": 230}",
+      "content": "django/utils/functional.py:330|     # Need to pretend to be the wrapped class, for the sake of objects that\ndjango/utils/functional.py:331|     # care about this (especially in equality tests)\ndjango/utils/functional.py:332|     __class__ = property(new_method_proxy(operator.attrgetter(\"__class__\")))",
+      "note": "This documents the proxy class behavior that lets established model-instance checks recognize a wrapped model.",
+      "added_by": "auditor"
+    }
+  ]
+}

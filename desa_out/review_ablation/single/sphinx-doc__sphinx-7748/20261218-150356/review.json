@@ -1,0 +1,199 @@
+{
+ "instance_id": "sphinx-doc__sphinx-7748",
+ "verdict": {
+  "confidence": 0.85,
+  "evidence": [
+   "T7 observations: buggy lines start with '.. py:class:: DocstringSig()' and include '.. py:method:: DocstringSig.prop1'; candidate lines start with ':module: target' \u2014 the class and property directive header lines are gone (T7 page 2, events around #18296: add_directive_header(sig=[]) iterates zero times)",
+   "T7 trace: DocstringSignatureMixin._find_signature = [] (candidate) vs null (buggy); DocstringStripSignatureMixin.format_signature = [] vs ''",
+   "T10 observations: buggy '.. py:function:: func(arg, kwarg=None)' + continuation lines; candidate '.. py:function:: func' and '                 func' \u2014 singledispatch per-type signatures lost (T10 page 1, FunctionDocumenter.format_signature = '\\n')",
+   "T5 trace events #17843/#17849/#17858/#17879: _find_signature = [], format_signature = [], emitted '.. py:method:: DocstringSig.meth2' instead of buggy '.. py:method:: DocstringSig.meth2()'",
+   "T1 trace: no '.. py:class:: Overload' line emitted at all in candidate (only '' and '   :module: target' for the class)",
+   "Investigation I1: candidate _find_signature returns [] when nothing found; DocstringStripSignatureMixin.format_signature raises ValueError: not enough values to unpack (expected 2, got 0); existing tests/test_ext_autodoc.py::test_class_attributes fails on candidate"
+  ],
+  "misaligned": "yes",
+  "reasoning": "The issue asks only that autodoc_docstring_signature pick up *all* leading overload signatures instead of just the first; everything else about signature handling (introspected signatures for objects whose docstring has no signature, the always-emitted directive header line, property/attribute signature stripping, singledispatch continuation signatures) must stay as it is.\n\nThe candidate encodes a wrong behavioral rule for the \"no docstring signature found\" case: `_find_signature` now returns `results[0] if len(results) == 1 else results`, so when nothing matches it returns `[]` instead of `None`. Downstream, `DocstringSignatureMixin.format_signature` tests `if result is not None:` (true for `[]`), takes the list branch, loops zero times and returns `[]` \u2014 never falling through to `super().format_signature()`. `Documenter.add_directive_header` then iterates the empty list and emits no directive line at all. The candidate's strategy thus conflates \"no signature in the docstring\" with \"zero signatures to display\", i.e. it models the fallback-to-introspection case incorrectly.\n\nConcrete semantic consequences (not merely a typo): (a) T7 \u2014 the class directive header `.. py:class:: DocstringSig()` and the property header `.. py:method:: DocstringSig.prop1` disappear entirely from the output (candidate lines start with `:module: target`); (b) T10 \u2014 a singledispatch function without a docstring signature loses all per-type continuation signatures (`.. py:function:: func` + a bare `func` line instead of `func(arg, kwarg=None)` / `(arg: int, ...)` / `(arg: str, ...)`); (c) T5 \u2014 `meth2` loses its introspected `()` (`.. py:method:: DocstringSig.meth2` instead of `...meth2()`); (d) T1 \u2014 the `.. py:class:: Overload` header is never emitted; (e) `DocstringStripSignatureMixin.format_signature` unpacks `[]` and raises ValueError, breaking AttributeDocumenter (existing test_class_attributes fails). These are violations of preexisting behavioral contracts that the issue does not ask to change, arising from the candidate's rule about the not-found case rather than from a mechanical slip."
+ },
+ "ended_by": "verdict",
+ "turns": 8,
+ "investigations": [
+  {
+   "request": "In the candidate version of sphinx/ext/autodoc/__init__.py, DocstringSignatureMixin._find_signature returns `results[0] if len(results) == 1 else results`, so when NO docstring signature is found it returns an empty list `[]` instead of None. Please confirm by reading the candidate code and, if possible, by running a small scenario: (1) a method whose docstring has no leading signature line (e.g. docstring \"First line, no signature\") \u2014 what does MethodDocumenter.format_signature return and what directive line is emitted (does the introspected signature like `()` disappear)? (2) a property whose docstring starts with a signature line (e.g. \"prop1(self)\\nFirst line of docstring\") \u2014 what does DocstringStripSignatureMixin.format_signature return, and does Documenter.add_directive_header emit any `.. py:method::` line at all (i.e. is the directive header line missing from the output)? (3) a singledispatch function with no docstring signature \u2014 are the per-type continuation signatures lost? Report concrete outputs.",
+   "ended_by": "report",
+   "rounds": 15,
+   "report": {
+    "evidence_ids": [
+     "C1",
+     "C3",
+     "C4",
+     "C8",
+     "C10",
+     "C12",
+     "C14",
+     "C16",
+     "C17"
+    ],
+    "summary": "Confirmed: the candidate's `_find_signature` returns `[]` (not None) when no docstring signature is found, and this breaks three paths.\n\nCODE (candidate, sphinx/ext/autodoc/__init__.py):\n- L1092: `return results[0] if len(results) == 1 else results` \u2014 with `results = []` (L1059) and no match, the return value is `[]`.\n- L1109-1119 (`DocstringSignatureMixin.format_signature`): `if result is not None:` is True for `[]`; `isinstance([], list)` is True, so the loop body never runs and it `return signatures` = `[]` (L1116), never reaching `super().format_signature()`.\n- L1133-1137 (`DocstringStripSignatureMixin.format_signature`): `if result is not None:` then `_args, self.retann = result` \u2014 unpacking `[]` raises ValueError.\n- L451-460 (`add_directive_header`): `if isinstance(sig, list):` with `sig == []` iterates zero times, so no `.. py:method::` line is emitted at all.\n\nRUNS (real Sphinx app + autodoc, candidate vs buggy):\n(1) Method with docstring \"First line, no signature\": `MethodDocumenter._find_signature()` -> `[]`; `MethodDocumenter.format_signature()` -> `''`. Emitted directive line: candidate `'.. py:method:: Overload.meth'` (introspected `()` gone) vs buggy `'.. py:method:: Overload.meth()'`.\n(2) Property with docstring \"prop1(self)\\nFirst line of docstring\": `DocstringStripSignatureMixin.format_signature()` raises `ValueError: not enough values to unpack (expected 2, got 0)` at L1137. In the real `generate()` flow the exception is swallowed and the output contains NO directive header line at all \u2014 candidate emits only `''`, `'   :module: target'`, `'   :property:'`, `''`, `'   First line of docstring'`, `''`; buggy emits `'.. py:method:: Overload.prop1'` first. Traced `_find_signature` calls for prop1: `[('self', None)]` then `[]`; for prop2 (two signature lines): `[('self', None), ('int', None)]` then `[]` \u2014 same missing header.\n(3) singledispatch function with no docstring signature: candidate emits `'.. py:function:: singledispatch_func'` and `'                 singledispatch_func'` (two identical lines, no args); the per-type continuation signatures are lost. Buggy emits `'.. py:function:: singledispatch_func(arg)'`, `'                 singledispatch_func(arg: int)'`, `'                 singledispatch_func(arg: str)'`. Traced `_find_signature` calls: `[('FunctionDocumenter', ['singledispatch_func'], '[]'), ('FunctionDocumenter', None, '[]'), ('FunctionDocumenter', None, '[]')]` \u2014 each per-type sub-documenter also returns `[]`, so `sigs` gets `''` appended instead of the real signature.\n\nExisting test suite on candidate: `pytest tests/test_ext_autodoc.py -k 'docstring_signature or singledispatch or property or attribute'` fails at `tests/test_ext_autodoc.py::test_class_attributes` with `ValueError: not enough values to unpack (expected 2, got 0)` at `sphinx/ext/autodoc/__init__.py:1137` (AttributeDocumenter, which uses DocstringStripSignatureMixin).",
+    "unclear": "The last probe script (/tmp/sdsl_work/probe_sd_detail.py) was written but not executed before the round limit; the singledispatch conclusion rests on the executed trace in C16 plus the code at L1199-1215."
+   },
+   "summary": "Confirmed: the candidate's `_find_signature` returns `[]` (not None) when no docstring signature is found, and this breaks three paths.\n\nCODE (candidate, sphinx/ext/autodoc/__init__.py):\n- L1092: `return results[0] if len(results) == 1 else results` \u2014 with `results = []` (L1059) and no match, the return value is `[]`.\n- L1109-1119 (`DocstringSignatureMixin.format_signature`): `if result is not None:` is True for `[]`; `isinstance([], list)` is True, so the loop body never runs and it `return signatures` = `[]` (L1116), never reaching `super().format_signature()`.\n- L1133-1137 (`DocstringStripSignatureMixin.format_signature`): `if result is not None:` then `_args, self.retann = result` \u2014 unpacking `[]` raises ValueError.\n- L451-460 (`add_directive_header`): `if isinstance(sig, list):` with `sig == []` iterates zero times, so no `.. py:method::` line is emitted at all.\n\nRUNS (real Sphinx app + autodoc, candidate vs buggy):\n(1) Method with docstring \"First line, no signature\": `MethodDocumenter._find_signature()` -> `[]`; `MethodDocumenter.format_signature()` -> `''`. Emitted directive line: candidate `'.. py:method:: Overload.meth'` (introspected `()` gone) vs buggy `'.. py:method:: Overload.meth()'`.\n(2) Property with docstring \"prop1(self)\\nFirst line of docstring\": `DocstringStripSignatureMixin.format_signature()` raises `ValueError: not enough values to unpack (expected 2, got 0)` at L1137. In the real `generate()` flow the exception is swallowed and the output contains NO directive header line at all \u2014 candidate emits only `''`, `'   :module: target'`, `'   :property:'`, `''`, `'   First line of docstring'`, `''`; buggy emits `'.. py:method:: Overload.prop1'` first. Traced `_find_signature` calls for prop1: `[('self', None)]` then `[]`; for prop2 (two signature lines): `[('self', None), ('int', None)]` then `[]` \u2014 same missing header.\n(3) singledispatch function with no docstring signature: candidate emits `'.. py:function:: singledispatch_func'` and `'                 singledispatch_func'` (two identical lines, no args); the per-type continuation signatures are lost. Buggy emits `'.. py:function:: singledispatch_func(arg)'`, `'                 singledispatch_func(arg: int)'`, `'                 singledispatch_func(arg: str)'`. Traced `_find_signature` calls: `[('FunctionDocumenter', ['singledispatch_func'], '[]'), ('FunctionDocumenter', None, '[]'), ('FunctionDocumenter', None, '[]')]` \u2014 each per-type sub-documenter also returns `[]`, so `sigs` gets `''` appended instead of the real signature.\n\nExisting test suite on candidate: `pytest tests/test_ext_autodoc.py -k 'docstring_signature or singledispatch or property or attribute'` fails at `tests/test_ext_autodoc.py::test_class_attributes` with `ValueError: not enough values to unpack (expected 2, got 0)` at `sphinx/ext/autodoc/__init__.py:1137` (AttributeDocumenter, which uses DocstringStripSignatureMixin).",
+   "unclear": "The last probe script (/tmp/sdsl_work/probe_sd_detail.py) was written but not executed before the round limit; the singledispatch conclusion rests on the executed trace in C16 plus the code at L1199-1215.",
+   "evidence": [
+    {
+     "id": "C1",
+     "kind": "tool_result",
+     "tool": "get_source",
+     "tool_args": {
+      "file": "sphinx/ext/autodoc/__init__.py",
+      "start": 1030,
+      "end": 1130
+     },
+     "content": "sphinx/ext/autodoc/__init__.py:1030| \nsphinx/ext/autodoc/__init__.py:1031|             try:\nsphinx/ext/autodoc/__init__.py:1032|                 modname, qualname = split_full_qualified_name(mod_cls)\nsphinx/ext/autodoc/__init__.py:1033|                 parents = qualname.split(\".\") if qualname else []\nsphinx/ext/autodoc/__init__.py:1034|             except ImportError:\nsphinx/ext/autodoc/__init__.py:1035|                 parents = mod_cls.split(\".\")\nsphinx/ext/autodoc/__init__.py:1036| \nsphinx/ext/autodoc/__init__.py:1037|             # if the module name is still missing, get it like above\nsphinx/ext/autodoc/__init__.py:1038|             if not modname:\nsphinx/ext/autodoc/__init__.py:1039|                 modname = self.env.temp_data.get('autodoc:module')\nsphinx/ext/autodoc/__init__.py:1040|             if not modname:\nsphinx/ext/autodoc/__init__.py:1041|                 modname = self.env.ref_context.get('py:module')\nsphinx/ext/autodoc/__init__.py:1042|             # ... else, it stays None, which means invalid\nsphinx/ext/autodoc/__init__.py:1043|         return modname, parents + [base]\nsphinx/ext/autodoc/__init__.py:1044| \nsphinx/ext/autodoc/__init__.py:1045| \nsphinx/ext/autodoc/__init__.py:1046| class DocstringSignatureMixin:\nsphinx/ext/autodoc/__init__.py:1047|     \"\"\"\nsphinx/ext/autodoc/__init__.py:1048|     Mixin for FunctionDocumenter and MethodDocumenter to provide the\nsphinx/ext/autodoc/__init__.py:1049|     feature of reading the signature from the docstring.\nsphinx/ext/autodoc/__init__.py:1050|     \"\"\"\nsphinx/ext/autodoc/__init__.py:1051| \nsphinx/ext/autodoc/__init__.py:1052|     def _find_signature(self, encoding: str = None) -> Union[Tuple[str, str], List[Tuple[str, str]]]:\nsphinx/ext/autodoc/__init__.py:1053|         if encoding is not None:\nsphinx/ext/autodoc/__init__.py:1054|             warnings.warn(\"The 'encoding' argument to autodoc.%s._find_signature() is \"\nsphinx/ext/autodoc/__init__.py:1055|                           \"deprecated.\" % self.__class__.__name__,\nsphinx/ext/autodoc/__init__.py:1056|                           RemovedInSphinx40Warning, stacklevel=2)\nsphinx/ext/autodoc/__init__.py:1057|         docstrings = self.get_doc()\nsphinx/ext/autodoc/__init__.py:1058|         self._new_docstrings = docstrings[:]\nsphinx/ext/autodoc/__init__.py:1059|         results = []\nsphinx/ext/autodoc/__init__.py:1060|         for i, doclines in enumerate(docstrings):\nsphinx/ext/autodoc/__init__.py:1061|             # no lines in docstring, no match\nsphinx/ext/autodoc/__init__.py:1062|             if not doclines:\nsphinx/ext/autodoc/__init__.py:1063|                 continue\nsphinx/ext/autodoc/__init__.py:1064|             \nsphinx/ext/autodoc/__init__.py:1065|             # Process all lines until we find one that doesn't match a signature\nsphinx/ext/autodoc/__init__.py:1066|             j = 0\nsphinx/ext/autodoc/__init__.py:1067|             while j < len(doclines):\nsphinx/ext/autodoc/__init__.py:1068|                 match = py_ext_sig_re.match(doclines[j])\nsphinx/ext/autodoc/__init__.py:1069|                 if not match:\nsphinx/ext/autodoc/__init__.py:1070|                     break\nsphinx/ext/autodoc/__init__.py:1071|                     \nsphinx/ext/autodoc/__init__.py:1072|                 exmod, path, base, args, retann = match.groups()\nsphinx/ext/autodoc/__init__.py:1073|                 # the base name must match ours\nsphinx/ext/autodoc/__init__.py:1074|                 valid_names = [self.objpath[-1]]  # type: ignore\nsphinx/ext/autodoc/__init__.py:1075|                 if isinstance(self, ClassDocumenter):\nsphinx/ext/autodoc/__init__.py:1076|                     valid_names.append('__init__')\nsphinx/ext/autodoc/__init__.py:1077|                     if hasattr(self.object, '__mro__'):\nsphinx/ext/autodoc/__init__.py:1078|                         valid_names.extend(cls.__name__ for cls in self.object.__mro__)\nsphinx/ext/autodoc/__init__.py:1079|                 if base not in valid_names:\nsphinx/ext/autodoc/__init__.py:1080|                     break\nsphinx/ext/autodoc/__init__.py:1081|                     \nsphinx/ext/autodoc/__init__.py:1082|                 results.append((args, retann))\nsphinx/ext/autodoc/__init__.py:1083|                 j += 1\nsphinx/ext/autodoc/__init__.py:1084|                 \nsphinx/ext/autodoc/__init__.py:1085|             if results:  # If we found any signatures\nsphinx/ext/autodoc/__init__.py:1086|                 # re-prepare docstring to ignore the signature lines\nsphinx/ext/autodoc/__init__.py:1087|                 tab_width = self.directive.state.document.settings.tab_width  # type: ignore\nsphinx/ext/autodoc/__init__.py:1088|                 self._new_docstrings[i] = prepare_docstring('\\n'.join(doclines[j:]),\nsphinx/ext/autodoc/__init__.py:1089|                                                           tabsize=tab_width)\nsphinx/ext/autodoc/__init__.py:1090|                 break  # Don't look in other docstring parts\nsphinx/ext/autodoc/__init__.py:1091|                 \nsphinx/ext/autodoc/__init__.py:1092|         return results[0] if len(results) == 1 else results\nsphinx/ext/autodoc/__init__.py:1093| \nsphinx/ext/autodoc/__init__.py:1094|     def get_doc(self, encoding: str = None, ignore: int = None) -> List[List[str]]:\nsphinx/ext/autodoc/__init__.py:1095|         if encoding is not None:\nsphinx/ext/autodoc/__init__.py:1096|             warnings.warn(\"The 'encoding' argument to autodoc.%s.get_doc() is deprecated.\"\nsphinx/ext/autodoc/__init__.py:1097|                           % self.__class__.__name__,\nsphinx/ext/autodoc/__init__.py:1098|                           RemovedInSphinx40Warning, stacklevel=2)\nsphinx/ext/autodoc/__init__.py:1099|         lines = getattr(self, '_new_docstrings', None)\nsphinx/ext/autodoc/__init__.py:1100|         if lines is not None:\nsphinx/ext/autodoc/__init__.py:1101|             return lines\nsphinx/ext/autodoc/__init__.py:1102|         return super().get_doc(None, ignore)  # type: ignore\nsphinx/ext/autodoc/__in"
+    },
+    {
+     "id": "C3",
+     "kind": "tool_result",
+     "tool": "get_source",
+     "tool_args": {
+      "end": 1160,
+      "file": "sphinx/ext/autodoc/__init__.py",
+      "start": 1122
+     },
+     "content": "sphinx/ext/autodoc/__init__.py:1122| \nsphinx/ext/autodoc/__init__.py:1123| class DocstringStripSignatureMixin(DocstringSignatureMixin):\nsphinx/ext/autodoc/__init__.py:1124|     \"\"\"\nsphinx/ext/autodoc/__init__.py:1125|     Mixin for AttributeDocumenter to provide the\nsphinx/ext/autodoc/__init__.py:1126|     feature of stripping any function signature from the docstring.\nsphinx/ext/autodoc/__init__.py:1127|     \"\"\"\nsphinx/ext/autodoc/__init__.py:1128|     def format_signature(self, **kwargs: Any) -> str:\nsphinx/ext/autodoc/__init__.py:1129|         if self.args is None and self.env.config.autodoc_docstring_signature:  # type: ignore\nsphinx/ext/autodoc/__init__.py:1130|             # only act if a signature is not explicitly given already, and if\nsphinx/ext/autodoc/__init__.py:1131|             # the feature is enabled\nsphinx/ext/autodoc/__init__.py:1132|             result = self._find_signature()\nsphinx/ext/autodoc/__init__.py:1133|             if result is not None:\nsphinx/ext/autodoc/__init__.py:1134|                 # Discarding _args is a only difference with\nsphinx/ext/autodoc/__init__.py:1135|                 # DocstringSignatureMixin.format_signature.\nsphinx/ext/autodoc/__init__.py:1136|                 # Documenter.format_signature use self.args value to format.\nsphinx/ext/autodoc/__init__.py:1137|                 _args, self.retann = result\nsphinx/ext/autodoc/__init__.py:1138|         return super().format_signature(**kwargs)\nsphinx/ext/autodoc/__init__.py:1139| \nsphinx/ext/autodoc/__init__.py:1140| \nsphinx/ext/autodoc/__init__.py:1141| class FunctionDocumenter(DocstringSignatureMixin, ModuleLevelDocumenter):  # type: ignore\nsphinx/ext/autodoc/__init__.py:1142|     \"\"\"\nsphinx/ext/autodoc/__init__.py:1143|     Specialized Documenter subclass for functions.\nsphinx/ext/autodoc/__init__.py:1144|     \"\"\"\nsphinx/ext/autodoc/__init__.py:1145|     objtype = 'function'\nsphinx/ext/autodoc/__init__.py:1146|     member_order = 30\nsphinx/ext/autodoc/__init__.py:1147| \nsphinx/ext/autodoc/__init__.py:1148|     @classmethod\nsphinx/ext/autodoc/__init__.py:1149|     def can_document_member(cls, member: Any, membername: str, isattr: bool, parent: Any\nsphinx/ext/autodoc/__init__.py:1150|                             ) -> bool:\nsphinx/ext/autodoc/__init__.py:1151|         # supports functions, builtins and bound methods exported at the module level\nsphinx/ext/autodoc/__init__.py:1152|         return (inspect.isfunction(member) or inspect.isbuiltin(member) or\nsphinx/ext/autodoc/__init__.py:1153|                 (inspect.isroutine(member) and isinstance(parent, ModuleDocumenter)))\nsphinx/ext/autodoc/__init__.py:1154| \nsphinx/ext/autodoc/__init__.py:1155|     def format_args(self, **kwargs: Any) -> str:\nsphinx/ext/autodoc/__init__.py:1156|         if self.env.config.autodoc_typehints in ('none', 'description'):\nsphinx/ext/autodoc/__init__.py:1157|             kwargs.setdefault('show_annotation', False)\nsphinx/ext/autodoc/__init__.py:1158| \nsphinx/ext/autodoc/__init__.py:1159|         try:\nsphinx/ext/autodoc/__init__.py:1160|             self.env.app.emit('autodoc-before-process-signature', self.object, False)"
+    },
+    {
+     "id": "C4",
+     "kind": "tool_result",
+     "tool": "get_source",
+     "tool_args": {
+      "end": 480,
+      "file": "sphinx/ext/autodoc/__init__.py",
+      "start": 430
+     },
+     "content": "sphinx/ext/autodoc/__init__.py:430|         result = self.env.events.emit_firstresult('autodoc-process-signature',\nsphinx/ext/autodoc/__init__.py:431|                                                   self.objtype, self.fullname,\nsphinx/ext/autodoc/__init__.py:432|                                                   self.object, self.options, args, retann)\nsphinx/ext/autodoc/__init__.py:433|         if result:\nsphinx/ext/autodoc/__init__.py:434|             args, retann = result\nsphinx/ext/autodoc/__init__.py:435| \nsphinx/ext/autodoc/__init__.py:436|         if args is not None:\nsphinx/ext/autodoc/__init__.py:437|             return args + ((' -> %s' % retann) if retann else '')\nsphinx/ext/autodoc/__init__.py:438|         else:\nsphinx/ext/autodoc/__init__.py:439|             return ''\nsphinx/ext/autodoc/__init__.py:440| \nsphinx/ext/autodoc/__init__.py:441|     def add_directive_header(self, sig: Union[str, List[str]]) -> None:\nsphinx/ext/autodoc/__init__.py:442|         \"\"\"Add the directive header and options to the generated content.\"\"\"\nsphinx/ext/autodoc/__init__.py:443|         domain = getattr(self, 'domain', 'py')\nsphinx/ext/autodoc/__init__.py:444|         directive = getattr(self, 'directivetype', self.objtype)\nsphinx/ext/autodoc/__init__.py:445|         name = self.format_name()\nsphinx/ext/autodoc/__init__.py:446|         sourcename = self.get_sourcename()\nsphinx/ext/autodoc/__init__.py:447| \nsphinx/ext/autodoc/__init__.py:448|         # one signature per line, indented by column\nsphinx/ext/autodoc/__init__.py:449|         prefix = '.. %s:%s:: ' % (domain, directive)\nsphinx/ext/autodoc/__init__.py:450|         \nsphinx/ext/autodoc/__init__.py:451|         if isinstance(sig, list):\nsphinx/ext/autodoc/__init__.py:452|             # Multiple signatures\nsphinx/ext/autodoc/__init__.py:453|             for i, sig_item in enumerate(sig):\nsphinx/ext/autodoc/__init__.py:454|                 for j, sig_line in enumerate(sig_item.split(\"\\n\")):\nsphinx/ext/autodoc/__init__.py:455|                     if i == 0 and j == 0:\nsphinx/ext/autodoc/__init__.py:456|                         # First line of first signature\nsphinx/ext/autodoc/__init__.py:457|                         self.add_line('%s%s%s' % (prefix, name, sig_line), sourcename)\nsphinx/ext/autodoc/__init__.py:458|                     else:\nsphinx/ext/autodoc/__init__.py:459|                         # Additional lines\nsphinx/ext/autodoc/__init__.py:460|                         self.add_line('%s%s%s' % (' ' * len(prefix), name, sig_line), sourcename)\nsphinx/ext/autodoc/__init__.py:461|         else:\nsphinx/ext/autodoc/__init__.py:462|             # Single signature\nsphinx/ext/autodoc/__init__.py:463|             for i, sig_line in enumerate(sig.split(\"\\n\")):\nsphinx/ext/autodoc/__init__.py:464|                 self.add_line('%s%s%s' % (prefix if i == 0 else ' ' * len(prefix),\nsphinx/ext/autodoc/__init__.py:465|                                          name, sig_line),\nsphinx/ext/autodoc/__init__.py:466|                              sourcename)\nsphinx/ext/autodoc/__init__.py:467| \nsphinx/ext/autodoc/__init__.py:468|         if self.options.noindex:\nsphinx/ext/autodoc/__init__.py:469|             self.add_line('   :noindex:', sourcename)\nsphinx/ext/autodoc/__init__.py:470|         if self.objpath:\nsphinx/ext/autodoc/__init__.py:471|             # Be explicit about the module, this is necessary since .. class::\nsphinx/ext/autodoc/__init__.py:472|             # etc. don't support a prepended module name\nsphinx/ext/autodoc/__init__.py:473|             self.add_line('   :module: %s' % self.modname, sourcename)\nsphinx/ext/autodoc/__init__.py:474| \nsphinx/ext/autodoc/__init__.py:475|     def get_doc(self, encoding: str = None, ignore: int = None) -> List[List[str]]:\nsphinx/ext/autodoc/__init__.py:476|         \"\"\"Decode and return lines of the docstring(s) for the object.\"\"\"\nsphinx/ext/autodoc/__init__.py:477|         if encoding is not None:\nsphinx/ext/autodoc/__init__.py:478|             warnings.warn(\"The 'encoding' argument to autodoc.%s.get_doc() is deprecated.\"\nsphinx/ext/autodoc/__init__.py:479|                           % self.__class__.__name__,\nsphinx/ext/autodoc/__init__.py:480|                           RemovedInSphinx40Warning, stacklevel=2)"
+    },
+    {
+     "id": "C8",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/probe_candidate.py"
+     },
+     "content": "$ python /tmp/sdsl_work/probe_candidate.py \nexit code: 0\n--- stdout ---\n======================================================================\n(1) method, no docstring signature -> method target.Overload.meth\n    ''\n    '.. py:method:: Overload.meth'\n    '   :module: target'\n    ''\n    '   First line, no signature'\n    '   Second line'\n    ''\n  directive lines: ['.. py:method:: Overload.meth']\n======================================================================\n(2a) property, ONE docstring signature -> property target.Overload.prop1\n    ''\n    '   :module: target'\n    '   :property:'\n    ''\n    '   First line of docstring'\n    ''\n  directive lines: []\n======================================================================\n(2b) property, TWO docstring signatures -> property target.Overload.prop2\n    ''\n    '   :module: target'\n    '   :property:'\n    ''\n    '   First line of docstring'\n    ''\n  directive lines: []\n======================================================================\n(3) singledispatch function, no docstring signature -> function target.singledispatch_func\n    ''\n    '.. py:function:: singledispatch_func'\n    '                 singledispatch_func'\n    '   :module: target'\n    ''\n    '   First line, no signature'\n    '   Second line'\n    ''\n  directive lines: ['.. py:function:: singledispatch_func']\n======================================================================\n\n--- stderr ---\n"
+    },
+    {
+     "id": "C10",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/probe_buggy.py"
+     },
+     "content": "$ python /tmp/sdsl_work/probe_buggy.py \nexit code: 0\n--- stdout ---\n======================================================================\n(1) method, no docstring signature -> method target.Overload.meth\n    ''\n    '.. py:method:: Overload.meth()'\n    '   :module: target'\n    ''\n    '   First line, no signature'\n    '   Second line'\n    ''\n  directive lines: ['.. py:method:: Overload.meth()']\n======================================================================\n(2a) property, ONE docstring signature -> property target.Overload.prop1\n    ''\n    '.. py:method:: Overload.prop1'\n    '   :module: target'\n    '   :property:'\n    ''\n    '   First line of docstring'\n    ''\n  directive lines: ['.. py:method:: Overload.prop1']\n======================================================================\n(2b) property, TWO docstring signatures -> property target.Overload.prop2\n    ''\n    '.. py:method:: Overload.prop2(int)'\n    '   :module: target'\n    '   :property:'\n    ''\n    '   First line of docstring'\n    ''\n  directive lines: ['.. py:method:: Overload.prop2(int)']\n======================================================================\n(3) singledispatch function, no docstring signature -> function target.singledispatch_func\n    ''\n    '.. py:function:: singledispatch_func(arg)'\n    '                 singledispatch_func(arg: int)'\n    '                 singledispatch_func(arg: str)'\n    '   :module: target'\n    ''\n    '   First line, no signature'\n    '   Second line'\n    ''\n  directive lines: ['.. py:function:: singledispatch_func(arg)']\n======================================================================\n\n--- stderr ---\n"
+    },
+    {
+     "id": "C12",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/probe_direct.py"
+     },
+     "content": "$ python /tmp/sdsl_work/probe_direct.py \nexit code: 0\n--- stdout ---\n(1) MethodDocumenter._find_signature() -> []\n    self.args after generate: None\n    MethodDocumenter.format_signature() -> ''\n(2) PropertyDocumenter._find_signature() -> []\n    DocstringStripSignatureMixin.format_signature() RAISED: ValueError not enough values to unpack (expected 2, got 0)\n    Documenter.format_signature(d2) -> ''\n\n--- stderr ---\n"
+    },
+    {
+     "id": "C14",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/probe_property_trace.py"
+     },
+     "content": "$ python /tmp/sdsl_work/probe_property_trace.py \nexit code: 0\n--- stdout ---\n============================================================\ntarget.Overload.prop1\n  _find_signature calls: [('PropertyDocumenter', ['Overload', 'prop1'], \"('self', None)\"), ('PropertyDocumenter', ['Overload', 'prop1'], '[]')]\n  emitted lines:\n      ''\n      '   :module: target'\n      '   :property:'\n      ''\n      '   First line of docstring'\n      ''\n============================================================\ntarget.Overload.prop2\n  _find_signature calls: [('PropertyDocumenter', ['Overload', 'prop2'], \"[('self', None), ('int', None)]\"), ('PropertyDocumenter', ['Overload', 'prop2'], '[]')]\n  emitted lines:\n      ''\n      '   :module: target'\n      '   :property:'\n      ''\n      '   First line of docstring'\n      ''\n\n--- stderr ---\n"
+    },
+    {
+     "id": "C16",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/probe_singledispatch.py"
+     },
+     "content": "$ python /tmp/sdsl_work/probe_singledispatch.py \nexit code: 0\n--- stdout ---\n_find_signature calls: [('FunctionDocumenter', ['singledispatch_func'], '[]'), ('FunctionDocumenter', None, '[]'), ('FunctionDocumenter', None, '[]')]\nemitted lines:\n    ''\n    '.. py:function:: singledispatch_func'\n    '                 singledispatch_func'\n    '   :module: target'\n    ''\n    '   First line, no signature'\n    '   Second line'\n    ''\n\n--- stderr ---\n"
+    },
+    {
+     "id": "C17",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "-q",
+       "tests/test_ext_autodoc.py",
+       "-x",
+       "-k",
+       "docstring_signature or singledispatch or property or attribute"
+      ],
+      "module": "pytest",
+      "timeout": 600
+     },
+     "content": "$ python -m pytest -q tests/test_ext_autodoc.py -x -k 'docstring_signature or singledispatch or property or attribute'\nexit code: 1\n--- stdout ---\n.F\n=================================== FAILURES ===================================\n____________________________ test_class_attributes _____________________________\n\napp = <SphinxTestApp buildername='html'>\n\n    @pytest.mark.sphinx('html', testroot='ext-autodoc')\n    def test_class_attributes(app):\n        options = {\"members\": None,\n                   \"undoc-members\": True}\n>       actual = do_autodoc(app, 'class', 'target.AttCls', options)\n\ntests/test_ext_autodoc.py:1029: \n_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ \ntests/test_ext_autodoc.py:43: in do_autodoc\n    documenter.generate()\nsphinx/ext/autodoc/__init__.py:1476: in generate\n    return super().generate(more_content=more_content,\nsphinx/ext/autodoc/__init__.py:854: in generate\n    self.document_members(all_members)\nsphinx/ext/autodoc/__init__.py:1467: in document_members\n    super().document_members(all_members)\nsphinx/ext/autodoc/__init__.py:740: in document_members\n    documenter.generate(\nsphinx/ext/autodoc/__init__.py:841: in generate\n    sig = self.format_signature()\n_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ \n\nself = <sphinx.ext.autodoc.AttributeDocumenter object at 0x2b41ef623100>\nkwargs = {}, result = []\n\n    def format_signature(self, **kwargs: Any) -> str:\n        if self.args is None and self.env.config.autodoc_docstring_signature:  # type: ignore\n            # only act if a signature is not explicitly given already, and if\n            # the feature is enabled\n            result = self._find_signature()\n            if result is not None:\n                # Discarding _args is a only difference with\n                # DocstringSignatureMixin.format_signature.\n                # Documenter.format_signature use self.args value to format.\n>               _args, self.retann = result\nE               ValueError: not enough values to unpack (expected 2, got 0)\n\nsphinx/ext/autodoc/__init__.py:1137: ValueError\n--------------------------- Captured stdout teardown ---------------------------\n# testroot: root\n# builder: html\n# srcdir: /tmp/pytest-of-root/pytest-0/ext-autodoc\n# outdir: /tmp/pytest-of-root/pytest-0/ext-autodoc/_build/html\n# status: \n\u001b[01mRunning Sphinx v3.1.0+/9ae68cef7\u001b[39;49;00m\n\n# warning: \n\u001b[91mWARNING: while setting up extension sphinx.addnodes: node class 'meta' is already registered, its visitors will be overridden\u001b[39;49;00m\n\n=============================== warnings summary ===============================\nsphinx/util/docutils.py:45\n  /testbed/sphinx/util/docutils.py:45: DeprecationWarning: distutils Version classes are deprecated. Use packaging.version instead.\n    __version_info__ = tuple(LooseVersion(docutils.__version__).version)\n\nsphinx/registry.py:22\n  /testbed/sphinx/registry.py:22: DeprecationWarning: pkg_resources is deprecated as an API. See https://setuptools.pypa.io/en/latest/pkg_resources.html\n    from pkg_resources import iter_entry_points\n\n../opt/miniconda3/envs/testbed/lib/python3.9/site-packages/pkg_resources/__init__.py:3154\n../opt/miniconda3/envs/testbed/lib/python3.9/site-packages/pkg_resources/__init__.py:3154\n../opt/miniconda3/envs/testbed/lib/python3.9/site-packages/pkg_resources/__init__.py:3154\n../opt/miniconda3/envs/testbed/lib/python3.9/site-packages/pkg_resources/__init__.py:3154\n  /opt/miniconda3/envs/testbed/lib/python3.9/site-packages/pkg_resources/__init__.py:3154: DeprecationWarning: Deprecated call to `pkg_resources.declare_namespace('sphinxcontrib')`.\n  Implementing implicit namespace packages (as specified in PEP 420) is preferred to `pkg_resources.declare_namespace`. See https://setuptools.pypa.io/en/latest/references/keywords.html#keyword-namespace-packages\n    declare_namespace(pkg)\n\nsphinx/directives/patches.py:15\n  /testbed/sphinx/directives/patches.py:15: DeprecationWarning: The `docutils.parsers.rst.directive.html` module will be removed in Docutils 2.0. Since Docutils 0.18, the \"Meta\" node is defined in `docutils.parsers.rst.directives.misc`.\n    from docutils.parsers.rst.directives import images, html, tables\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n=========================== short test summary info ============================\nFAILED tests/test_ext_autodoc.py::test_class_attributes - ValueError: not eno...\n!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!\n1 failed, 1 passed, 47 deselected, 7 warnings in 0.57s\n\n--- stderr ---\n"
+    }
+   ],
+   "new_evidence_ids": [],
+   "errors": [],
+   "seconds": 80.4
+  }
+ ],
+ "investigator_notes": {
+  "index_build": "indexed 863 classes, 5324 functions; 0 files not parsed",
+  "index_build_patched": "indexed 863 classes, 5324 functions; 0 files not parsed",
+  "benzi_fingerprint": {
+   "same": true,
+   "only_local": [],
+   "only_sandbox": [],
+   "different": []
+  },
+  "benzi": "on (candidate copy)"
+ },
+ "errors": [],
+ "prompt_version": "desa-reviewer-v3",
+ "prompt_sha256": "a0938a787b59757be4ed81ec6559d3ba9fb9ae5bc66d4b28ccbe6bd2e74c4452",
+ "phase2_run": "20261218-085359",
+ "models": {
+  "reviewer": "deepseek/deepseek-v4.1-flash-1017",
+  "investigator": "deepseek/deepseek-v4.1-flash-1017"
+ },
+ "seconds": 152.4,
+ "llm_totals": {
+  "calls": 24,
+  "cached_calls": 0,
+  "prompt_tokens": 888448,
+  "completion_tokens": 33290,
+  "reasoning_tokens": 24632,
+  "cost_usd": 0.021023927,
+  "failures": 0,
+  "retries": 0,
+  "seconds_waiting": 0.0,
+  "provider_mismatches": 0,
+  "loops_aborted": 0,
+  "loop_seconds": 0.0,
+  "served_providers": {
+   "StepFun": 23,
+   "Relace": 1
+  },
+  "by_role": {
+   "desa_reviewer": {
+    "calls": 8,
+    "cached_calls": 0,
+    "prompt_tokens": 563410,
+    "completion_tokens": 21920,
+    "cost_usd": 0.013043718
+   },
+   "desa_investigator": {
+    "calls": 16,
+    "cached_calls": 0,
+    "prompt_tokens": 325038,
+    "completion_tokens": 11370,
+    "cost_usd": 0.007980209
+   }
+  }
+ },
+ "gold_free": true,
+ "ablation": null,
+ "blocked_runtime_calls": 0
+}

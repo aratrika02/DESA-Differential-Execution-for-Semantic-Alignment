@@ -1,0 +1,275 @@
+{
+  "instance_id": "django__django-11815",
+  "evidence": [
+    {
+      "id": "E1",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/migrations/serializer.py",
+      "start_line": 119,
+      "end_line": 125,
+      "content": "class EnumSerializer(BaseSerializer):\n    def serialize(self):\n        enum_class = self.value.__class__\n        module = enum_class.__module__\n        v_string, v_imports = serializer_factory(self.value.value).serialize()\n        imports = {'import %s' % module, *v_imports}\n        return \"%s.%s(%s)\" % (module, enum_class.__name__, v_string), imports",
+      "note": "EnumSerializer.serialize emits `module.EnumClass(<serialized value>)` \u2014 it serializes self.value.value (the enum member's VALUE) via serializer_factory, not the member NAME. This is the code path the issue blames: a gettext_lazy value is serialized as its untranslated string, so the generated migration re-constructs the enum by value, which breaks once the value is translated.",
+      "round": 5
+    },
+    {
+      "id": "E2",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/migrations/serializer.py",
+      "start_line": 280,
+      "end_line": 300,
+      "content": "    _registry = {\n        # Some of these are order-dependent.\n        frozenset: FrozensetSerializer,\n        list: SequenceSerializer,\n        set: SetSerializer,\n        tuple: TupleSerializer,\n        dict: DictionarySerializer,\n        models.Choices: ChoicesSerializer,\n        enum.Enum: EnumSerializer,\n        datetime.datetime: DatetimeDatetimeSerializer,\n        (datetime.date, datetime.timedelta, datetime.time): DateTimeSerializer,\n        SettingsReference: SettingsReferenceSerializer,\n        float: FloatSerializer,\n        (bool, int, type(None), bytes, str, range): BaseSimpleSerializer,\n        decimal.Decimal: DecimalSerializer,\n        (functools.partial, functools.partialmethod): FunctoolsPartialSerializer,\n        (types.FunctionType, types.BuiltinFunctionType, types.MethodType): FunctionTypeSerializer,\n        collections.abc.Iterable: IterableSerializer,\n        (COMPILED_REGEX_TYPE, RegexObject): RegexSerializer,\n        uuid.UUID: UUIDSerializer,\n    }",
+      "note": "Serializer._registry: models.Choices is registered BEFORE enum.Enum, so Choices subclasses (TextChoices/IntegerChoices) go to ChoicesSerializer (which serializes the raw value, e.g. 'A') and only plain enum.Enum members reach EnumSerializer. Any fix must keep Choices serialization unchanged (order-dependent registry).",
+      "round": 5
+    },
+    {
+      "id": "E3",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/migrations/serializer.py",
+      "start_line": 49,
+      "end_line": 51,
+      "content": "class ChoicesSerializer(BaseSerializer):\n    def serialize(self):\n        return serializer_factory(self.value.value).serialize()",
+      "note": "ChoicesSerializer serializes self.value.value (the raw value) \u2014 established behavior for models.Choices members that must be preserved; contrast with EnumSerializer.",
+      "round": 5
+    },
+    {
+      "id": "E4",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/migrations/serializer.py",
+      "start_line": 313,
+      "end_line": 339,
+      "content": "def serializer_factory(value):\n    if isinstance(value, Promise):\n        value = str(value)\n    elif isinstance(value, LazyObject):\n        # The unwrapped value is returned as the first item of the arguments\n        # tuple.\n        value = value.__reduce__()[1][0]\n\n    if isinstance(value, models.Field):\n        return ModelFieldSerializer(value)\n    if isinstance(value, models.manager.BaseManager):\n        return ModelManagerSerializer(value)\n    if isinstance(value, Operation):\n        return OperationSerializer(value)\n    if isinstance(value, type):\n        return TypeSerializer(value)\n    # Anything that knows how to deconstruct itself.\n    if hasattr(value, 'deconstruct'):\n        return DeconstructableSerializer(value)\n    for type_, serializer_cls in Serializer._registry.items():\n        if isinstance(value, type_):\n            return serializer_cls(value)\n    raise ValueError(\n        \"Cannot serialize: %r\\nThere are some values Django cannot serialize into \"\n        \"migration files.\\nFor more, see https://docs.djangoproject.com/en/%s/\"\n        \"topics/migrations/#migration-serializing\" % (value, get_docs_version())\n    )",
+      "note": "serializer_factory: entry point used by ModelFieldSerializer/DeconstructableSerializer for field defaults; it unwraps Promise (gettext_lazy) to str BEFORE the registry lookup, and dispatches enum members to EnumSerializer. Shows how a lazy enum value reaches EnumSerializer and why the value is materialized as a plain string.",
+      "round": 5
+    },
+    {
+      "id": "E5",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/migrations/test_writer.py",
+      "start_line": 255,
+      "end_line": 307,
+      "content": "    def test_serialize_enums(self):\n        class TextEnum(enum.Enum):\n            A = 'a-value'\n            B = 'value-b'\n\n        class BinaryEnum(enum.Enum):\n            A = b'a-value'\n            B = b'value-b'\n\n        class IntEnum(enum.IntEnum):\n            A = 1\n            B = 2\n\n        self.assertSerializedResultEqual(\n            TextEnum.A,\n            (\"migrations.test_writer.TextEnum('a-value')\", {'import migrations.test_writer'})\n        )\n        self.assertSerializedResultEqual(\n            BinaryEnum.A,\n            (\"migrations.test_writer.BinaryEnum(b'a-value')\", {'import migrations.test_writer'})\n        )\n        self.assertSerializedResultEqual(\n            IntEnum.B,\n            (\"migrations.test_writer.IntEnum(2)\", {'import migrations.test_writer'})\n        )\n\n        field = models.CharField(default=TextEnum.B, choices=[(m.value, m) for m in TextEnum])\n        string = MigrationWriter.serialize(field)[0]\n        self.assertEqual(\n            string,\n            \"models.CharField(choices=[\"\n            \"('a-value', migrations.test_writer.TextEnum('a-value')), \"\n            \"('value-b', migrations.test_writer.TextEnum('value-b'))], \"\n            \"default=migrations.test_writer.TextEnum('value-b'))\"\n        )\n        field = models.CharField(default=BinaryEnum.B, choices=[(m.value, m) for m in BinaryEnum])\n        string = MigrationWriter.serialize(field)[0]\n        self.assertEqual(\n            string,\n            \"models.CharField(choices=[\"\n            \"(b'a-value', migrations.test_writer.BinaryEnum(b'a-value')), \"\n            \"(b'value-b', migrations.test_writer.BinaryEnum(b'value-b'))], \"\n            \"default=migrations.test_writer.BinaryEnum(b'value-b'))\"\n        )\n        field = models.IntegerField(default=IntEnum.A, choices=[(m.value, m) for m in IntEnum])\n        string = MigrationWriter.serialize(field)[0]\n        self.assertEqual(\n            string,\n            \"models.IntegerField(choices=[\"\n            \"(1, migrations.test_writer.IntEnum(1)), \"\n            \"(2, migrations.test_writer.IntEnum(2))], \"\n            \"default=migrations.test_writer.IntEnum(1))\"\n        )",
+      "note": "Existing test test_serialize_enums asserts the CURRENT (buggy) value-based output: TextEnum.A -> \"migrations.test_writer.TextEnum('a-value')\", BinaryEnum.A -> \"...BinaryEnum(b'a-value')\", IntEnum.B -> \"...IntEnum(2)\", and for CharField(default=TextEnum.B) the default is \"migrations.test_writer.TextEnum('value-b')\". This test encodes the behavior the issue asks to change, so a correct fix will have to update these expectations (likely to TextEnum['A'] / IntEnum['B'] style). Recorded as specification of current behavior AND as likely-buggy test.",
+      "round": 5
+    },
+    {
+      "id": "E6",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/migrations/test_writer.py",
+      "start_line": 163,
+      "end_line": 194,
+      "content": "class WriterTests(SimpleTestCase):\n    \"\"\"\n    Tests the migration writer (makes migration files from Migration instances)\n    \"\"\"\n\n    def safe_exec(self, string, value=None):\n        d = {}\n        try:\n            exec(string, globals(), d)\n        except Exception as e:\n            if value:\n                self.fail(\"Could not exec %r (from value %r): %s\" % (string.strip(), value, e))\n            else:\n                self.fail(\"Could not exec %r: %s\" % (string.strip(), e))\n        return d\n\n    def serialize_round_trip(self, value):\n        string, imports = MigrationWriter.serialize(value)\n        return self.safe_exec(\"%s\\ntest_value_result = %s\" % (\"\\n\".join(imports), string), value)['test_value_result']\n\n    def assertSerializedEqual(self, value):\n        self.assertEqual(self.serialize_round_trip(value), value)\n\n    def assertSerializedResultEqual(self, value, target):\n        self.assertEqual(MigrationWriter.serialize(value), target)\n\n    def assertSerializedFieldEqual(self, value):\n        new_value = self.serialize_round_trip(value)\n        self.assertEqual(value.__class__, new_value.__class__)\n        self.assertEqual(value.max_length, new_value.max_length)\n        self.assertEqual(value.null, new_value.null)\n        self.assertEqual(value.unique, new_value.unique)",
+      "note": "Test harness contract: serialize_round_trip() serializes a value, execs the imports + expression, and compares the result to the original; assertSerializedEqual/assertSerializedResultEqual/assertSerializedFieldEqual. Any fix must keep round-trip equality (the deserialized object must equal the original enum member) and keep field attributes (class, max_length, null, unique) intact.",
+      "round": 5
+    },
+    {
+      "id": "E7",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/migrations/test_writer.py",
+      "start_line": 309,
+      "end_line": 330,
+      "content": "    def test_serialize_choices(self):\n        class TextChoices(models.TextChoices):\n            A = 'A', 'A value'\n            B = 'B', 'B value'\n\n        class IntegerChoices(models.IntegerChoices):\n            A = 1, 'One'\n            B = 2, 'Two'\n\n        class DateChoices(datetime.date, models.Choices):\n            DATE_1 = 1969, 7, 20, 'First date'\n            DATE_2 = 1969, 11, 19, 'Second date'\n\n        self.assertSerializedResultEqual(TextChoices.A, (\"'A'\", set()))\n        self.assertSerializedResultEqual(IntegerChoices.A, ('1', set()))\n        self.assertSerializedResultEqual(\n            DateChoices.DATE_1,\n            ('datetime.date(1969, 7, 20)', {'import datetime'}),\n        )\n        field = models.CharField(default=TextChoices.B, choices=TextChoices.choices)\n        string = MigrationWriter.serialize(field)[0]\n        self.assertEqual(",
+      "note": "test_serialize_choices asserts models.TextChoices/IntegerChoices/date-based Choices members serialize to their raw values (\"'A'\", '1', 'datetime.date(1969, 7, 20)') and that CharField(default=TextChoices.B, choices=...) keeps that form. This is established behavior a fix must NOT change (Choices are handled by ChoicesSerializer, not EnumSerializer).",
+      "round": 5
+    },
+    {
+      "id": "E8",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C11",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/repro/reproduce.py"
+      },
+      "content": "Serialized field:\n    models.CharField(default=__main__.Status('Good'), max_length=128)\nImports: ['from django.db import models', 'import __main__']\nExpected to contain: Status['GOOD']\nSerialized default expression: __main__.Status('Good')\nEvaluating __main__.Status('Bien') with the translated value:\n    ValueError: 'Bien' is not a valid Status\nBUG: migration serializes the enum value instead of the enum name.\nBUG_REPRODUCED",
+      "note": "Running the real MigrationWriter.serialize on models.CharField(default=Status.GOOD) (Status values are gettext_lazy) produces `models.CharField(default=__main__.Status('Good'), max_length=128)` \u2014 the enum VALUE, not the name. Re-evaluating that expression with the value translated ('Bien') raises ValueError: 'Bien' is not a valid Status, exactly the issue's failure.",
+      "round": 7,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E9",
+      "kind": "code",
+      "role": "specification",
+      "file": "docs/topics/migrations.txt",
+      "start_line": 693,
+      "end_line": 710,
+      "content": "Django can serialize the following:\n\n- ``int``, ``float``, ``bool``, ``str``, ``bytes``, ``None``, ``NoneType``\n- ``list``, ``set``, ``tuple``, ``dict``, ``range``.\n- ``datetime.date``, ``datetime.time``, and ``datetime.datetime`` instances\n  (include those that are timezone-aware)\n- ``decimal.Decimal`` instances\n- ``enum.Enum`` instances\n- ``uuid.UUID`` instances\n- :func:`functools.partial` and :class:`functools.partialmethod` instances\n  which have serializable ``func``, ``args``, and ``keywords`` values.\n- ``LazyObject`` instances which wrap a serializable value.\n- Enumeration types (e.g. ``TextChoices`` or ``IntegerChoices``) instances.\n- Any Django field\n- Any function or method reference (e.g. ``datetime.datetime.today``) (must be in module's top-level scope)\n- Unbound methods used from within the class body\n- Any class reference (must be in module's top-level scope)\n- Anything with a custom ``deconstruct()`` method (:ref:`see below <custom-deconstruct-method>`)",
+      "note": "Documentation states Django can serialize `enum.Enum` instances (line 700) and enumeration types like TextChoices/IntegerChoices (line 705), and that a serializer's serialize() must return \"a string of how the value should appear in migrations and a set of any imports\" (lines 741-743). So enum members must remain serializable; the fix changes the emitted form, not the support.",
+      "round": 11
+    },
+    {
+      "id": "E10",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/migrations/writer.py",
+      "start_line": 269,
+      "end_line": 271,
+      "content": "    @classmethod\n    def serialize(cls, value):\n        return serializer_factory(value).serialize()",
+      "note": "MigrationWriter.serialize is the public entry point (classmethod) that delegates to serializer_factory(value).serialize(); it is what the repro and tests call, and what OperationWriter._write uses for every field/operation argument. Confirms the failing path: MigrationWriter.serialize -> serializer_factory -> ModelFieldSerializer -> DeconstructableSerializer.serialize_deconstructed -> serializer_factory(default) -> EnumSerializer.serialize.",
+      "round": 11
+    },
+    {
+      "id": "E11",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C22",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/probe_enum_serializer.py"
+      },
+      "content": "TextEnum.A                   -> __main__.TextEnum('a-value')                            imports=['import __main__']\nBinaryEnum.A                 -> __main__.BinaryEnum(b'a-value')                         imports=['import __main__']\nIntEnum.B                    -> __main__.IntEnum(2)                                     imports=['import __main__']\nStatus.GOOD (lazy value)     -> __main__.Status('Good')                                 imports=['import __main__']\nAliasEnum.B (alias)          -> __main__.AliasEnum(1)                                   imports=['import __main__']\nPerm.R                       -> __main__.Perm(1)                                        imports=['import __main__']\nPerm.R|Perm.W                -> __main__.Perm(3)                                        imports=['import __main__']\nTextChoices.A                -> 'A'                                                     imports=[]\nCharField(default=Status.GOOD) -> models.CharField(default=__main__.Status('Good'), max_length=128) imports=['from django.db import models', 'import __main__']",
+      "note": "Real MigrationWriter.serialize on many enum kinds: every plain enum.Enum/IntEnum/Flag member is emitted by VALUE (`Enum('a-value')`, `IntEnum(2)`, `Perm(3)`), while models.TextChoices.A is emitted as its raw value `'A'` (ChoicesSerializer). Confirms the bug is specific to EnumSerializer and that Choices behavior differs.",
+      "round": 15,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E12",
+      "kind": "tool_result",
+      "role": "specification",
+      "result_id": "C22",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/probe_enum_serializer.py"
+      },
+      "content": "--- name-based expression Enum[\"NAME\"] (what the issue asks for) ---\nTextEnum.A       TextEnum['A']        -> <TextEnum.A: 'a-value'>  equal=True\nBinaryEnum.A     BinaryEnum['A']      -> <BinaryEnum.A: b'a-value'>  equal=True\nIntEnum.B        IntEnum['B']         -> <IntEnum.B: 2>  equal=True\nStatus.GOOD      Status['GOOD']       -> <Status.GOOD: 'Good'>  equal=True\nAliasEnum.B      AliasEnum['B']       -> <AliasEnum.A: 1>  equal=True\nPerm.R           Perm['R']            -> <Perm.R: 1>  equal=True\nPerm.R|Perm.W    Perm['R|W']          RAISED KeyError: 'R|W'",
+      "note": "Name-based expressions `Enum['NAME']` round-trip to the same member for plain enums, IntEnum, aliases and single Flag members \u2014 so a name-based fix preserves round-trip equality. Caveat: a composite Flag member has no single name (`Perm['R|W']` raises KeyError), so a name-only fix must handle composite Flag values (e.g. fall back to value-based form).",
+      "round": 15,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E13",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C24",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/probe_enum_names.py"
+      },
+      "content": "--- .name / .value of members ---\nStatus.GOOD    name='GOOD' value='Good'\nAliasEnum.B    name='A' value=1\nPerm.R         name='R' value=1\nPerm.R|Perm.W  name=None value=3\n\n--- what a name-based serializer would emit, and whether it round-trips ---\nStatus.GOOD    Status['GOOD']         -> <Status.GOOD: 'Good'> equal=True\nAliasEnum.B    AliasEnum['A']         -> <AliasEnum.A: 1> equal=True\nPerm.R         Perm['R']              -> <Perm.R: 1> equal=True\nPerm.R|Perm.W  Perm[None]             RAISED KeyError: None\n\n--- issue scenario with the REAL emitted expression ---\nserialized field: models.CharField(default=__main__.Status('Good'), max_length=128)\ndefault expression: __main__.Status('Good')\n  eval __main__.Status('Good')  -> <Status.GOOD: 'Good'>\n  eval __main__.Status('Bien')  -> ValueError: 'Bien' is not a valid Status\n  eval Status['GOOD']      -> <Status.GOOD: 'Good'>",
+      "note": "Diagnostic core: the real serialized default `__main__.Status('Good')` evaluates fine with the untranslated value but raises ValueError: 'Bien' is not a valid Status once the value is translated, while `Status['GOOD']` always works. Also shows member.name is None for composite Flag members (Perm.R|Perm.W), so a naive `Enum[member.name]` would emit `Perm[None]` and break \u2014 a fix must guard that case.",
+      "round": 15,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E14",
+      "kind": "tool_result",
+      "role": "specification",
+      "result_id": "C35",
+      "tool": "run_python",
+      "tool_args": {
+        "args": [
+          "migrations.test_writer.WriterTests.test_serialize_enums",
+          "migrations.test_writer.WriterTests.test_serialize_choices",
+          "--verbosity",
+          "2"
+        ],
+        "script": "tests/runtests.py"
+      },
+      "content": "test_serialize_enums (migrations.test_writer.WriterTests) ... ok\ntest_serialize_choices (migrations.test_writer.WriterTests) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.002s\n\nOK",
+      "note": "The repository's own test suite passes on the unpatched base commit: test_serialize_enums and test_serialize_choices both OK. So the existing tests assert the current value-based enum output and do NOT catch the bug (they use plain str/bytes/int enum values, never a gettext_lazy value). A correct fix must update test_serialize_enums' expectations while keeping test_serialize_choices green.",
+      "round": 22,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E15",
+      "kind": "code",
+      "role": "specification",
+      "file": "docs/releases/1.10.txt",
+      "start_line": 362,
+      "end_line": 365,
+      "content": "Migrations\n~~~~~~~~~~\n\n* Added support for serialization of ``enum.Enum`` objects.",
+      "note": "Release note: \"Added support for serialization of enum.Enum objects.\" \u2014 enum.Enum serialization is a documented, supported feature since 1.10; a fix must keep enum members serializable (only change the emitted form from value to name).",
+      "round": 22
+    },
+    {
+      "id": "E16",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/migrations/serializer.py",
+      "start_line": 76,
+      "end_line": 89,
+      "content": "class DeconstructableSerializer(BaseSerializer):\n    @staticmethod\n    def serialize_deconstructed(path, args, kwargs):\n        name, imports = DeconstructableSerializer._serialize_path(path)\n        strings = []\n        for arg in args:\n            arg_string, arg_imports = serializer_factory(arg).serialize()\n            strings.append(arg_string)\n            imports.update(arg_imports)\n        for kw, arg in sorted(kwargs.items()):\n            arg_string, arg_imports = serializer_factory(arg).serialize()\n            imports.update(arg_imports)\n            strings.append(\"%s=%s\" % (kw, arg_string))\n        return \"%s(%s)\" % (name, \", \".join(strings)), imports",
+      "note": "DeconstructableSerializer.serialize_deconstructed is the path a field default takes: it calls serializer_factory(arg) for each kwarg (e.g. default=Status.GOOD) and splices the returned string into `path(kw=...)`. This is where the enum expression ends up inside `models.CharField(default=...)` in the generated migration.",
+      "round": 22
+    },
+    {
+      "id": "E17",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C36",
+      "tool": "trace_execution",
+      "tool_args": {
+        "mode": "function",
+        "script": "/tmp/repro/reproduce.py",
+        "files": [
+          "django/db/migrations/serializer.py",
+          "django/db/migrations/writer.py"
+        ],
+        "max_events": 200
+      },
+      "content": "  django/db/migrations/writer.py::MigrationWriter.serialize x1\n  django/db/migrations/serializer.py::serializer_factory x4\n  django/db/migrations/serializer.py::BaseSerializer.__init__ x4\n  django/db/migrations/serializer.py::ModelFieldSerializer.serialize x1\n  django/db/migrations/serializer.py::serialize_deconstructed x1\n  django/db/migrations/serializer.py::_serialize_path x1\n  django/db/migrations/serializer.py::EnumSerializer.serialize x1\n  django/db/migrations/serializer.py::BaseSimpleSerializer.serialize x2",
+      "note": "Runtime call graph of the failing path (real code): MigrationWriter.serialize -> serializer_factory -> ModelFieldSerializer.serialize -> serialize_deconstructed -> serializer_factory(default=Status.GOOD) -> EnumSerializer.serialize -> serializer_factory(<__proxy__ lazy value>) -> BaseSimpleSerializer.serialize. Confirms EnumSerializer.serialize:123 is the exact line that materializes the lazy enum value into a plain string.",
+      "round": 23,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E18",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C36",
+      "tool": "trace_execution",
+      "tool_args": {
+        "mode": "function",
+        "script": "/tmp/repro/reproduce.py",
+        "files": [
+          "django/db/migrations/serializer.py",
+          "django/db/migrations/writer.py"
+        ],
+        "max_events": 200
+      },
+      "content": "        call django/db/migrations/serializer.py::EnumSerializer.serialize (self=<EnumSerializer at 0x2b1fb5b9c400>) <- django/db/migrations/serializer.py::serialize_deconstructed:86\n          call django/db/migrations/serializer.py::serializer_factory (value=<__proxy__ at 0x2b1fb7788cc0>) <- django/db/migrations/serializer.py::EnumSerializer.serialize:123\n            call django/db/migrations/serializer.py::BaseSerializer.__init__ (self=<BaseSimpleSerializer at 0x2b1fb77bfe10>, value='Good') <- django/db/migrations/serializer.py::serializer_factory:334\n          call django/db/migrations/serializer.py::BaseSimpleSerializer.serialize (self=<BaseSimpleSerializer at 0x2b1fb77bfe10>) <- django/db/migrations/serializer.py::EnumSerializer.serialize:123",
+      "note": "The lazy gettext value (<__proxy__>) is passed to serializer_factory at EnumSerializer.serialize:123, where serializer_factory unwraps the Promise to the plain str 'Good' and BaseSimpleSerializer emits repr('Good'). This is precisely why the enum VALUE (not name) is baked into the migration.",
+      "round": 23,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E19",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/migrations/test_writer.py",
+      "start_line": 236,
+      "end_line": 241,
+      "content": "    def test_serialize_collections(self):\n        self.assertSerializedEqual({1: 2})\n        self.assertSerializedEqual([\"a\", 2, True, None])\n        self.assertSerializedEqual({2, 3, \"eighty\"})\n        self.assertSerializedEqual({\"lalalala\": [\"yeah\", \"no\", \"maybe\"]})\n        self.assertSerializedEqual(_('Hello'))",
+      "note": "test_serialize_collections asserts a bare gettext_lazy string `_('Hello')` round-trips (serializer_factory unwraps Promise to str). This is the established behavior for lazy strings on their own; the bug is that this same unwrapping is applied to an enum member's VALUE inside EnumSerializer, losing the member identity.",
+      "round": 25
+    },
+    {
+      "id": "E20",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/migrations/test_writer.py",
+      "start_line": 330,
+      "end_line": 349,
+      "content": "        self.assertEqual(\n            string,\n            \"models.CharField(choices=[('A', 'A value'), ('B', 'B value')], \"\n            \"default='B')\",\n        )\n        field = models.IntegerField(default=IntegerChoices.B, choices=IntegerChoices.choices)\n        string = MigrationWriter.serialize(field)[0]\n        self.assertEqual(\n            string,\n            \"models.IntegerField(choices=[(1, 'One'), (2, 'Two')], default=2)\",\n        )\n        field = models.DateField(default=DateChoices.DATE_2, choices=DateChoices.choices)\n        string = MigrationWriter.serialize(field)[0]\n        self.assertEqual(\n            string,\n            \"models.DateField(choices=[\"\n            \"(datetime.date(1969, 7, 20), 'First date'), \"\n            \"(datetime.date(1969, 11, 19), 'Second date')], \"\n            \"default=datetime.date(1969, 11, 19))\"\n        )",
+      "note": "Continuation of test_serialize_choices: asserts CharField(default=TextChoices.B, choices=TextChoices.choices) serializes with the raw value 'B' as default and the choices list of raw values. Established behavior for models.Choices that a fix must keep unchanged (ChoicesSerializer path, not EnumSerializer).",
+      "round": 25
+    },
+    {
+      "id": "E21",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/models/enums.py",
+      "start_line": 42,
+      "end_line": 45,
+      "content": "    @property\n    def names(cls):\n        empty = ['__empty__'] if hasattr(cls, '__empty__') else []\n        return empty + [member.name for member in cls]",
+      "note": "ChoicesMeta.names returns [member.name for member in cls] \u2014 Django's own Choices API exposes member names, showing that name-based identity is the established notion for enum members; relevant context for what a name-based enum serialization would rely on.",
+      "round": 25
+    }
+  ]
+}

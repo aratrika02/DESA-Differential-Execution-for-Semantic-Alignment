@@ -1,0 +1,111 @@
+{
+  "instance_id": "django__django-16139",
+  "status": "reproduced",
+  "agent_status": "reproduced",
+  "ended_by": "finish",
+  "script": "\"\"\"Reproduce: UserAdmin accessed via to_field -> password change link is broken (404).\"\"\"\nimport os\nimport re\nimport sys\nimport tempfile\nfrom urllib.parse import urljoin\n\n# --- Build a throw-away app (outside the repository) with a FK to User using to_field ---\ntmpdir = tempfile.mkdtemp(prefix=\"repro_to_field_\")\napp_dir = os.path.join(tmpdir, \"repro_app\")\nos.makedirs(app_dir)\nwith open(os.path.join(app_dir, \"__init__.py\"), \"w\"):\n    pass\nwith open(os.path.join(app_dir, \"models.py\"), \"w\") as f:\n    f.write(\n        \"from django.conf import settings\\n\"\n        \"from django.db import models\\n\"\n        \"\\n\"\n        \"\\n\"\n        \"class Profile(models.Model):\\n\"\n        \"    user = models.ForeignKey(\\n\"\n        \"        settings.AUTH_USER_MODEL, models.CASCADE, to_field='username'\\n\"\n        \"    )\\n\"\n    )\nwith open(os.path.join(app_dir, \"admin.py\"), \"w\") as f:\n    f.write(\n        \"from django.contrib import admin\\n\"\n        \"from .models import Profile\\n\"\n        \"\\n\"\n        \"\\n\"\n        \"@admin.register(Profile)\\n\"\n        \"class ProfileAdmin(admin.ModelAdmin):\\n\"\n        \"    pass\\n\"\n    )\nwith open(os.path.join(tmpdir, \"repro_urls.py\"), \"w\") as f:\n    f.write(\n        \"from django.contrib import admin\\n\"\n        \"from django.urls import path\\n\"\n        \"\\n\"\n        \"urlpatterns = [path('admin/', admin.site.urls)]\\n\"\n    )\nsys.path.insert(0, tmpdir)\n\nimport django\nfrom django.conf import settings\n\nsettings.configure(\n    DEBUG=True,\n    ALLOWED_HOSTS=[\"*\"],\n    SECRET_KEY=\"repro-secret-key\",\n    DATABASES={\n        \"default\": {\"ENGINE\": \"django.db.backends.sqlite3\", \"NAME\": \":memory:\"}\n    },\n    INSTALLED_APPS=[\n        \"django.contrib.admin\",\n        \"django.contrib.auth\",\n        \"django.contrib.contenttypes\",\n        \"django.contrib.sessions\",\n        \"django.contrib.messages\",\n        \"repro_app\",\n    ],\n    ROOT_URLCONF=\"repro_urls\",\n    MIDDLEWARE=[\n        \"django.contrib.sessions.middleware.SessionMiddleware\",\n        \"django.contrib.auth.middleware.AuthenticationMiddleware\",\n        \"django.contrib.messages.middleware.MessageMiddleware\",\n    ],\n    TEMPLATES=[\n        {\n            \"BACKEND\": \"django.template.backends.django.DjangoTemplates\",\n            \"APP_DIRS\": True,\n            \"OPTIONS\": {\n                \"context_processors\": [\n                    \"django.template.context_processors.request\",\n                    \"django.contrib.auth.context_processors.auth\",\n                    \"django.contrib.messages.context_processors.messages\",\n                ],\n            },\n        }\n    ],\n    PASSWORD_HASHERS=[\"django.contrib.auth.hashers.MD5PasswordHasher\"],\n    DEFAULT_AUTO_FIELD=\"django.db.models.AutoField\",\n    USE_TZ=True,\n)\ndjango.setup()\n\nfrom django.contrib.auth import get_user_model\nfrom django.db import connection\nfrom django.test import Client\nfrom django.test.utils import setup_test_environment\nfrom django.urls import reverse\n\nsetup_test_environment()\nconnection.creation.create_test_db(verbosity=0, autoclobber=True)\n\nUser = get_user_model()\nadmin_user = User.objects.create_superuser(\n    username=\"admin\", email=\"admin@example.com\", password=\"password\"\n)\ntarget = User.objects.create_user(\n    username=\"targetuser\", email=\"target@example.com\", password=\"password\"\n)\n\nclient = Client()\nclient.force_login(admin_user)\n\n# The UserAdmin change view reached through a to_field reference (as the\n# referencing model's admin links to it).\nchange_url = reverse(\"admin:auth_user_change\", args=(target.username,))\nchange_url += \"?_to_field=username\"\n\nresponse = client.get(change_url)\nprint(\"GET %s -> %s\" % (change_url, response.status_code))\ncontent = response.content.decode()\nmatch = re.search(\n    r'you can change the password using <a href=\"([^\"]*)\">this form</a>', content\n)\nif match is None:\n    print(\"Could not find the password help text link in the change form.\")\n    print(content[:2000])\n    print(\"BUG_NOT_REPRODUCED\")\n    sys.exit(0)\n\nrel_link = match.group(1)\npassword_url = urljoin(change_url, rel_link)\nprint(\"password help_text link (relative): %r\" % rel_link)\nprint(\"resolved password change URL: %s\" % password_url)\n\npassword_response = client.get(password_url)\nprint(\"GET %s -> %s\" % (password_url, password_response.status_code))\n\nif password_response.status_code == 404:\n    print(\"BUG_REPRODUCED\")\nelse:\n    print(\"BUG_NOT_REPRODUCED\")\n",
+  "script_path": "/tmp/sdsl_work/repro_to_field_password_link.py",
+  "summary": "The script configures Django with an in-memory SQLite DB and a throw-away app (created in a temp dir, outside the repository) whose Profile model has a ForeignKey to the user model with to_field='username'. It creates a superuser and a target user, logs in, and GETs the UserAdmin change view the way a to_field reference links to it: /admin/auth/user/targetuser/change/?_to_field=username (200). It then extracts the password help_text link from the rendered form, which is the hardcoded relative '../password/' from UserChangeForm.__init__ (django/contrib/auth/forms.py:166), resolves it against the change URL to /admin/auth/user/targetuser/password/, and requests it. Because the change URL was reached via to_field, the relative link resolves to a URL that does not match the '<id>/password/' route, so the request returns 404 (\"Not Found: /admin/auth/user/targetuser/password/\"), reproducing the reported broken link.",
+  "observed": "GET /admin/auth/user/targetuser/change/?_to_field=username -> 200\npassword help_text link (relative): '../password/'\nresolved password change URL: /admin/auth/user/targetuser/password/\nGET /admin/auth/user/targetuser/password/ -> 404\nBUG_REPRODUCED\n(stderr: Not Found: /admin/auth/user/targetuser/password/)",
+  "checks": [
+    {
+      "script": "/tmp/sdsl_work/repro_to_field_password_link.py",
+      "copied_to": "/tmp/repro/reproduce.py",
+      "script_text": "\"\"\"Reproduce: UserAdmin accessed via to_field -> password change link is broken (404).\"\"\"\nimport os\nimport re\nimport sys\nimport tempfile\nfrom urllib.parse import urljoin\n\n# --- Build a throw-away app (outside the repository) with a FK to User using to_field ---\ntmpdir = tempfile.mkdtemp(prefix=\"repro_to_field_\")\napp_dir = os.path.join(tmpdir, \"repro_app\")\nos.makedirs(app_dir)\nwith open(os.path.join(app_dir, \"__init__.py\"), \"w\"):\n    pass\nwith open(os.path.join(app_dir, \"models.py\"), \"w\") as f:\n    f.write(\n        \"from django.conf import settings\\n\"\n        \"from django.db import models\\n\"\n        \"\\n\"\n        \"\\n\"\n        \"class Profile(models.Model):\\n\"\n        \"    user = models.ForeignKey(\\n\"\n        \"        settings.AUTH_USER_MODEL, models.CASCADE, to_field='username'\\n\"\n        \"    )\\n\"\n    )\nwith open(os.path.join(app_dir, \"admin.py\"), \"w\") as f:\n    f.write(\n        \"from django.contrib import admin\\n\"\n        \"from .models import Profile\\n\"\n        \"\\n\"\n        \"\\n\"\n        \"@admin.register(Profile)\\n\"\n        \"class ProfileAdmin(admin.ModelAdmin):\\n\"\n        \"    pass\\n\"\n    )\nwith open(os.path.join(tmpdir, \"repro_urls.py\"), \"w\") as f:\n    f.write(\n        \"from django.contrib import admin\\n\"\n        \"from django.urls import path\\n\"\n        \"\\n\"\n        \"urlpatterns = [path('admin/', admin.site.urls)]\\n\"\n    )\nsys.path.insert(0, tmpdir)\n\nimport django\nfrom django.conf import settings\n\nsettings.configure(\n    DEBUG=True,\n    ALLOWED_HOSTS=[\"*\"],\n    SECRET_KEY=\"repro-secret-key\",\n    DATABASES={\n        \"default\": {\"ENGINE\": \"django.db.backends.sqlite3\", \"NAME\": \":memory:\"}\n    },\n    INSTALLED_APPS=[\n        \"django.contrib.admin\",\n        \"django.contrib.auth\",\n        \"django.contrib.contenttypes\",\n        \"django.contrib.sessions\",\n        \"django.contrib.messages\",\n        \"repro_app\",\n    ],\n    ROOT_URLCONF=\"repro_urls\",\n    MIDDLEWARE=[\n        \"django.contrib.sessions.middleware.SessionMiddleware\",\n        \"django.contrib.auth.middleware.AuthenticationMiddleware\",\n        \"django.contrib.messages.middleware.MessageMiddleware\",\n    ],\n    TEMPLATES=[\n        {\n            \"BACKEND\": \"django.template.backends.django.DjangoTemplates\",\n            \"APP_DIRS\": True,\n            \"OPTIONS\": {\n                \"context_processors\": [\n                    \"django.template.context_processors.request\",\n                    \"django.contrib.auth.context_processors.auth\",\n                    \"django.contrib.messages.context_processors.messages\",\n                ],\n            },\n        }\n    ],\n    PASSWORD_HASHERS=[\"django.contrib.auth.hashers.MD5PasswordHasher\"],\n    DEFAULT_AUTO_FIELD=\"django.db.models.AutoField\",\n    USE_TZ=True,\n)\ndjango.setup()\n\nfrom django.contrib.auth import get_user_model\nfrom django.db import connection\nfrom django.test import Client\nfrom django.test.utils import setup_test_environment\nfrom django.urls import reverse\n\nsetup_test_environment()\nconnection.creation.create_test_db(verbosity=0, autoclobber=True)\n\nUser = get_user_model()\nadmin_user = User.objects.create_superuser(\n    username=\"admin\", email=\"admin@example.com\", password=\"password\"\n)\ntarget = User.objects.create_user(\n    username=\"targetuser\", email=\"target@example.com\", password=\"password\"\n)\n\nclient = Client()\nclient.force_login(admin_user)\n\n# The UserAdmin change view reached through a to_field reference (as the\n# referencing model's admin links to it).\nchange_url = reverse(\"admin:auth_user_change\", args=(target.username,))\nchange_url += \"?_to_field=username\"\n\nresponse = client.get(change_url)\nprint(\"GET %s -> %s\" % (change_url, response.status_code))\ncontent = response.content.decode()\nmatch = re.search(\n    r'you can change the password using <a href=\"([^\"]*)\">this form</a>', content\n)\nif match is None:\n    print(\"Could not find the password help text link in the change form.\")\n    print(content[:2000])\n    print(\"BUG_NOT_REPRODUCED\")\n    sys.exit(0)\n\nrel_link = match.group(1)\npassword_url = urljoin(change_url, rel_link)\nprint(\"password help_text link (relative): %r\" % rel_link)\nprint(\"resolved password change URL: %s\" % password_url)\n\npassword_response = client.get(password_url)\nprint(\"GET %s -> %s\" % (password_url, password_response.status_code))\n\nif password_response.status_code == 404:\n    print(\"BUG_REPRODUCED\")\nelse:\n    print(\"BUG_NOT_REPRODUCED\")\n",
+      "runs": [
+        {
+          "exit_code": 0,
+          "timed_out": false,
+          "marker": "BUG_REPRODUCED",
+          "last_line": "BUG_REPRODUCED",
+          "markers_elsewhere": 0,
+          "stdout_tail": "GET /admin/auth/user/targetuser/change/?_to_field=username -> 200\npassword help_text link (relative): '../password/'\nresolved password change URL: /admin/auth/user/targetuser/password/\nGET /admin/auth/user/targetuser/password/ -> 404\nBUG_REPRODUCED\n",
+          "stderr_tail": "Not Found: /admin/auth/user/targetuser/password/\n",
+          "seconds": 1.1
+        },
+        {
+          "exit_code": 0,
+          "timed_out": false,
+          "marker": "BUG_REPRODUCED",
+          "last_line": "BUG_REPRODUCED",
+          "markers_elsewhere": 0,
+          "stdout_tail": "GET /admin/auth/user/targetuser/change/?_to_field=username -> 200\npassword help_text link (relative): '../password/'\nresolved password change URL: /admin/auth/user/targetuser/password/\nGET /admin/auth/user/targetuser/password/ -> 404\nBUG_REPRODUCED\n",
+          "stderr_tail": "Not Found: /admin/auth/user/targetuser/password/\n",
+          "seconds": 1.0
+        },
+        {
+          "exit_code": 0,
+          "timed_out": false,
+          "marker": "BUG_REPRODUCED",
+          "last_line": "BUG_REPRODUCED",
+          "markers_elsewhere": 0,
+          "stdout_tail": "GET /admin/auth/user/targetuser/change/?_to_field=username -> 200\npassword help_text link (relative): '../password/'\nresolved password change URL: /admin/auth/user/targetuser/password/\nGET /admin/auth/user/targetuser/password/ -> 404\nBUG_REPRODUCED\n",
+          "stderr_tail": "Not Found: /admin/auth/user/targetuser/password/\n",
+          "seconds": 1.1
+        }
+      ],
+      "passed": true,
+      "consistent": true,
+      "repo_changes_undone": [],
+      "attempt": 1,
+      "agent_status": "reproduced"
+    }
+  ],
+  "retries_used": 0,
+  "turns_used": 13,
+  "max_turns": 25,
+  "seconds": 193.7,
+  "time_limit_seconds": 600,
+  "repo_changes_undone_at_end": [],
+  "llm_errors": [
+    "'deepseek/deepseek-v4.1-flash-1017': finish_reason='length', no usable answer; saved to failed/"
+  ],
+  "llm_totals": {
+    "calls": 15,
+    "cached_calls": 0,
+    "prompt_tokens": 235149,
+    "completion_tokens": 59925,
+    "reasoning_tokens": 59105,
+    "cost_usd": 0.010945334,
+    "failures": 1,
+    "retries": 0,
+    "seconds_waiting": 0.0,
+    "provider_mismatches": 0,
+    "loops_aborted": 0,
+    "loop_seconds": 0.0,
+    "served_providers": {
+      "Morph": 2,
+      "Relace": 12,
+      "Wafer": 1
+    },
+    "by_role": {
+      "reproducer": {
+        "calls": 15,
+        "cached_calls": 0,
+        "prompt_tokens": 235149,
+        "completion_tokens": 59925,
+        "cost_usd": 0.010945334
+      }
+    }
+  },
+  "prompt_version": "reproduce-v2",
+  "prompt_sha256": "044be6d5afe32d73eaa5a7bb57b4cd0eb484cef9b0ab82cf09b7762417599c57",
+  "model": {
+    "model": "deepseek/deepseek-v4.1-flash-1017",
+    "reasoning": "high",
+    "max_tokens": 32000,
+    "temperature": 0,
+    "seed": null,
+    "provider": null,
+    "timeout_seconds": 300
+  },
+  "setup": {
+    "sandbox_start_seconds": 1.2,
+    "git_problems": [],
+    "index_build": "indexed 7347 classes, 26238 functions; 1 files not parsed",
+    "repo_status_after": []
+  },
+  "attempt": 1,
+  "previous_run": null,
+  "finished_at": "2026-12-12 12:19:49"
+}

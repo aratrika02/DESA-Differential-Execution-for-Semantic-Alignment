@@ -1,0 +1,187 @@
+{
+  "instance_id": "django__django-11477",
+  "evidence": [
+    {
+      "id": "E1",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/urls/base.py",
+      "start_line": 160,
+      "end_line": 180,
+      "content": "def translate_url(url, lang_code):\n    \"\"\"\n    Given a URL (absolute or relative), try to get its translated version in\n    the `lang_code` language (either by i18n_patterns or by translated regex).\n    Return the original URL if no translated version is found.\n    \"\"\"\n    parsed = urlsplit(url)\n    try:\n        match = resolve(parsed.path)\n    except Resolver404:\n        pass\n    else:\n        to_be_reversed = \"%s:%s\" % (match.namespace, match.url_name) if match.namespace else match.url_name\n        with override(lang_code):\n            try:\n                url = reverse(to_be_reversed, args=match.args, kwargs=match.kwargs)\n            except NoReverseMatch:\n                pass\n            else:\n                url = urlunsplit((parsed.scheme, parsed.netloc, url, parsed.query, parsed.fragment))\n    return url",
+      "note": "translate_url() resolves the path, then passes match.args and match.kwargs verbatim to reverse() (line 175). Nothing filters out kwargs whose value is None, so an absent optional named group (which resolve() reports as None) is re-rendered as the literal string 'None'.",
+      "round": 5
+    },
+    {
+      "id": "E2",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/urls/resolvers.py",
+      "start_line": 150,
+      "end_line": 159,
+      "content": "    def match(self, path):\n        match = self.regex.search(path)\n        if match:\n            # If there are any named groups, use those as kwargs, ignoring\n            # non-named groups. Otherwise, pass all non-named arguments as\n            # positional arguments.\n            kwargs = match.groupdict()\n            args = () if kwargs else match.groups()\n            return path[match.end():], args, kwargs\n        return None",
+      "note": "RegexPattern.match() uses match.groupdict() as kwargs, so an optional named group that did not participate in the match appears as key -> None. This is the origin of the {'foo': None} kwargs that translate_url() forwards to reverse().",
+      "round": 5
+    },
+    {
+      "id": "E3",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/urls/resolvers.py",
+      "start_line": 604,
+      "end_line": 642,
+      "content": "    def _reverse_with_prefix(self, lookup_view, _prefix, *args, **kwargs):\n        if args and kwargs:\n            raise ValueError(\"Don't mix *args and **kwargs in call to reverse()!\")\n\n        if not self._populated:\n            self._populate()\n\n        possibilities = self.reverse_dict.getlist(lookup_view)\n\n        for possibility, pattern, defaults, converters in possibilities:\n            for result, params in possibility:\n                if args:\n                    if len(args) != len(params):\n                        continue\n                    candidate_subs = dict(zip(params, args))\n                else:\n                    if set(kwargs).symmetric_difference(params).difference(defaults):\n                        continue\n                    if any(kwargs.get(k, v) != v for k, v in defaults.items()):\n                        continue\n                    candidate_subs = kwargs\n                # Convert the candidate subs to text using Converter.to_url().\n                text_candidate_subs = {}\n                for k, v in candidate_subs.items():\n                    if k in converters:\n                        text_candidate_subs[k] = converters[k].to_url(v)\n                    else:\n                        text_candidate_subs[k] = str(v)\n                # WSGI provides decoded URLs, without %xx escapes, and the URL\n                # resolver operates on such URLs. First substitute arguments\n                # without quoting to build a decoded URL and look for a match.\n                # Then, if we have a match, redo the substitution with quoted\n                # arguments in order to return a properly encoded URL.\n                candidate_pat = _prefix.replace('%', '%%') + result\n                if re.search('^%s%s' % (re.escape(_prefix), pattern), candidate_pat % text_candidate_subs):\n                    # safe characters from `pchar` definition of RFC 3986\n                    url = quote(candidate_pat % text_candidate_subs, safe=RFC3986_SUBDELIMS + '/~:@')\n                    # Don't allow construction of scheme relative urls.\n                    return escape_leading_slashes(url)",
+      "note": "URLResolver._reverse_with_prefix(): for kwargs it only checks set(kwargs).symmetric_difference(params).difference(defaults) and the defaults check; a kwarg explicitly present with value None is accepted as a candidate substitution and then stringified (line 631 str(v) / converter.to_url(v)), producing 'None' in the URL. Note the defaults check at line 622 compares kwargs.get(k, v) != v, which is False for None only if the default is None.",
+      "round": 5
+    },
+    {
+      "id": "E4",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/i18n/patterns/tests.py",
+      "start_line": 152,
+      "end_line": 164,
+      "content": "    def test_translate_url_utility(self):\n        with translation.override('en'):\n            self.assertEqual(translate_url('/en/nonexistent/', 'nl'), '/en/nonexistent/')\n            self.assertEqual(translate_url('/en/users/', 'nl'), '/nl/gebruikers/')\n            # Namespaced URL\n            self.assertEqual(translate_url('/en/account/register/', 'nl'), '/nl/profiel/registreren/')\n            # path() URL pattern\n            self.assertEqual(translate_url('/en/account/register-as-path/', 'nl'), '/nl/profiel/registreren-als-pad/')\n            self.assertEqual(translation.get_language(), 'en')\n\n        with translation.override('nl'):\n            self.assertEqual(translate_url('/nl/gebruikers/', 'en'), '/en/users/')\n            self.assertEqual(translation.get_language(), 'nl')",
+      "note": "Existing test_translate_url_utility: the established contract of translate_url() \u2014 untranslatable URL is returned unchanged, translatable ones are translated (including namespaced and path() patterns), and the active language is restored afterwards. A fix must keep all of these passing; the test does not cover optional named groups.",
+      "round": 5
+    },
+    {
+      "id": "E5",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C11",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/repro/reproduce.py"
+      },
+      "content": "resolve(\"/en/optional/\").kwargs -> {'foo': None}\ntranslate_url('/en/optional/', 'nl') -> '/nl/optional/None'\nexpected                          -> '/nl/optional/'\ntranslate_url('/en/optional/bar/', 'nl') -> '/nl/optional/bar'\nBUG_REPRODUCED",
+      "note": "Running the real django.urls.resolve()/translate_url() on an i18n_patterns URL with an optional named group: the absent group yields kwargs {'foo': None} and translate_url() renders '/nl/optional/None' instead of '/nl/optional/'; when the group is present the translation is correct.",
+      "round": 5,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E6",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/urls/resolvers.py",
+      "start_line": 344,
+      "end_line": 350,
+      "content": "    def resolve(self, path):\n        match = self.pattern.match(path)\n        if match:\n            new_path, args, kwargs = match\n            # Pass any extra_kwargs as **kwargs.\n            kwargs.update(self.default_args)\n            return ResolverMatch(self.callback, args, kwargs, self.pattern.name, route=str(self.pattern))",
+      "note": "URLPattern.resolve() returns ResolverMatch with the kwargs straight from pattern.match(), so the None value for an absent optional group is carried into ResolverMatch.kwargs, which translate_url() then reuses for reverse().",
+      "round": 11
+    },
+    {
+      "id": "E7",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/views/i18n.py",
+      "start_line": 42,
+      "end_line": 48,
+      "content": "    if request.method == 'POST':\n        lang_code = request.POST.get(LANGUAGE_QUERY_PARAMETER)\n        if lang_code and check_for_language(lang_code):\n            if next:\n                next_trans = translate_url(next, lang_code)\n                if next_trans != next:\n                    response = HttpResponseRedirect(next_trans)",
+      "note": "Real caller of translate_url(): set_language() redirects to the translated 'next' URL when it differs from the original. A wrong '/nl/optional/None' URL would be sent to the user as a redirect target, so the fix must keep this redirect behavior (and the next_trans != next comparison) intact.",
+      "round": 11
+    },
+    {
+      "id": "E8",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C22",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/probe.py"
+      },
+      "content": "reverse_dict[\"optional\"] possibilities:\n   possibility= [('en/optional/', []), ('en/optional/%(foo)s', ['foo'])] pattern= en/optional/(?P<foo>\\w+)?/?$ defaults= {} converters= {}\nreverse('optional', kwargs={}) -> '/en/optional/'\nreverse('optional', kwargs={'foo': None}) -> '/en/optional/None'\nreverse('optional', kwargs={'foo': 'bar'}) -> '/en/optional/bar'\nresolve('/en/optional/').kwargs -> {'foo': None}\nresolve('/en/optional/').args -> ()\nresolve('/en/two//').kwargs -> {'a': None, 'b': None}\ntranslate_url('/en/two//', 'nl') -> '/nl/two/None/None'\ntranslate_url('/en/two/x/', 'nl') -> '/nl/two/x/None'",
+      "note": "Real django.urls.reverse()/resolve()/translate_url() on i18n_patterns with optional named groups. reverse() itself handles the zero-occurrence possibility correctly when the kwarg is omitted (kwargs={} -> '/en/optional/'), but an explicit None kwarg is stringified to 'None'. resolve() always reports absent optional groups as None, and translate_url() forwards them, so every absent optional group becomes a literal 'None' segment (also with two optional groups: '/nl/two/None/None').",
+      "round": 12,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E9",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/urlpatterns_reverse/tests.py",
+      "start_line": 177,
+      "end_line": 184,
+      "content": "    ('optional', '/optional/fred/', [], {'name': 'fred'}),\n    ('optional', '/optional/fred/', ['fred'], {}),\n    ('named_optional', '/optional/1/', [1], {}),\n    ('named_optional', '/optional/1/', [], {'arg1': 1}),\n    ('named_optional', '/optional/1/2/', [1, 2], {}),\n    ('named_optional', '/optional/1/2/', [], {'arg1': 1, 'arg2': 2}),\n    ('named_optional_terminated', '/optional/1/2/', [1, 2], {}),\n    ('named_optional_terminated', '/optional/1/2/', [], {'arg1': 1, 'arg2': 2}),",
+      "note": "Established reverse() behavior for optional named groups: omitting the optional kwarg reverses to the zero-occurrence form ('named_optional' with only arg1 -> '/optional/1/'), and supplying it produces the longer form. A fix must keep these; note that no test here passes an explicit None kwarg, so the None case is untested.",
+      "round": 20
+    },
+    {
+      "id": "E10",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/utils/regex_helper.py",
+      "start_line": 37,
+      "end_line": 56,
+      "content": "def normalize(pattern):\n    r\"\"\"\n    Given a reg-exp pattern, normalize it to an iterable of forms that\n    suffice for reverse matching. This does the following:\n\n    (1) For any repeating sections, keeps the minimum number of occurrences\n        permitted (this means zero for optional groups).\n    (2) If an optional group includes parameters, include one occurrence of\n        that group (along with the zero occurrence case from step (1)).\n    (3) Select the first (essentially an arbitrary) element from any character\n        class. Select an arbitrary character for any unordered class (e.g. '.'\n        or '\\w') in the pattern.\n    (4) Ignore look-ahead and look-behind assertions.\n    (5) Raise an error on any disjunctive ('|') constructs.\n\n    Django's URLs for forward resolving are either all positional arguments or\n    all keyword arguments. That is assumed here, as well. Although reverse\n    resolving can be done using positional args when keyword args are\n    specified, the two cannot be mixed in the same reverse() call.\n    \"\"\"",
+      "note": "normalize() docstring: for optional groups it generates BOTH the zero-occurrence form and one occurrence of the group, which is why reverse() can build '/en/optional/' when the optional kwarg is omitted. This is the mechanism a fix should rely on (drop the None kwarg rather than stringify it).",
+      "round": 20
+    },
+    {
+      "id": "E11",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/urlpatterns_reverse/urls.py",
+      "start_line": 27,
+      "end_line": 29,
+      "content": "    re_path(r'^optional/(?P<name>.*)/(?:.+/)?', empty_view, name='optional'),\n    re_path(r'^optional/(?P<arg1>\\d+)/(?:(?P<arg2>\\d+)/)?', absolute_kwargs_view, name='named_optional'),\n    re_path(r'^optional/(?P<arg1>\\d+)/(?:(?P<arg2>\\d+)/)?$', absolute_kwargs_view, name='named_optional_terminated'),",
+      "note": "Existing URLconf fixtures with optional named groups ('named_optional', 'named_optional_terminated') used by the reverse() tests \u2014 the established pattern shape the fix must keep working.",
+      "round": 20
+    },
+    {
+      "id": "E12",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/urls/resolvers.py",
+      "start_line": 530,
+      "end_line": 565,
+      "content": "    def resolve(self, path):\n        path = str(path)  # path may be a reverse_lazy object\n        tried = []\n        match = self.pattern.match(path)\n        if match:\n            new_path, args, kwargs = match\n            for pattern in self.url_patterns:\n                try:\n                    sub_match = pattern.resolve(new_path)\n                except Resolver404 as e:\n                    sub_tried = e.args[0].get('tried')\n                    if sub_tried is not None:\n                        tried.extend([pattern] + t for t in sub_tried)\n                    else:\n                        tried.append([pattern])\n                else:\n                    if sub_match:\n                        # Merge captured arguments in match with submatch\n                        sub_match_dict = {**kwargs, **self.default_kwargs}\n                        # Update the sub_match_dict with the kwargs from the sub_match.\n                        sub_match_dict.update(sub_match.kwargs)\n                        # If there are *any* named groups, ignore all non-named groups.\n                        # Otherwise, pass all non-named arguments as positional arguments.\n                        sub_match_args = sub_match.args\n                        if not sub_match_dict:\n                            sub_match_args = args + sub_match.args\n                        current_route = '' if isinstance(pattern, URLPattern) else str(pattern.pattern)\n                        return ResolverMatch(\n                            sub_match.func,\n                            sub_match_args,\n                            sub_match_dict,\n                            sub_match.url_name,\n                            [self.app_name] + sub_match.app_names,\n                            [self.namespace] + sub_match.namespaces,\n                            self._join_route(current_route, sub_match.route),\n                        )",
+      "note": "URLResolver.resolve() merges captured kwargs into ResolverMatch.kwargs; the None values for absent optional groups are part of the documented resolve() result that views receive (a view with a default of None works). So the None must not be removed from resolve()'s output \u2014 only translate_url()'s reuse of it for reverse() is wrong.",
+      "round": 25
+    },
+    {
+      "id": "E13",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/view_tests/tests/test_i18n.py",
+      "start_line": 30,
+      "end_line": 50,
+      "content": "    def test_setlang(self):\n        \"\"\"\n        The set_language view can be used to change the session language.\n\n        The user is redirected to the 'next' argument if provided.\n        \"\"\"\n        lang_code = self._get_inactive_language_code()\n        post_data = {'language': lang_code, 'next': '/'}\n        response = self.client.post('/i18n/setlang/', post_data, HTTP_REFERER='/i_should_not_be_used/')\n        self.assertRedirects(response, '/')\n        with ignore_warnings(category=RemovedInDjango40Warning):\n            self.assertEqual(self.client.session[LANGUAGE_SESSION_KEY], lang_code)\n        # The language is set in a cookie.\n        language_cookie = self.client.cookies[settings.LANGUAGE_COOKIE_NAME]\n        self.assertEqual(language_cookie.value, lang_code)\n        self.assertEqual(language_cookie['domain'], '')\n        self.assertEqual(language_cookie['path'], '/')\n        self.assertEqual(language_cookie['max-age'], '')\n        self.assertEqual(language_cookie['httponly'], '')\n        self.assertEqual(language_cookie['samesite'], '')\n        self.assertEqual(language_cookie['secure'], '')",
+      "note": "Existing set_language tests: the view must redirect to the 'next' URL (translated when possible) and set the language cookie/session. A fix in translate_url() must keep these redirects working.",
+      "round": 25
+    },
+    {
+      "id": "E14",
+      "kind": "code",
+      "role": "specification",
+      "file": "docs/topics/i18n/translation.txt",
+      "start_line": 1309,
+      "end_line": 1321,
+      "content": "Language prefix in URL patterns\n-------------------------------\n\n.. function:: i18n_patterns(*urls, prefix_default_language=True)\n\nThis function can be used in a root URLconf and Django will automatically\nprepend the current active language code to all URL patterns defined within\n:func:`~django.conf.urls.i18n.i18n_patterns`.\n\nSetting ``prefix_default_language`` to ``False`` removes the prefix from the\ndefault language (:setting:`LANGUAGE_CODE`). This can be useful when adding\ntranslations to existing site so that the current URLs won't change.\n",
+      "note": "Documentation of i18n_patterns: the language prefix is prepended to patterns inside i18n_patterns, and reverse() under an active language yields the prefixed URL. The translated URL for a pattern with an absent optional group must still be the prefixed form without any 'None' segment.",
+      "round": 25
+    },
+    {
+      "id": "E15",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/urls/base.py",
+      "start_line": 160,
+      "end_line": 165,
+      "content": "def translate_url(url, lang_code):\n    \"\"\"\n    Given a URL (absolute or relative), try to get its translated version in\n    the `lang_code` language (either by i18n_patterns or by translated regex).\n    Return the original URL if no translated version is found.\n    \"\"\"",
+      "note": "translate_url() docstring states the contract: return the translated version of the URL in lang_code, and return the original URL if no translated version is found. '/en/optional/' has a translated version ('/nl/optional/'), so returning '/nl/optional/None' violates the documented contract.",
+      "round": 25
+    },
+    {
+      "id": "E16",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/urls/resolvers.py",
+      "start_line": 613,
+      "end_line": 631,
+      "content": "        for possibility, pattern, defaults, converters in possibilities:\n            for result, params in possibility:\n                if args:\n                    if len(args) != len(params):\n                        continue\n                    candidate_subs = dict(zip(params, args))\n                else:\n                    if set(kwargs).symmetric_difference(params).difference(defaults):\n                        continue\n                    if any(kwargs.get(k, v) != v for k, v in defaults.items()):\n                        continue\n                    candidate_subs = kwargs\n                # Convert the candidate subs to text using Converter.to_url().\n                text_candidate_subs = {}\n                for k, v in candidate_subs.items():\n                    if k in converters:\n                        text_candidate_subs[k] = converters[k].to_url(v)\n                    else:\n                        text_candidate_subs[k] = str(v)",
+      "note": "The exact failing lines: the kwargs branch accepts any kwargs whose keys match params (line 620-624) and then stringifies each value (line 631 str(v)) \u2014 a None value becomes 'None'. The zero-occurrence possibility ('en/optional/', []) is skipped because set(kwargs) has 'foo' which is not in that possibility's params.",
+      "round": 25
+    }
+  ]
+}

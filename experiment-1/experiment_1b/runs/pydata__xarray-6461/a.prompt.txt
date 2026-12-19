@@ -1,0 +1,92 @@
+[system]
+You check whether a code patch does what a software issue asks. Answer every question with exactly one word: Yes or No.
+
+[user]
+ISSUE
+xr.where with scalar as second argument fails with keep_attrs=True
+### What happened?
+
+``` python
+import xarray as xr
+
+xr.where(xr.DataArray([1, 2, 3]) > 0, 1, 0)
+```
+
+fails with
+
+```
+   1809 if keep_attrs is True:
+   1810     # keep the attributes of x, the second parameter, by default to
+   1811     # be consistent with the `where` method of `DataArray` and `Dataset`
+-> 1812     keep_attrs = lambda attrs, context: attrs[1]
+   1814 # alignment for three arguments is complicated, so don't support it yet
+   1815 return apply_ufunc(
+   1816     duck_array_ops.where,
+   1817     cond,
+   (...)
+   1823     keep_attrs=keep_attrs,
+   1824 )
+
+IndexError: list index out of range
+```
+
+The workaround is to pass `keep_attrs=False`
+
+### What did you expect to happen?
+
+_No response_
+
+### Minimal Complete Verifiable Example
+
+_No response_
+
+### Relevant log output
+
+_No response_
+
+### Anything else we need to know?
+
+_No response_
+
+### Environment
+
+xarray 2022.3.0
+
+WHAT THE PATCH DOES
+(A description of the patch, written from its code and the code around it.)
+This patch fixes a crash in `xarray.core.computation.where` (xarray/core/computation.py) when it is called with `keep_attrs=True` and the second argument `x` is a scalar (or otherwise contributes no attributes).
+
+Background and mechanism: `where(cond, x, y, keep_attrs=None)` resolves `keep_attrs` via `xarray.core.options._get_keep_attrs(default=False)` when it is None (evidence CL-1880a25fd9, CO-a9bfd658e3), and when the user passes `keep_attrs=True` it replaces the flag with a callable, `keep_attrs = lambda attrs, context: ...`. That callable is forwarded to `xarray.core.computation.apply_ufunc` as the `keep_attrs` argument (evidence CL-0bb5ffc974, PS-eda252287f, DF-85fc69710b/DF-7d25b477d7/DF-2bc8eb2ae0 for cond/x/y flow). Downstream, `xarray.core.merge.merge_attrs` invokes any callable `combine_attrs` as `combine_attrs(variable_attrs, context=context)` (linked_code body, merge.py line 604; call edge CL-cb030d9832, PS-f6ef63e5f8), so the lambda receives the list of attribute dicts collected from the inputs and must return the attrs to attach to the result.
+
+The behavioral rule the code establishes is: with `keep_attrs=True`, the output keeps the attributes of `x` (the second parameter), indexed positionally as `attrs[1]`, consistent with the `where` method of DataArray/Dataset per the pre-existing comment. The problem: when `x` is a scalar it contributes no entry to the attrs list, so the list can have fewer than two elements and the unconditional `attrs[1]` indexing fails (an IndexError, by reasonable inference from the indexing expression; the packet does not show the code that builds the list, so the exact exception is inferred, not demonstrated). The added reproduction script `reproduce_error.py` (evidence AF-94bfd29aaf, not executed, so it is an author claim rather than observed behavior) exercises exactly this shape: `xr.where(xr.DataArray([1, 2, 3]) > 0, 1, 0, keep_attrs=True)` and variants where `x` and/or `y` are scalars or attribute-bearing DataArrays.
+
+The change (unified diff in source_changes, DEF-f4ac1a7e99 -> DEF-78d654e285, DEF-4e64e0b564 -> DEF-ee4dfd9898) is a single guarded expression plus a comment:
+
+- Before: `keep_attrs = lambda attrs, context: attrs[1]`
+- After: `keep_attrs = lambda attrs, context: attrs[1] if len(attrs) > 1 else {}`
+
+with the added comment "if x is a scalar, it has no attributes, so return an empty dict" (DOC-830b1b88e2). LibCST confirms one new branch, an `ifexp` on the condition `len(attrs)>1` (BR-42dc9bd232), and CodeQL records the new read of `len` (RD-5f51b5cfa4). So the rule becomes: keep `attrs[1]` (x's attributes) when a second entry exists; otherwise return an empty dict, i.e. drop attributes, instead of raising. The comment matches the code's fallback value (`{}`).
+
+Where it intervenes in the data structure: at the attribute-merging step of `apply_ufunc`'s pipeline, inside the `keep_attrs` callback that `merge_attrs` dispatches to; the patch does not touch data selection, alignment, or broadcasting — only the attrs-handling callback.
+
+Scope of effect: the edit is confined to `xarray.core.computation.where` and its lambda; no other production code is changed. The lambda is called from `xarray.core.merge.merge_attrs`, and the affected_symbols list shows the edit can influence the standard apply_ufunc/concat/merge machinery (e.g. `apply_dataarray_vfunc`, `apply_dataset_vfunc`, `xarray.core.concat.concat`, `xarray.core.merge.merge_core`) only insofar as those paths route through `where`'s callback; direct callers of `where` include tests such as `xarray.tests.test_computation.test_where`, `test_where_attrs`, `xarray.tests.test_units.test_where_dataarray`/`test_where_dataset`, `xarray.tests.test_dataarray.TestReduce3D.test_argmax_dim`/`test_argmin_dim`, and `xarray.tests.test_groupby.TestDatasetResample.test_resample_min_count`. None of these tests were modified by the patch, and the reproduction script was not executed, so no runtime behavior is demonstrated by the evidence; the fix's effect is established by reading the code, not by observed test results.
+
+Limits and uncertainties visible in the evidence: (1) The guard is on `len(attrs) > 1`, not on whether `x` itself is a scalar. The packet does not show how the attrs list is assembled, so if `x` is scalar while both `cond` and `y` carry attributes, the list could still have two entries and `attrs[1]` would then be some other argument's attributes rather than an empty dict — the comment's claim ("if x is a scalar ... return an empty dict") is therefore accurate for the crash case but is a positional-length heuristic, not a direct check of `x`'s type; this is an inference from the code, since the list-construction code is not in the packet. (2) When the fallback fires, the result carries no attributes at all, even if `cond` (the first entry) had attributes — consistent with the stated policy of keeping `x`'s attrs, but worth noting as the established behavior. (3) The patch only changes the `keep_attrs is True` path; `keep_attrs=None` (global-option default False) and other values are untouched.
+
+REQUIREMENTS DERIVED FROM THE ISSUE
+- FIX-1 (must change): Calling xr.where with a scalar as the second argument while keep_attrs is True returns the correct where-result instead of raising IndexError.
+- STATE-1 (must stay the same): Passing keep_attrs=False to xr.where with a scalar second argument still works and produces the result without keeping attributes.
+- PRES-1 (must stay the same): With keep_attrs=True and a second argument that carries attributes (e.g. a DataArray), the result still keeps the attributes of the second argument, consistent with the where method of DataArray and Dataset.
+
+POINTS THE ISSUE LEAVES OPEN
+(The issue does not settle these.)
+- AMB-1: When keep_attrs=True and the second argument is a scalar, it is left open which attributes the result carries.
+  Possible answers:
+    - the result has no attributes at all
+    - the result carries the attributes of the condition DataArray
+    - the result carries the attributes of the first (x) argument when it is a DataArray
+    - the result carries empty attributes but the operation succeeds
+
+QUESTION
+Does this patch do what the issue asks, without changing behaviour that the issue or the existing code requires to stay the same?
+Answer with exactly one word, Yes or No.

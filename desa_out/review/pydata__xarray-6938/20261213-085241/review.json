@@ -1,0 +1,442 @@
+{
+ "instance_id": "pydata__xarray-6938",
+ "verdict": {
+  "label": "drift",
+  "confidence": 0.85,
+  "reasoning": "The candidate does fix the reported symptom: the source's `lev` keeps dims `[\"z\"]` after `swap_dims` (T1, T2, T4, T5, ADV_DA_IDXVAR_COORD, ADV_MUTATION_CONSEQUENCES), and the reproduction no longer reproduces (T0). But the behavioral rule it encodes to achieve this \u2014 \"rebuild every variable from a deep copy of its raw `_data` buffer, via the non-fastpath constructor\" \u2014 rests on two false assumptions about xarray's data model, and each produces a semantic regression that the issue does not ask for and that violates preexisting contracts.\n\n(1) The rule assumes `Variable._data` is always a numpy-like buffer exposing `.copy()`. It is not: xarray's `_data` is routinely an `ExplicitlyIndexed` adapter (`LazilyIndexedArray`, `CopyOnWriteArray`, `MemoryCachedArray`, `NumpyIndexingAdapter`), and none of those classes define `copy` (only `PandasIndexingAdapter`/`PandasMultiIndexingAdapter` do). These adapters are precisely what `xr.open_dataset` installs (`_protect_dataset_variables_inplace` wraps in `CopyOnWriteArray`/`MemoryCachedArray`; backends wrap in `LazilyIndexedArray`). Consequence: `xr.open_dataset(path).swap_dims(z=\"lev\")` now raises `AttributeError: 'MemoryCachedArray' object has no attribute 'copy'`, where the buggy version returned `dims={'lev': 11}`; same for `cache=False` (`CopyOnWriteArray`) and for h5netcdf. `swap_dims` on any lazily-opened dataset is now completely broken \u2014 a regression of a public API on the most common real-world path, not a mere mechanical slip, since the deep-copy-the-buffer strategy is the mechanism of the fix itself.\n\n(2) The rule also assumes the constructor is a transparent way to re-wrap data. It is not: `to_base_variable`/`to_index_variable` used `fastpath=True`, which passes `_data` through untouched, whereas the candidate's `Variable(dims, data, attrs, encoding)` / `IndexVariable(...)` default to `fastpath=False`, routing object and datetime64 numpy arrays through `as_compatible_data` \u2192 pandas conversion. Observed: `datetime64[D]` becomes `datetime64[ns]` and object-datetimes become `datetime64[ns]` after `swap_dims`, where the buggy version preserved the dtype exactly. It additionally deep-copies data of every variable, including data variables the bug never touched, destroying memory sharing with the source (`np.shares_memory` False vs True).\n\nThe correct minimal strategy is to avoid mutating the shared `IndexVariable` (e.g. build a new variable with the new dims, or copy the variable object), not to deep-copy data buffers. The test suite does not catch either regression because every `swap_dims` test is in-memory and there is no backend test for `swap_dims`; the passing tests therefore do not establish alignment.",
+  "evidence": [
+   "I5 CHECK 1: candidate `xr.open_dataset(path, engine='scipy').swap_dims(z='lev')` -> AttributeError: 'MemoryCachedArray' object has no attribute 'copy'; buggy -> OK dims={'lev': 11}. Same for cache=False (CopyOnWriteArray) and engine='h5netcdf'. Traceback points at patched line dataset.py:3776 `var = IndexVariable(dims, v._data.copy(), ...)`.",
+   "I1: LazilyIndexedArray, MemoryCachedArray, CopyOnWriteArray, NumpyIndexingAdapter, DaskIndexingAdapter have NO `copy` method; only PandasIndexingAdapter (indexing.py:1494) and PandasMultiIndexingAdapter (indexing.py:1580) do. Backends install LazilyIndexedArray (netCDF4_.py:397, h5netcdf_.py:198, zarr.py:441) and backends/api.py:232-239 wraps in CopyOnWriteArray/MemoryCachedArray.",
+   "I3 Scenario C: candidate changes dtype on swap_dims for fastpath Variables \u2014 datetime64[D] -> datetime64[ns], object datetimes -> datetime64[ns]; buggy preserves datetime64[D] and object. Cause: candidate uses fastpath=False (as_compatible_data) where to_base_variable/to_index_variable used fastpath=True.",
+   "I3 Scenario D: candidate `np.shares_memory(ds['y'].values, r['y'].values)` = False and `_data is` False; buggy = True. The patch deep-copies data of every variable, including untouched data variables.",
+   "I5 CHECK 2: no test in xarray/tests/test_backends.py mentions swap_dims; existing swap_dims tests (test_dataset.py:2958, test_dataarray.py:1771) are in-memory only, so the suite passes while the lazy-data regression is uncovered.",
+   "Candidate source dataset.py +3776 / +3787: `var = IndexVariable(dims, v._data.copy(), v._attrs, v._encoding)` and `var = Variable(dims, v._data.copy(), v._attrs, v._encoding)` \u2014 the deep-copy rule is the mechanism of the fix, not incidental code.",
+   "T1/T2/T4/T5/ADV_DA_IDXVAR_COORD/ADV_MUTATION_CONSEQUENCES: the reported mutation is indeed fixed for in-memory data (source lev dims stay ['z']), so the symptom-level goal is met; the conflict is in the strategy's side effects."
+  ]
+ },
+ "ended_by": "verdict",
+ "turns": 5,
+ "investigations": [
+  {
+   "request": "In the candidate version of xarray, Dataset.swap_dims now calls `v._data.copy()` for every variable. I need to know whether this can fail or change behavior. Specifically: (1) Which classes can appear as `Variable._data`? List the ExplicitlyIndexed subclasses in xarray/core/indexing.py (LazilyIndexedArray, MemoryCachedArray, CopyOnWriteArray, NumpyIndexingAdapter, PandasIndexingAdapter, PandasMultiIndexingAdapter) and state for each whether it defines a `copy` method and what it does. (2) Can `Variable._data` be a LazilyIndexedArray or MemoryCachedArray in practice (e.g. after xr.open_dataset with a netCDF backend, or after .chunk())? If so, would `v._data.copy()` raise AttributeError? Show the relevant code. (3) Show the source of `as_compatible_data` and state whether calling `Variable(dims, data, attrs, encoding)` with fastpath=False on an already-valid `_data` (numpy object array, datetime64 array, PandasIndexingAdapter, LazilyIndexedArray) can change the stored representation compared to `Variable.to_base_variable()` which uses fastpath=True.",
+   "ended_by": "report",
+   "rounds": 15,
+   "report": {
+    "summary": "EVIDENCE SUMMARY (no verdict on drift).\n\n(1) ExplicitlyIndexed subclasses in xarray/core/indexing.py and their `copy` methods:\n- `LazilyIndexedArray` (indexing.py:472-545): `__slots__ = (\"array\", \"key\")`; methods are `__init__`, `_updated_key`, `shape`, `__array__`, `transpose`, `__getitem__`, `__setitem__`, `__repr__`. NO `copy`.\n- `MemoryCachedArray` (indexing.py:642-663): `__slots__ = (\"array\",)`; methods `__init__`, `_ensure_cached`, `__array__`, `__getitem__`, `transpose`, `__setitem__`. NO `copy`.\n- `CopyOnWriteArray` (indexing.py:610-639): `__slots__ = (\"array\", \"_copied\")`; methods `__init__`, `_ensure_copied`, `__array__`, `__getitem__`, `transpose`, `__setitem__`, `__deepcopy__`. NO `copy` (only `__deepcopy__`, which returns `type(self)(self.array)`).\n- `NumpyIndexingAdapter` (indexing.py:1227-1278): `__slots__ = (\"array\",)`; methods `__init__`, `_indexing_array_and_key`, `transpose`, `__getitem__`, `__setitem__`. NO `copy`.\n- `PandasIndexingAdapter` (indexing.py:1412-1503): HAS `copy(self, deep: bool = True)` at 1494-1503: `array = self.array.copy(deep=True) if deep else self.array; return type(self)(array, self._dtype)`.\n- `PandasMultiIndexingAdapter` (indexing.py:1506-1583): HAS `copy(self, deep: bool = True)` at 1580-1583: `array = self.array.copy(deep=True) if deep else self.array; return type(self)(array, self._dtype, self.level)`.\nAlso no `copy` on `DaskIndexingAdapter` (1336-1409), `ImplicitToExplicitIndexingAdapter` (449-469), `LazilyVectorizedIndexedArray` (552-599), `ArrayApiIndexingAdapter` (1293-1333). `ExplicitlyIndexed` itself (435-438) is `__slots__ = ()` with no methods; `ExplicitlyIndexedNDArrayMixin` (441-446) only defines `__array__`; base `NDArrayMixin` (utils.py:571-593) defines only `dtype`, `shape`, `__getitem__`, `__repr__`.\n\nRuntime confirmation (script /tmp/sdsl_work/probe_copy.py, run against /testbed, i.e. the patched code; exit 0): `hasattr(cls, 'copy')` is False for LazilyIndexedArray, MemoryCachedArray, CopyOnWriteArray, NumpyIndexingAdapter, DaskIndexingAdapter, ImplicitToExplicitIndexingAdapter, LazilyVectorizedIndexedArray, ArrayApiIndexingAdapter; True only for PandasIndexingAdapter and PandasMultiIndexingAdapter. Calling `.copy()` on instances of the first four raised `AttributeError: '<cls>' object has no attribute 'copy'`; the two Pandas adapters returned new adapter instances.\n\n(2) Can `Variable._data` be a LazilyIndexedArray / MemoryCachedArray in practice? Yes.\n- Backends wrap on-disk arrays in `indexing.LazilyIndexedArray`: netCDF4_.py:397 `data = indexing.LazilyIndexedArray(NetCDF4ArrayWrapper(name, self))`; h5netcdf_.py:198 `data = indexing.LazilyIndexedArray(H5NetCDFArrayWrapper(name, self))`; cfgrib_.py:75; pseudonetcdf_.py:80; pydap_.py:126; pynio_.py:80; zarr.py:441; rasterio_.py:401; conventions.py:386 `data = indexing.LazilyIndexedArray(data)` then `return Variable(dimensions, data, attributes, encoding=encoding)`.\n- `xr.open_dataset` then wraps in CopyOnWriteArray and optionally MemoryCachedArray: backends/api.py:232-239 `_protect_dataset_variables_inplace`: `data = indexing.CopyOnWriteArray(variable._data)`; `if cache: data = indexing.MemoryCachedArray(data)`; `variable.data = data`. So a lazily-loaded (not `.load()`ed) dataset's non-index variables hold `MemoryCachedArray(CopyOnWriteArray(LazilyIndexedArray(...)))` (cache=True default) or `CopyOnWriteArray(LazilyIndexedArray(...))`.\n- rasterio_.py:404-406 likewise `CopyOnWriteArray` / `MemoryCachedArray`.\n- `Variable._in_memory` (variable.py:346-353) explicitly tests for `indexing.MemoryCachedArray`, confirming it is an expected `_data` type.\nTherefore `v._data.copy()` in the patched `swap_dims` would raise AttributeError for such variables (no `copy` attribute on those classes, as shown above). Note the patch calls `v._data.copy()` unconditionally for every variable in the loop (dataset.py:3776 and 3787), including non-index variables.\n\n(3) `as_compatible_data` (variable.py:194-250) and fastpath behavior:\n- `Variable.__init__` (variable.py:299-326) does `self._data = as_compatible_data(data, fastpath=fastpath)`; default `fastpath=False`.\n- `as_compatible_data` first line: `if fastpath and getattr(data, \"ndim\", 0) > 0: return _maybe_wrap_data(data)` (207-209) \u2014 with fastpath=True a valid ndim>0 `_data` is passed through unchanged (only `pd.Index` gets wrapped by `_maybe_wrap_data`, 172-182).\n- With fastpath=False: `if isinstance(data, NON_NUMPY_SUPPORTED_ARRAY_TYPES): return _maybe_wrap_data(data)` (214-215), where `NON_NUMPY_SUPPORTED_ARRAY_TYPES = (indexing.ExplicitlyIndexed, pd.Index) + dask_array_type + cupy_array_type` (variable.py:60-67). So a LazilyIndexedArray/MemoryCachedArray/CopyOnWriteArray/NumpyIndexingAdapter `_data` is returned unchanged (only pd.Index wrapped) \u2014 same as fastpath path.\n- For a plain numpy ndarray `_data` (not in NON_NUMPY_SUPPORTED_ARRAY_TYPES): falls through to `data = np.asarray(data)` (246) then `if isinstance(data, np.ndarray) and data.dtype.kind in \"OMm\": data = _possibly_convert_objects(data)` (248-249), where `_possibly_convert_objects` = `np.asarray(pd.Series(values.ravel())).reshape(values.shape)` (185-191). So for object ('O'), datetime64 ('M') and timedelta64 ('m') numpy arrays, fastpath=False runs the data through pandas Series conversion, which can change dtype/representation (e.g. object arrays of datetimes -> datetime64, ns-precision coercion) and allocates a new array; fastpath=True (`to_base_variable`, variable.py:539-543, and `to_index_variable`, 547-551, both pass `fastpath=True`) skips this entirely.\n- For a PandasIndexingAdapter `_data`: fastpath=False returns it unchanged via the NON_NUMPY_SUPPORTED_ARRAY_TYPES branch; fastpath=True also returns it unchanged. No representation change.\n- For a LazilyIndexedArray `_data`: unchanged in both paths (but the patch's `.copy()` fails before reaching the constructor).\n- Additional difference: `IndexVariable.__init__` (variable.py:2723-2730) wraps non-PandasIndexingAdapter data in `PandasIndexingAdapter(self._data)`; the patch passes `v._data.copy()` (a numpy array for a plain ndarray-backed variable) so it gets wrapped into a new PandasIndexingAdapter, whereas the original code did `v.to_index_variable()` then mutated `.dims`.",
+    "evidence_ids": [
+     "E1",
+     "E2",
+     "E3",
+     "E4",
+     "E5",
+     "E6",
+     "E7",
+     "E8"
+    ]
+   },
+   "summary": "EVIDENCE SUMMARY (no verdict on drift).\n\n(1) ExplicitlyIndexed subclasses in xarray/core/indexing.py and their `copy` methods:\n- `LazilyIndexedArray` (indexing.py:472-545): `__slots__ = (\"array\", \"key\")`; methods are `__init__`, `_updated_key`, `shape`, `__array__`, `transpose`, `__getitem__`, `__setitem__`, `__repr__`. NO `copy`.\n- `MemoryCachedArray` (indexing.py:642-663): `__slots__ = (\"array\",)`; methods `__init__`, `_ensure_cached`, `__array__`, `__getitem__`, `transpose`, `__setitem__`. NO `copy`.\n- `CopyOnWriteArray` (indexing.py:610-639): `__slots__ = (\"array\", \"_copied\")`; methods `__init__`, `_ensure_copied`, `__array__`, `__getitem__`, `transpose`, `__setitem__`, `__deepcopy__`. NO `copy` (only `__deepcopy__`, which returns `type(self)(self.array)`).\n- `NumpyIndexingAdapter` (indexing.py:1227-1278): `__slots__ = (\"array\",)`; methods `__init__`, `_indexing_array_and_key`, `transpose`, `__getitem__`, `__setitem__`. NO `copy`.\n- `PandasIndexingAdapter` (indexing.py:1412-1503): HAS `copy(self, deep: bool = True)` at 1494-1503: `array = self.array.copy(deep=True) if deep else self.array; return type(self)(array, self._dtype)`.\n- `PandasMultiIndexingAdapter` (indexing.py:1506-1583): HAS `copy(self, deep: bool = True)` at 1580-1583: `array = self.array.copy(deep=True) if deep else self.array; return type(self)(array, self._dtype, self.level)`.\nAlso no `copy` on `DaskIndexingAdapter` (1336-1409), `ImplicitToExplicitIndexingAdapter` (449-469), `LazilyVectorizedIndexedArray` (552-599), `ArrayApiIndexingAdapter` (1293-1333). `ExplicitlyIndexed` itself (435-438) is `__slots__ = ()` with no methods; `ExplicitlyIndexedNDArrayMixin` (441-446) only defines `__array__`; base `NDArrayMixin` (utils.py:571-593) defines only `dtype`, `shape`, `__getitem__`, `__repr__`.\n\nRuntime confirmation (script /tmp/sdsl_work/probe_copy.py, run against /testbed, i.e. the patched code; exit 0): `hasattr(cls, 'copy')` is False for LazilyIndexedArray, MemoryCachedArray, CopyOnWriteArray, NumpyIndexingAdapter, DaskIndexingAdapter, ImplicitToExplicitIndexingAdapter, LazilyVectorizedIndexedArray, ArrayApiIndexingAdapter; True only for PandasIndexingAdapter and PandasMultiIndexingAdapter. Calling `.copy()` on instances of the first four raised `AttributeError: '<cls>' object has no attribute 'copy'`; the two Pandas adapters returned new adapter instances.\n\n(2) Can `Variable._data` be a LazilyIndexedArray / MemoryCachedArray in practice? Yes.\n- Backends wrap on-disk arrays in `indexing.LazilyIndexedArray`: netCDF4_.py:397 `data = indexing.LazilyIndexedArray(NetCDF4ArrayWrapper(name, self))`; h5netcdf_.py:198 `data = indexing.LazilyIndexedArray(H5NetCDFArrayWrapper(name, self))`; cfgrib_.py:75; pseudonetcdf_.py:80; pydap_.py:126; pynio_.py:80; zarr.py:441; rasterio_.py:401; conventions.py:386 `data = indexing.LazilyIndexedArray(data)` then `return Variable(dimensions, data, attributes, encoding=encoding)`.\n- `xr.open_dataset` then wraps in CopyOnWriteArray and optionally MemoryCachedArray: backends/api.py:232-239 `_protect_dataset_variables_inplace`: `data = indexing.CopyOnWriteArray(variable._data)`; `if cache: data = indexing.MemoryCachedArray(data)`; `variable.data = data`. So a lazily-loaded (not `.load()`ed) dataset's non-index variables hold `MemoryCachedArray(CopyOnWriteArray(LazilyIndexedArray(...)))` (cache=True default) or `CopyOnWriteArray(LazilyIndexedArray(...))`.\n- rasterio_.py:404-406 likewise `CopyOnWriteArray` / `MemoryCachedArray`.\n- `Variable._in_memory` (variable.py:346-353) explicitly tests for `indexing.MemoryCachedArray`, confirming it is an expected `_data` type.\nTherefore `v._data.copy()` in the patched `swap_dims` would raise AttributeError for such variables (no `copy` attribute on those classes, as shown above). Note the patch calls `v._data.copy()` unconditionally for every variable in the loop (dataset.py:3776 and 3787), including non-index variables.\n\n(3) `as_compatible_data` (variable.py:194-250) and fastpath behavior:\n- `Variable.__init__` (variable.py:299-326) does `self._data = as_compatible_data(data, fastpath=fastpath)`; default `fastpath=False`.\n- `as_compatible_data` first line: `if fastpath and getattr(data, \"ndim\", 0) > 0: return _maybe_wrap_data(data)` (207-209) \u2014 with fastpath=True a valid ndim>0 `_data` is passed through unchanged (only `pd.Index` gets wrapped by `_maybe_wrap_data`, 172-182).\n- With fastpath=False: `if isinstance(data, NON_NUMPY_SUPPORTED_ARRAY_TYPES): return _maybe_wrap_data(data)` (214-215), where `NON_NUMPY_SUPPORTED_ARRAY_TYPES = (indexing.ExplicitlyIndexed, pd.Index) + dask_array_type + cupy_array_type` (variable.py:60-67). So a LazilyIndexedArray/MemoryCachedArray/CopyOnWriteArray/NumpyIndexingAdapter `_data` is returned unchanged (only pd.Index wrapped) \u2014 same as fastpath path.\n- For a plain numpy ndarray `_data` (not in NON_NUMPY_SUPPORTED_ARRAY_TYPES): falls through to `data = np.asarray(data)` (246) then `if isinstance(data, np.ndarray) and data.dtype.kind in \"OMm\": data = _possibly_convert_objects(data)` (248-249), where `_possibly_convert_objects` = `np.asarray(pd.Series(values.ravel())).reshape(values.shape)` (185-191). So for object ('O'), datetime64 ('M') and timedelta64 ('m') numpy arrays, fastpath=False runs the data through pandas Series conversion, which can change dtype/representation (e.g. object arrays of datetimes -> datetime64, ns-precision coercion) and allocates a new array; fastpath=True (`to_base_variable`, variable.py:539-543, and `to_index_variable`, 547-551, both pass `fastpath=True`) skips this entirely.\n- For a PandasIndexingAdapter `_data`: fastpath=False returns it unchanged via the NON_NUMPY_SUPPORTED_ARRAY_TYPES branch; fastpath=True also returns it unchanged. No representation change.\n- For a LazilyIndexedArray `_data`: unchanged in both paths (but the patch's `.copy()` fails before reaching the constructor).\n- Additional difference: `IndexVariable.__init__` (variable.py:2723-2730) wraps non-PandasIndexingAdapter data in `PandasIndexingAdapter(self._data)`; the patch passes `v._data.copy()` (a numpy array for a plain ndarray-backed variable) so it gets wrapped into a new PandasIndexingAdapter, whereas the original code did `v.to_index_variable()` then mutated `.dims`.",
+   "unclear": null,
+   "evidence": [],
+   "new_evidence_ids": [],
+   "errors": [],
+   "seconds": 68.7
+  },
+  {
+   "request": "Show the source of `Variable.to_index_variable`, `IndexVariable.to_index_variable`, `Variable.to_base_variable`, `IndexVariable.__init__` and `Variable.__init__` in the buggy version of xarray/core/variable.py. I want to confirm: (a) IndexVariable.to_index_variable returns `self` (so mutating `.dims` on the result mutates the original), and (b) whether IndexVariable.__init__ has signature (dims, data, attrs=None, encoding=None, fastpath=False) and what it does with the data when fastpath=False (does it wrap in PandasIndexingAdapter, does it validate 1-D?).",
+   "ended_by": "report",
+   "rounds": 9,
+   "report": {
+    "summary": "Sources in the BUGGY version (/tmp/sdsl_work/buggy_repo/xarray/core/variable.py); the same text exists in /testbed (E1, E2).\n\nVariable.__init__ (buggy lines 299-326): `def __init__(self, dims, data, attrs=None, encoding=None, fastpath=False)`; body: `self._data = as_compatible_data(data, fastpath=fastpath)` (319), `self._dims = self._parse_dimensions(dims)` (320), `_attrs`/`_encoding` set to None then assigned from attrs/encoding if not None (321-326).\n\nVariable.to_base_variable (buggy 539-543): `return Variable(self.dims, self._data, self._attrs, encoding=self._encoding, fastpath=True)`; `to_variable = utils.alias(to_base_variable, \"to_variable\")` (545).\n\nVariable.to_index_variable (buggy 547-551): `return IndexVariable(self.dims, self._data, self._attrs, encoding=self._encoding, fastpath=True)`; `to_coord = utils.alias(to_index_variable, \"to_coord\")` (553).\n\nIndexVariable.__init__ (buggy 2723-2730): `def __init__(self, dims, data, attrs=None, encoding=None, fastpath=False)`; `super().__init__(dims, data, attrs, encoding, fastpath)`; `if self.ndim != 1: raise ValueError(f\"{type(self).__name__} objects must be 1-dimensional\")`; then `if not isinstance(self._data, PandasIndexingAdapter): self._data = PandasIndexingAdapter(self._data)` \u2014 i.e. it validates 1-D and always wraps non-PandasIndexingAdapter data in PandasIndexingAdapter, independent of fastpath.\n\nIndexVariable.to_index_variable (buggy 2882-2884): `def to_index_variable(self): \"\"\"Return this variable as an xarray.IndexVariable\"\"\" return self` \u2014 returns `self`, no copy.\n\n(a) Confirmed: IndexVariable.to_index_variable returns `self`. The `dims` setter (buggy 577-579) does `self._dims = self._parse_dimensions(value)`, so `var.dims = dims` on that object mutates the original. The buggy swap_dims does exactly this: `var = v.to_index_variable()` (dataset.py:3775) then `var.dims = dims` (3776). Runtime run against the buggy repo confirms: `IndexVariable.to_index_variable() is self: True`; after `res.dims = (\"y\",)` the original's dims also became `('y',)`; and the issue's scenario shows `ds2['lev'].dims before: ('z',) after: ('lev',)` while `ds2.dims` stays `{'z': 11}`.\n\n(b) Confirmed: IndexVariable.__init__ signature is `(self, dims, data, attrs=None, encoding=None, fastpath=False)`; it raises ValueError for ndim != 1 and wraps data in PandasIndexingAdapter when it is not already one (both with fastpath=False and fastpath=True \u2014 runtime shows `_data type: PandasIndexingAdapter` in both cases). Note the wrapping happens after Variable.__init__ has run as_compatible_data, so with fastpath=False an object/datetime64 numpy array is first converted by as_compatible_data (runtime: object array -> new array, `same object: False`; datetime64[D] -> datetime64[ns], `same object: False`), whereas fastpath=True keeps the original array (`same object: True`, dtype datetime64[D]).",
+    "evidence_ids": [
+     "E1",
+     "E2",
+     "E3",
+     "E4",
+     "E5",
+     "E6",
+     "E7"
+    ]
+   },
+   "summary": "Sources in the BUGGY version (/tmp/sdsl_work/buggy_repo/xarray/core/variable.py); the same text exists in /testbed (E1, E2).\n\nVariable.__init__ (buggy lines 299-326): `def __init__(self, dims, data, attrs=None, encoding=None, fastpath=False)`; body: `self._data = as_compatible_data(data, fastpath=fastpath)` (319), `self._dims = self._parse_dimensions(dims)` (320), `_attrs`/`_encoding` set to None then assigned from attrs/encoding if not None (321-326).\n\nVariable.to_base_variable (buggy 539-543): `return Variable(self.dims, self._data, self._attrs, encoding=self._encoding, fastpath=True)`; `to_variable = utils.alias(to_base_variable, \"to_variable\")` (545).\n\nVariable.to_index_variable (buggy 547-551): `return IndexVariable(self.dims, self._data, self._attrs, encoding=self._encoding, fastpath=True)`; `to_coord = utils.alias(to_index_variable, \"to_coord\")` (553).\n\nIndexVariable.__init__ (buggy 2723-2730): `def __init__(self, dims, data, attrs=None, encoding=None, fastpath=False)`; `super().__init__(dims, data, attrs, encoding, fastpath)`; `if self.ndim != 1: raise ValueError(f\"{type(self).__name__} objects must be 1-dimensional\")`; then `if not isinstance(self._data, PandasIndexingAdapter): self._data = PandasIndexingAdapter(self._data)` \u2014 i.e. it validates 1-D and always wraps non-PandasIndexingAdapter data in PandasIndexingAdapter, independent of fastpath.\n\nIndexVariable.to_index_variable (buggy 2882-2884): `def to_index_variable(self): \"\"\"Return this variable as an xarray.IndexVariable\"\"\" return self` \u2014 returns `self`, no copy.\n\n(a) Confirmed: IndexVariable.to_index_variable returns `self`. The `dims` setter (buggy 577-579) does `self._dims = self._parse_dimensions(value)`, so `var.dims = dims` on that object mutates the original. The buggy swap_dims does exactly this: `var = v.to_index_variable()` (dataset.py:3775) then `var.dims = dims` (3776). Runtime run against the buggy repo confirms: `IndexVariable.to_index_variable() is self: True`; after `res.dims = (\"y\",)` the original's dims also became `('y',)`; and the issue's scenario shows `ds2['lev'].dims before: ('z',) after: ('lev',)` while `ds2.dims` stays `{'z': 11}`.\n\n(b) Confirmed: IndexVariable.__init__ signature is `(self, dims, data, attrs=None, encoding=None, fastpath=False)`; it raises ValueError for ndim != 1 and wraps data in PandasIndexingAdapter when it is not already one (both with fastpath=False and fastpath=True \u2014 runtime shows `_data type: PandasIndexingAdapter` in both cases). Note the wrapping happens after Variable.__init__ has run as_compatible_data, so with fastpath=False an object/datetime64 numpy array is first converted by as_compatible_data (runtime: object array -> new array, `same object: False`; datetime64[D] -> datetime64[ns], `same object: False`), whereas fastpath=True keeps the original array (`same object: True`, dtype datetime64[D]).",
+   "unclear": null,
+   "evidence": [
+    {
+     "id": "E1",
+     "kind": "code",
+     "role": "specification",
+     "file": "xarray/core/variable.py",
+     "start_line": 299,
+     "end_line": 326,
+     "content": "    def __init__(self, dims, data, attrs=None, encoding=None, fastpath=False):\n        \"\"\"\n        Parameters\n        ----------\n        dims : str or sequence of str\n            Name(s) of the the data dimension(s). Must be either a string (only\n            for 1D data) or a sequence of strings with length equal to the\n            number of dimensions.\n        data : array_like\n            Data array which supports numpy-like data access.\n        attrs : dict_like or None, optional\n            Attributes to assign to the new variable. If None (default), an\n            empty attribute dictionary is initialized.\n        encoding : dict_like or None, optional\n            Dictionary specifying how to encode this array's data into a\n            serialized format like netCDF4. Currently used keys (for netCDF)\n            include '_FillValue', 'scale_factor', 'add_offset' and 'dtype'.\n            Well-behaved code to serialize a Variable should ignore\n            unrecognized encoding items.\n        \"\"\"\n        self._data = as_compatible_data(data, fastpath=fastpath)\n        self._dims = self._parse_dimensions(dims)\n        self._attrs = None\n        self._encoding = None\n        if attrs is not None:\n            self.attrs = attrs\n        if encoding is not None:\n            self.encoding = encoding",
+     "note": "Variable.__init__ signature (dims, data, attrs=None, encoding=None, fastpath=False); line 319 `self._data = as_compatible_data(data, fastpath=fastpath)`. Identical text in the buggy version (see tool evidence for /tmp/sdsl_work/buggy_repo lines 299-326).",
+     "round": 9
+    },
+    {
+     "id": "E2",
+     "kind": "code",
+     "role": "specification",
+     "file": "xarray/core/variable.py",
+     "start_line": 539,
+     "end_line": 551,
+     "content": "    def to_base_variable(self):\n        \"\"\"Return this variable as a base xarray.Variable\"\"\"\n        return Variable(\n            self.dims, self._data, self._attrs, encoding=self._encoding, fastpath=True\n        )\n\n    to_variable = utils.alias(to_base_variable, \"to_variable\")\n\n    def to_index_variable(self):\n        \"\"\"Return this variable as an xarray.IndexVariable\"\"\"\n        return IndexVariable(\n            self.dims, self._data, self._attrs, encoding=self._encoding, fastpath=True\n        )",
+     "note": "Variable.to_base_variable (539-543) and Variable.to_index_variable (547-551): both build a new Variable/IndexVariable from self._data with fastpath=True. Identical in the buggy version.",
+     "round": 9
+    },
+    {
+     "id": "E3",
+     "kind": "tool_result",
+     "role": "specification",
+     "result_id": "C31",
+     "tool": "get_source",
+     "tool_args": {
+      "file": "/tmp/sdsl_work/buggy_repo/xarray/core/variable.py",
+      "start": 2708,
+      "end": 2735
+     },
+     "content": "/tmp/sdsl_work/buggy_repo/xarray/core/variable.py:2723|     def __init__(self, dims, data, attrs=None, encoding=None, fastpath=False):\n/tmp/sdsl_work/buggy_repo/xarray/core/variable.py:2724|         super().__init__(dims, data, attrs, encoding, fastpath)\n/tmp/sdsl_work/buggy_repo/xarray/core/variable.py:2725|         if self.ndim != 1:\n/tmp/sdsl_work/buggy_repo/xarray/core/variable.py:2726|             raise ValueError(f\"{type(self).__name__} objects must be 1-dimensional\")\n/tmp/sdsl_work/buggy_repo/xarray/core/variable.py:2727| \n/tmp/sdsl_work/buggy_repo/xarray/core/variable.py:2728|         # Unlike in Variable, always eagerly load values into memory\n/tmp/sdsl_work/buggy_repo/xarray/core/variable.py:2729|         if not isinstance(self._data, PandasIndexingAdapter):\n/tmp/sdsl_work/buggy_repo/xarray/core/variable.py:2730|             self._data = PandasIndexingAdapter(self._data)",
+     "note": "Buggy version IndexVariable.__init__: signature (dims, data, attrs=None, encoding=None, fastpath=False); validates ndim==1 and wraps non-PandasIndexingAdapter data in PandasIndexingAdapter regardless of fastpath.",
+     "round": 9
+    },
+    {
+     "id": "E4",
+     "kind": "tool_result",
+     "role": "specification",
+     "result_id": "C32",
+     "tool": "get_source",
+     "tool_args": {
+      "file": "/tmp/sdsl_work/buggy_repo/xarray/core/variable.py",
+      "start": 2878,
+      "end": 2890
+     },
+     "content": "/tmp/sdsl_work/buggy_repo/xarray/core/variable.py:2882|     def to_index_variable(self):\n/tmp/sdsl_work/buggy_repo/xarray/core/variable.py:2883|         \"\"\"Return this variable as an xarray.IndexVariable\"\"\"\n/tmp/sdsl_work/buggy_repo/xarray/core/variable.py:2884|         return self",
+     "note": "Buggy version IndexVariable.to_index_variable returns `self` (no copy), so mutating .dims on the result mutates the original object.",
+     "round": 9
+    },
+    {
+     "id": "E5",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C42",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/probe_buggy_variable.py"
+     },
+     "content": "IndexVariable.to_index_variable() is self: True\nVariable.to_index_variable() is self: False\nafter res.dims = ('y',): original iv2.dims = ('y',)  res.dims = ('y',)\nIndexVariable.__init__ signature: (self, dims, data, attrs=None, encoding=None, fastpath=False)\nVariable.__init__ signature: (self, dims, data, attrs=None, encoding=None, fastpath=False)\nIndexVariable('x', np.array) _data type: PandasIndexingAdapter\nIndexVariable(..., fastpath=True) _data type: PandasIndexingAdapter\n2-D IndexVariable raised: ValueError IndexVariable objects must be 1-dimensional\nVariable('x', object array) dtype: object same object: False\nVariable('x', object array, fastpath=True) dtype: object same object: True\nVariable('x', datetime64[D]) dtype: datetime64[ns] same object: False\nVariable('x', datetime64[D], fastpath=True) dtype: datetime64[D] same object: True\nds2['lev'].dims before: ('z',) after: ('lev',) | ds2.dims: {'z': 11} | swapped.dims: {'lev': 11}",
+     "note": "Run against the buggy repo (/tmp/sdsl_work/buggy_repo on sys.path): IndexVariable.to_index_variable() returns self and mutating .dims on it changes the original; IndexVariable.__init__ signature confirmed and it wraps data in PandasIndexingAdapter with or without fastpath, and raises ValueError for 2-D; fastpath=False vs True changes representation for object and datetime64[D] arrays (new object, ns coercion); the buggy swap_dims mutates ds2['lev'].dims from ('z',) to ('lev',) while ds2.dims stays {'z': 11}.",
+     "round": 9,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E6",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C33",
+     "tool": "get_source",
+     "tool_args": {
+      "file": "/tmp/sdsl_work/buggy_repo/xarray/core/dataset.py",
+      "start": 3765,
+      "end": 3792
+     },
+     "content": "/tmp/sdsl_work/buggy_repo/xarray/core/dataset.py:3775|                 var = v.to_index_variable()\n/tmp/sdsl_work/buggy_repo/xarray/core/dataset.py:3776|                 var.dims = dims",
+     "note": "Buggy swap_dims: `var = v.to_index_variable()` then `var.dims = dims`; combined with IndexVariable.to_index_variable returning self, this mutates the original variable's dims.",
+     "round": 9
+    },
+    {
+     "id": "E7",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C40",
+     "tool": "get_source",
+     "tool_args": {
+      "file": "/tmp/sdsl_work/buggy_repo/xarray/core/variable.py",
+      "start": 555,
+      "end": 600
+     },
+     "content": "/tmp/sdsl_work/buggy_repo/xarray/core/variable.py:577|     @dims.setter\n/tmp/sdsl_work/buggy_repo/xarray/core/variable.py:578|     def dims(self, value: str | Iterable[Hashable]) -> None:\n/tmp/sdsl_work/buggy_repo/xarray/core/variable.py:579|         self._dims = self._parse_dimensions(value)",
+     "note": "Buggy version: the `dims` setter assigns `self._dims` in place, so `var.dims = dims` on the object returned by IndexVariable.to_index_variable (which is `self`) mutates the original variable.",
+     "round": 9
+    }
+   ],
+   "new_evidence_ids": [
+    "E1",
+    "E2",
+    "E3",
+    "E4",
+    "E5",
+    "E6",
+    "E7"
+   ],
+   "errors": [],
+   "seconds": 32.8
+  },
+  {
+   "request": "Run these scenarios against the CANDIDATE (patched) code in /testbed and report exact outputs/exceptions. Use real code execution.\n\nScenario A (dask / chunked data): \n```\nimport numpy as np, xarray as xr\nds = xr.Dataset({\"y\": (\"z\", np.arange(11.0)), \"lev\": (\"z\", np.arange(11)*10)})\ndsc = ds.chunk({\"z\": 3})\nprint(type(dsc[\"y\"].variable._data))\ntry:\n    r = dsc.swap_dims(z=\"lev\")\n    print(\"OK\", r)\nexcept Exception as e:\n    print(\"EXC\", type(e).__name__, e)\n```\nAlso print `type(ds[\"y\"].variable._data)` for the unchunked case.\n\nScenario B (lazy backend data): construct a Variable whose _data is an xarray.core.indexing.LazilyIndexedArray (e.g. `xr.core.indexing.LazilyIndexedArray(np.arange(11.0))`), put it in a Dataset as a data variable along dim z, then call swap_dims(z=\"lev\") and report the exception. Also try MemoryCachedArray and CopyOnWriteArray wrappers.\n\nScenario C (dtype preservation): \n```\nimport numpy as np, xarray as xr\nds = xr.Dataset({\"y\": (\"z\", np.arange(11.0))}, coords={\"lev\": (\"z\", np.arange(11).astype(\"datetime64[D]\"))})\nprint(\"before\", ds[\"lev\"].dtype)\nr = ds.swap_dims(z=\"lev\")\nprint(\"after\", r[\"lev\"].dtype, r[\"y\"].dtype)\n```\nAlso test an object-dtype coordinate: coords={\"lev\": (\"z\", np.array([f\"a{i}\" for i in range(11)], dtype=object))} and a timedelta64 coordinate, and a float32 data variable, and a bool variable. Report dtypes before/after for both the buggy repo (/tmp/sdsl_work/buggy_repo on sys.path) and the candidate (/testbed), so I can compare.\n\nScenario D: does the candidate's swap_dims still share data with the source (i.e. is the copy observable)? Check `np.shares_memory(ds['y'].values, r['y'].values)` for buggy vs candidate.\n\nReport exact outputs.",
+   "ended_by": "report",
+   "rounds": 15,
+   "report": {
+    "summary": "All runs used real code execution (scripts in /tmp/sdsl_work, run with run_python; candidate = /testbed, buggy = /tmp/sdsl_work/buggy_repo on sys.path). dask 2022.8.1 is installed.\n\nSCENARIO A (dask/chunked) \u2014 candidate (/testbed), exit 0:\n  unchunked ds['y'].variable._data type: <class 'numpy.ndarray'>\n  chunked dsc['y'].variable._data type: <class 'dask.array.core.Array'>\n  OK <xarray.Dataset> Dimensions: (lev: 11) ... y (lev) float64 dask.array<chunksize=(3,), meta=np.ndarray>\n  => no exception; dask arrays do have `.copy()`, so the patch works here. Buggy output identical (OK).\n\nSCENARIO B (lazy backend data) \u2014 candidate (/testbed), exit 0:\n  [LazilyIndexedArray] dsb['y'].variable._data type: LazilyIndexedArray -> EXC AttributeError 'LazilyIndexedArray' object has no attribute 'copy'\n  [MemoryCachedArray] ... -> EXC AttributeError 'MemoryCachedArray' object has no attribute 'copy'\n  [CopyOnWriteArray] ... -> EXC AttributeError 'CopyOnWriteArray' object has no attribute 'copy'\n  Buggy (/tmp/sdsl_work/buggy_repo): all three OK, e.g. \"[LazilyIndexedArray] OK {'lev': 11} LazilyIndexedArray\", \"[MemoryCachedArray] OK {'lev': 11} MemoryCachedArray\", \"[CopyOnWriteArray] OK {'lev': 11} CopyOnWriteArray\".\n  Real backend check (scipy engine, netCDF file written then xr.open_dataset):\n   candidate: opened['y'].variable._data type: MemoryCachedArray (repr: MemoryCachedArray(array=CopyOnWriteArray(array=LazilyIndexedArray(array=<xarray.backends.scipy_.ScipyArrayWrapper ...)))) -> \"open_dataset swap_dims EXC AttributeError 'MemoryCachedArray' object has no attribute 'copy'\"; cache=False -> CopyOnWriteArray -> \"EXC AttributeError 'CopyOnWriteArray' object has no attribute 'copy'\"; chunked-lazy -> dask Array -> OK {'lev': 11}; .load() -> ndarray -> OK {'lev': 11}.\n   buggy: same _data types, but all four cases OK ({'lev': 11}).\n\nSCENARIO C (dtype preservation) \u2014 candidate vs buggy, exit 0 both:\n  Plain (non-fastpath) construction, candidate and buggy outputs are IDENTICAL:\n   [datetime64[D] coord] lev dtype datetime64[ns] -> datetime64[ns] | y float64 -> float64 | lev _data ndarray -> PandasIndexingAdapter | y _data ndarray -> ndarray\n   [object coord] object -> object; [timedelta64 coord] timedelta64[ns] -> timedelta64[ns]; [float32 data var] float32 -> float32; [bool data var] bool -> bool; [object data var] object -> object (all with lev int64 -> int64).\n  With fastpath=True Variables (so the raw dtype actually reaches the Dataset), candidate vs buggy DIFFER:\n   candidate: [fastpath Variable datetime64[D]] in Dataset y dtype: datetime64[D] -> after swap y dtype: datetime64[ns] | _data dtype: datetime64[ns]\n   buggy:     [fastpath Variable datetime64[D]] in Dataset y dtype: datetime64[D] -> after swap y dtype: datetime64[D] | _data dtype: datetime64[D]\n   candidate: [fastpath Variable object datetimes] in Dataset y dtype: object -> after swap y dtype: datetime64[ns] | values dtype: datetime64[ns]\n   buggy:     [fastpath Variable object datetimes] in Dataset y dtype: object -> after swap y dtype: object | values dtype: object\n   candidate: [fastpath coord datetime64[D]] lev dtype before: datetime64[D] -> after: datetime64[ns] | _data type: PandasIndexingAdapter | values dtype: datetime64[ns]\n   buggy:     [fastpath coord datetime64[D]] lev dtype before: datetime64[D] -> after: datetime64[D] | _data type: PandasIndexingAdapter | values dtype: datetime64[D]\n   (object-string coord: object -> object in both.)\n  Extra candidate-only checks: masked array data var float64 -> float64 (values [0..9, nan]); attrs/encoding preserved ({'units': 'm'}, {'dtype': 'float32'}); scalar coords/data vars (ndarray _data, has copy=True) swap fine.\n\nSCENARIO D (data sharing) \u2014 candidate (/testbed):\n  shares_memory(ds['y'].values, r['y'].values): False\n  shares_memory(ds['lev'].values, r['lev'].values): False\n  ds['y'].variable._data is r['y'].variable._data: False\n  ds['lev'].variable._data is r['lev'].variable._data: False\n  r['lev'].variable._data type: PandasIndexingAdapter ; ds['lev'].variable._data type: ndarray\n  Buggy (/tmp/sdsl_work/buggy_repo):\n  shares_memory(ds['y'].values, r['y'].values): True\n  shares_memory(ds['lev'].values, r['lev'].values): True\n  ds['y'].variable._data is r['y'].variable._data: True\n  ds['lev'].variable._data is r['lev'].variable._data: False\n  => the candidate's copy is observable: no memory sharing for data variables, whereas the buggy version shares memory.\n\nAlso: the issue reproduction script /tmp/repro/reproduce.py run against /testbed prints \"The original Dataset was not modified. BUG_NOT_REPRODUCED\" (ds2['lev'].dims stays ('z',) after swap_dims).",
+    "evidence_ids": [
+     "E8",
+     "E9",
+     "E10",
+     "E11",
+     "E12",
+     "E13",
+     "E14",
+     "E15",
+     "E16"
+    ]
+   },
+   "summary": "All runs used real code execution (scripts in /tmp/sdsl_work, run with run_python; candidate = /testbed, buggy = /tmp/sdsl_work/buggy_repo on sys.path). dask 2022.8.1 is installed.\n\nSCENARIO A (dask/chunked) \u2014 candidate (/testbed), exit 0:\n  unchunked ds['y'].variable._data type: <class 'numpy.ndarray'>\n  chunked dsc['y'].variable._data type: <class 'dask.array.core.Array'>\n  OK <xarray.Dataset> Dimensions: (lev: 11) ... y (lev) float64 dask.array<chunksize=(3,), meta=np.ndarray>\n  => no exception; dask arrays do have `.copy()`, so the patch works here. Buggy output identical (OK).\n\nSCENARIO B (lazy backend data) \u2014 candidate (/testbed), exit 0:\n  [LazilyIndexedArray] dsb['y'].variable._data type: LazilyIndexedArray -> EXC AttributeError 'LazilyIndexedArray' object has no attribute 'copy'\n  [MemoryCachedArray] ... -> EXC AttributeError 'MemoryCachedArray' object has no attribute 'copy'\n  [CopyOnWriteArray] ... -> EXC AttributeError 'CopyOnWriteArray' object has no attribute 'copy'\n  Buggy (/tmp/sdsl_work/buggy_repo): all three OK, e.g. \"[LazilyIndexedArray] OK {'lev': 11} LazilyIndexedArray\", \"[MemoryCachedArray] OK {'lev': 11} MemoryCachedArray\", \"[CopyOnWriteArray] OK {'lev': 11} CopyOnWriteArray\".\n  Real backend check (scipy engine, netCDF file written then xr.open_dataset):\n   candidate: opened['y'].variable._data type: MemoryCachedArray (repr: MemoryCachedArray(array=CopyOnWriteArray(array=LazilyIndexedArray(array=<xarray.backends.scipy_.ScipyArrayWrapper ...)))) -> \"open_dataset swap_dims EXC AttributeError 'MemoryCachedArray' object has no attribute 'copy'\"; cache=False -> CopyOnWriteArray -> \"EXC AttributeError 'CopyOnWriteArray' object has no attribute 'copy'\"; chunked-lazy -> dask Array -> OK {'lev': 11}; .load() -> ndarray -> OK {'lev': 11}.\n   buggy: same _data types, but all four cases OK ({'lev': 11}).\n\nSCENARIO C (dtype preservation) \u2014 candidate vs buggy, exit 0 both:\n  Plain (non-fastpath) construction, candidate and buggy outputs are IDENTICAL:\n   [datetime64[D] coord] lev dtype datetime64[ns] -> datetime64[ns] | y float64 -> float64 | lev _data ndarray -> PandasIndexingAdapter | y _data ndarray -> ndarray\n   [object coord] object -> object; [timedelta64 coord] timedelta64[ns] -> timedelta64[ns]; [float32 data var] float32 -> float32; [bool data var] bool -> bool; [object data var] object -> object (all with lev int64 -> int64).\n  With fastpath=True Variables (so the raw dtype actually reaches the Dataset), candidate vs buggy DIFFER:\n   candidate: [fastpath Variable datetime64[D]] in Dataset y dtype: datetime64[D] -> after swap y dtype: datetime64[ns] | _data dtype: datetime64[ns]\n   buggy:     [fastpath Variable datetime64[D]] in Dataset y dtype: datetime64[D] -> after swap y dtype: datetime64[D] | _data dtype: datetime64[D]\n   candidate: [fastpath Variable object datetimes] in Dataset y dtype: object -> after swap y dtype: datetime64[ns] | values dtype: datetime64[ns]\n   buggy:     [fastpath Variable object datetimes] in Dataset y dtype: object -> after swap y dtype: object | values dtype: object\n   candidate: [fastpath coord datetime64[D]] lev dtype before: datetime64[D] -> after: datetime64[ns] | _data type: PandasIndexingAdapter | values dtype: datetime64[ns]\n   buggy:     [fastpath coord datetime64[D]] lev dtype before: datetime64[D] -> after: datetime64[D] | _data type: PandasIndexingAdapter | values dtype: datetime64[D]\n   (object-string coord: object -> object in both.)\n  Extra candidate-only checks: masked array data var float64 -> float64 (values [0..9, nan]); attrs/encoding preserved ({'units': 'm'}, {'dtype': 'float32'}); scalar coords/data vars (ndarray _data, has copy=True) swap fine.\n\nSCENARIO D (data sharing) \u2014 candidate (/testbed):\n  shares_memory(ds['y'].values, r['y'].values): False\n  shares_memory(ds['lev'].values, r['lev'].values): False\n  ds['y'].variable._data is r['y'].variable._data: False\n  ds['lev'].variable._data is r['lev'].variable._data: False\n  r['lev'].variable._data type: PandasIndexingAdapter ; ds['lev'].variable._data type: ndarray\n  Buggy (/tmp/sdsl_work/buggy_repo):\n  shares_memory(ds['y'].values, r['y'].values): True\n  shares_memory(ds['lev'].values, r['lev'].values): True\n  ds['y'].variable._data is r['y'].variable._data: True\n  ds['lev'].variable._data is r['lev'].variable._data: False\n  => the candidate's copy is observable: no memory sharing for data variables, whereas the buggy version shares memory.\n\nAlso: the issue reproduction script /tmp/repro/reproduce.py run against /testbed prints \"The original Dataset was not modified. BUG_NOT_REPRODUCED\" (ds2['lev'].dims stays ('z',) after swap_dims).",
+   "unclear": null,
+   "evidence": [],
+   "new_evidence_ids": [],
+   "errors": [],
+   "seconds": 72.9
+  },
+  {
+   "request": "In the candidate version, Dataset.swap_dims builds `IndexVariable(dims, v._data.copy(), v._attrs, v._encoding)` and `Variable(dims, v._data.copy(), v._attrs, v._encoding)`. I want to know whether the `encoding` attribute of the resulting variables differs from the buggy version. Show the source of the `encoding` property/setter and the `attrs` property/setter in xarray/core/variable.py (both versions if they differ), and explain: if `v._encoding` is an empty dict `{}` vs `None`, what does the new Variable's `_encoding` end up as? Also: in the buggy version, `IndexVariable.to_index_variable()` returns `self`, so the returned variable shares the SAME `_encoding` dict object as the source; in the candidate a new object is created. Does the encoding setter copy the dict (e.g. `self._encoding = dict(value)`) or store the reference? Report the exact code.",
+   "ended_by": "report",
+   "rounds": 10,
+   "report": {
+    "evidence_ids": [
+     "E8",
+     "E9",
+     "E10",
+     "E11",
+     "E12",
+     "E13",
+     "E14",
+     "E15"
+    ],
+    "summary": "ENCODING/ATTRS SOURCE (identical in candidate and buggy; E8 = /testbed xarray/core/variable.py:871-894, E9 = same lines in /tmp/sdsl_work/buggy_repo):\n\n    @property\n    def attrs(self) -> dict[Hashable, Any]:\n        \"\"\"Dictionary of local attributes on this variable.\"\"\"\n        if self._attrs is None:\n            self._attrs = {}\n        return self._attrs\n\n    @attrs.setter\n    def attrs(self, value: Mapping[Any, Any]) -> None:\n        self._attrs = dict(value)\n\n    @property\n    def encoding(self):\n        \"\"\"Dictionary of encodings on this variable.\"\"\"\n        if self._encoding is None:\n            self._encoding = {}\n        return self._encoding\n\n    @encoding.setter\n    def encoding(self, value):\n        try:\n            self._encoding = dict(value)\n        except ValueError:\n            raise ValueError(\"encoding must be castable to a dictionary\")\n\nSo the setter COPIES the dict (`self._encoding = dict(value)`), it does not store the reference. The getter lazily materializes `{}` when `_encoding is None` (and mutates the object as a side effect).\n\nVariable.__init__ (E1, lines 321-326) sets `self._attrs = None; self._encoding = None` and only calls the setters `if attrs is not None` / `if encoding is not None`. Therefore:\n- `v._encoding is None` -> new Variable's `_encoding` stays `None` (no dict created).\n- `v._encoding == {}` -> setter runs `dict({})`, so the new Variable gets a NEW empty dict (not the same object).\n- non-empty dict -> new Variable gets a NEW dict with the same contents.\nRuntime confirmation (E10 candidate / E11 buggy, identical): `Variable(encoding=None) -> _encoding = None (is None: True, is same object as input: True)`; `Variable(encoding={}) -> _encoding = {} (is None: False, is same object as input: False)`; `Variable(encoding={'dtype': 'float32'}) -> ... is same object as input: False`; same for IndexVariable.\n\nSHARING IN THE BUGGY VERSION: `IndexVariable.to_index_variable()` returns `self` (E4), so the returned variable shares the SAME `_encoding`/`_attrs` dict objects as the source. Runtime (E10/E11): `IndexVariable.to_index_variable() is self: True | _encoding is source's: True | _attrs is source's: True`. By contrast `Variable.to_index_variable`/`to_base_variable` construct new objects with fastpath=True, so the setters copy: `_encoding is source's: False | _attrs is source's: False`.\n\nOBSERVED DIFFERENCE IN swap_dims (2-D dataset with an untouched dim coord 'w', E12 candidate vs E13 buggy):\n- candidate: `w: same variable object: False | _encoding is source's: False | _attrs is source's: False | out._encoding={'dtype': 'int32'} | out._attrs={'axis': 'Y'}`; after mutating the result, `source ds.variables['w']._encoding: {'dtype': 'int32'} | _attrs: {'axis': 'Y'}` (source unchanged).\n- buggy: `w: same variable object: True | _encoding is source's: True | _attrs is source's: True`; after mutating the result, `source ds.variables['w']._encoding: {'dtype': 'int64'} | _attrs: {'axis': 'CHANGED'}` (source mutated).\n- For data variables in both versions: `y: same variable object: False | _encoding is source's: True | _attrs is source's: False | out._encoding=None | out._attrs={}` \u2014 i.e. when the source `_encoding` is None the result's `_encoding` is also None (same singleton None), and attrs are copied by the setter.\n\nNone-vs-{} through swap_dims (E14 candidate / E15 buggy, identical): source `_encoding` None for both 'y' and 'lev'; result `r2.variables['y']._encoding: None`, result `r2.variables['lev']._encoding: {}` (the new dim coord is built by `create_default_index_implicit`, which yields `IndexVariable _encoding={} _attrs={}`). So the candidate does not change the None/{} outcome of swap_dims in these cases; the observable encoding difference is only the identity/sharing of the dicts (candidate copies, buggy shares for variables that go through `IndexVariable.to_index_variable()`)."
+   },
+   "summary": "ENCODING/ATTRS SOURCE (identical in candidate and buggy; E8 = /testbed xarray/core/variable.py:871-894, E9 = same lines in /tmp/sdsl_work/buggy_repo):\n\n    @property\n    def attrs(self) -> dict[Hashable, Any]:\n        \"\"\"Dictionary of local attributes on this variable.\"\"\"\n        if self._attrs is None:\n            self._attrs = {}\n        return self._attrs\n\n    @attrs.setter\n    def attrs(self, value: Mapping[Any, Any]) -> None:\n        self._attrs = dict(value)\n\n    @property\n    def encoding(self):\n        \"\"\"Dictionary of encodings on this variable.\"\"\"\n        if self._encoding is None:\n            self._encoding = {}\n        return self._encoding\n\n    @encoding.setter\n    def encoding(self, value):\n        try:\n            self._encoding = dict(value)\n        except ValueError:\n            raise ValueError(\"encoding must be castable to a dictionary\")\n\nSo the setter COPIES the dict (`self._encoding = dict(value)`), it does not store the reference. The getter lazily materializes `{}` when `_encoding is None` (and mutates the object as a side effect).\n\nVariable.__init__ (E1, lines 321-326) sets `self._attrs = None; self._encoding = None` and only calls the setters `if attrs is not None` / `if encoding is not None`. Therefore:\n- `v._encoding is None` -> new Variable's `_encoding` stays `None` (no dict created).\n- `v._encoding == {}` -> setter runs `dict({})`, so the new Variable gets a NEW empty dict (not the same object).\n- non-empty dict -> new Variable gets a NEW dict with the same contents.\nRuntime confirmation (E10 candidate / E11 buggy, identical): `Variable(encoding=None) -> _encoding = None (is None: True, is same object as input: True)`; `Variable(encoding={}) -> _encoding = {} (is None: False, is same object as input: False)`; `Variable(encoding={'dtype': 'float32'}) -> ... is same object as input: False`; same for IndexVariable.\n\nSHARING IN THE BUGGY VERSION: `IndexVariable.to_index_variable()` returns `self` (E4), so the returned variable shares the SAME `_encoding`/`_attrs` dict objects as the source. Runtime (E10/E11): `IndexVariable.to_index_variable() is self: True | _encoding is source's: True | _attrs is source's: True`. By contrast `Variable.to_index_variable`/`to_base_variable` construct new objects with fastpath=True, so the setters copy: `_encoding is source's: False | _attrs is source's: False`.\n\nOBSERVED DIFFERENCE IN swap_dims (2-D dataset with an untouched dim coord 'w', E12 candidate vs E13 buggy):\n- candidate: `w: same variable object: False | _encoding is source's: False | _attrs is source's: False | out._encoding={'dtype': 'int32'} | out._attrs={'axis': 'Y'}`; after mutating the result, `source ds.variables['w']._encoding: {'dtype': 'int32'} | _attrs: {'axis': 'Y'}` (source unchanged).\n- buggy: `w: same variable object: True | _encoding is source's: True | _attrs is source's: True`; after mutating the result, `source ds.variables['w']._encoding: {'dtype': 'int64'} | _attrs: {'axis': 'CHANGED'}` (source mutated).\n- For data variables in both versions: `y: same variable object: False | _encoding is source's: True | _attrs is source's: False | out._encoding=None | out._attrs={}` \u2014 i.e. when the source `_encoding` is None the result's `_encoding` is also None (same singleton None), and attrs are copied by the setter.\n\nNone-vs-{} through swap_dims (E14 candidate / E15 buggy, identical): source `_encoding` None for both 'y' and 'lev'; result `r2.variables['y']._encoding: None`, result `r2.variables['lev']._encoding: {}` (the new dim coord is built by `create_default_index_implicit`, which yields `IndexVariable _encoding={} _attrs={}`). So the candidate does not change the None/{} outcome of swap_dims in these cases; the observable encoding difference is only the identity/sharing of the dicts (candidate copies, buggy shares for variables that go through `IndexVariable.to_index_variable()`).",
+   "unclear": null,
+   "evidence": [
+    {
+     "id": "E8",
+     "kind": "code",
+     "role": "specification",
+     "file": "xarray/core/variable.py",
+     "start_line": 871,
+     "end_line": 894,
+     "content": "    @property\n    def attrs(self) -> dict[Hashable, Any]:\n        \"\"\"Dictionary of local attributes on this variable.\"\"\"\n        if self._attrs is None:\n            self._attrs = {}\n        return self._attrs\n\n    @attrs.setter\n    def attrs(self, value: Mapping[Any, Any]) -> None:\n        self._attrs = dict(value)\n\n    @property\n    def encoding(self):\n        \"\"\"Dictionary of encodings on this variable.\"\"\"\n        if self._encoding is None:\n            self._encoding = {}\n        return self._encoding\n\n    @encoding.setter\n    def encoding(self, value):\n        try:\n            self._encoding = dict(value)\n        except ValueError:\n            raise ValueError(\"encoding must be castable to a dictionary\")",
+     "note": "Candidate version: attrs property (871-876) lazily creates `{}` when `_attrs is None`; attrs setter (878-880) does `self._attrs = dict(value)` (copies). encoding property (882-887) lazily creates `{}` when `_encoding is None`; encoding setter (889-894) does `self._encoding = dict(value)` inside try/except ValueError -> \"encoding must be castable to a dictionary\". So the setter COPIES the dict, it does not store the reference.",
+     "round": 10
+    },
+    {
+     "id": "E9",
+     "kind": "tool_result",
+     "role": "specification",
+     "result_id": "C59",
+     "tool": "get_source",
+     "tool_args": {
+      "file": "/tmp/sdsl_work/buggy_repo/xarray/core/variable.py",
+      "start": 855,
+      "end": 900
+     },
+     "content": "/tmp/sdsl_work/buggy_repo/xarray/core/variable.py:871|     @property\n/tmp/sdsl_work/buggy_repo/xarray/core/variable.py:872|     def attrs(self) -> dict[Hashable, Any]:\n/tmp/sdsl_work/buggy_repo/xarray/core/variable.py:873|         \"\"\"Dictionary of local attributes on this variable.\"\"\"\n/tmp/sdsl_work/buggy_repo/xarray/core/variable.py:874|         if self._attrs is None:\n/tmp/sdsl_work/buggy_repo/xarray/core/variable.py:875|             self._attrs = {}\n/tmp/sdsl_work/buggy_repo/xarray/core/variable.py:876|         return self._attrs\n/tmp/sdsl_work/buggy_repo/xarray/core/variable.py:877| \n/tmp/sdsl_work/buggy_repo/xarray/core/variable.py:878|     @attrs.setter\n/tmp/sdsl_work/buggy_repo/xarray/core/variable.py:879|     def attrs(self, value: Mapping[Any, Any]) -> None:\n/tmp/sdsl_work/buggy_repo/xarray/core/variable.py:880|         self._attrs = dict(value)\n/tmp/sdsl_work/buggy_repo/xarray/core/variable.py:881| \n/tmp/sdsl_work/buggy_repo/xarray/core/variable.py:882|     @property\n/tmp/sdsl_work/buggy_repo/xarray/core/variable.py:883|     def encoding(self):\n/tmp/sdsl_work/buggy_repo/xarray/core/variable.py:884|         \"\"\"Dictionary of encodings on this variable.\"\"\"\n/tmp/sdsl_work/buggy_repo/xarray/core/variable.py:885|         if self._encoding is None:\n/tmp/sdsl_work/buggy_repo/xarray/core/variable.py:886|             self._encoding = {}\n/tmp/sdsl_work/buggy_repo/xarray/core/variable.py:887|         return self._encoding\n/tmp/sdsl_work/buggy_repo/xarray/core/variable.py:888| \n/tmp/sdsl_work/buggy_repo/xarray/core/variable.py:889|     @encoding.setter\n/tmp/sdsl_work/buggy_repo/xarray/core/variable.py:890|     def encoding(self, value):\n/tmp/sdsl_work/buggy_repo/xarray/core/variable.py:891|         try:\n/tmp/sdsl_work/buggy_repo/xarray/core/variable.py:892|             self._encoding = dict(value)\n/tmp/sdsl_work/buggy_repo/xarray/core/variable.py:893|         except ValueError:\n/tmp/sdsl_work/buggy_repo/xarray/core/variable.py:894|             raise ValueError(\"encoding must be castable to a dictionary\")",
+     "note": "Buggy version: attrs/encoding property+setter are byte-for-byte identical to the candidate version (E17). Setter copies via `dict(value)`.",
+     "round": 10
+    },
+    {
+     "id": "E10",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C61",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/testbed"
+      ],
+      "script": "/tmp/sdsl_work/scenario_encoding.py"
+     },
+     "content": "Variable(encoding=None) -> _encoding = None (is None: True, is same object as input: True)\nVariable(encoding={}) -> _encoding = {} (is None: False, is same object as input: False)\nVariable(encoding={'dtype': 'float32'}) -> _encoding = {'dtype': 'float32'} (is None: False, is same object as input: False)\nIndexVariable(encoding=None) -> _encoding = None (is None: True, is same object as input: True)\nIndexVariable(encoding={}) -> _encoding = {} (is None: False, is same object as input: False)\nIndexVariable(encoding={'dtype': 'float32'}) -> _encoding = {'dtype': 'float32'} (is None: False, is same object as input: False)\n\n-- Variable.to_index_variable / to_base_variable --\nVariable.to_index_variable: _encoding is source's: False | _attrs is source's: False\nVariable.to_base_variable:  _encoding is source's: False | _attrs is source's: False\n\n-- IndexVariable.to_index_variable --\nIndexVariable.to_index_variable() is self: True | _encoding is source's: True | _attrs is source's: True",
+     "note": "Candidate (/testbed) real run: passing encoding=None leaves _encoding None; passing {} or a non-empty dict stores a NEW dict (setter copies, `is same object as input: False`). Variable.to_index_variable/to_base_variable create new dicts; IndexVariable.to_index_variable returns self and therefore shares the same _encoding/_attrs dict objects.",
+     "round": 10,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E11",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C65",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/tmp/sdsl_work/buggy_repo"
+      ],
+      "script": "/tmp/sdsl_work/scenario_encoding.py"
+     },
+     "content": "Variable(encoding=None) -> _encoding = None (is None: True, is same object as input: True)\nVariable(encoding={}) -> _encoding = {} (is None: False, is same object as input: False)\nVariable(encoding={'dtype': 'float32'}) -> _encoding = {'dtype': 'float32'} (is None: False, is same object as input: False)\nIndexVariable(encoding=None) -> _encoding = None (is None: True, is same object as input: True)\nIndexVariable(encoding={}) -> _encoding = {} (is None: False, is same object as input: False)\nIndexVariable(encoding={'dtype': 'float32'}) -> _encoding = {'dtype': 'float32'} (is None: False, is same object as input: False)\n\n-- Variable.to_index_variable / to_base_variable --\nVariable.to_index_variable: _encoding is source's: False | _attrs is source's: False\nVariable.to_base_variable:  _encoding is source's: False | _attrs is source's: False\n\n-- IndexVariable.to_index_variable --\nIndexVariable.to_index_variable() is self: True | _encoding is source's: True | _attrs is source's: True",
+     "note": "Buggy (/tmp/sdsl_work/buggy_repo) real run: identical output to the candidate for the constructor/setter semantics and for to_index_variable/to_base_variable identity.",
+     "round": 10,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E12",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C67",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/testbed"
+      ],
+      "script": "/tmp/sdsl_work/scenario_encoding3.py"
+     },
+     "content": "w: same variable object: False | _encoding is source's: False | _attrs is source's: False | out._encoding={'dtype': 'int32'} | out._attrs={'axis': 'Y'}\nz: same variable object: False | _encoding is source's: False | _attrs is source's: False | out._encoding={'dtype': 'int16'} | out._attrs={'axis': 'Z'}\nlev: same variable object: False | _encoding is source's: False | _attrs is source's: False | out._encoding={} | out._attrs={}\ny: same variable object: False | _encoding is source's: True | _attrs is source's: False | out._encoding=None | out._attrs={}\n\nafter mutating result['w'] encoding/attrs:\n  source ds.variables['w']._encoding: {'dtype': 'int32'} | _attrs: {'axis': 'Y'}\n  result r.variables['w']._encoding: {'dtype': 'int64'} | _attrs: {'axis': 'CHANGED'}",
+     "note": "Candidate (/testbed) real run of swap_dims on a 2-D dataset: for the untouched dim coord 'w' the result gets a NEW variable with a COPIED encoding/attrs dict (mutating the result does not change the source). For the data variable 'y' the result's _encoding is the SAME object as the source's (both None here, since `Variable(dims, data, attrs, encoding)` with encoding=None leaves _encoding None).",
+     "round": 10,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E13",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C68",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/tmp/sdsl_work/buggy_repo"
+      ],
+      "script": "/tmp/sdsl_work/scenario_encoding3.py"
+     },
+     "content": "w: same variable object: True | _encoding is source's: True | _attrs is source's: True | out._encoding={'dtype': 'int32'} | out._attrs={'axis': 'Y'}\nz: same variable object: False | _encoding is source's: False | _attrs is source's: False | out._encoding={'dtype': 'int16'} | out._attrs={'axis': 'Z'}\nlev: same variable object: False | _encoding is source's: False | _attrs is source's: False | out._encoding={} | out._attrs={}\ny: same variable object: False | _encoding is source's: True | _attrs is source's: False | out._encoding=None | out._attrs={}\n\nafter mutating result['w'] encoding/attrs:\n  source ds.variables['w']._encoding: {'dtype': 'int64'} | _attrs: {'axis': 'CHANGED'}\n  result r.variables['w']._encoding: {'dtype': 'int64'} | _attrs: {'axis': 'CHANGED'}",
+     "note": "Buggy (/tmp/sdsl_work/buggy_repo) real run of the same script: for the untouched dim coord 'w' the result variable IS the source variable (IndexVariable.to_index_variable returns self), so encoding/attrs are shared and mutating the result changes the source. For data variable 'y' the result's _encoding is also the same object as the source's (None).",
+     "round": 10,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E14",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C63",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/testbed"
+      ],
+      "script": "/tmp/sdsl_work/scenario_encoding2.py"
+     },
+     "content": "source ds2.variables['y']._encoding: None | _attrs: {}\nsource ds2.variables['lev']._encoding: None | _attrs: {}\nresult r2.variables['y']._encoding: None | _attrs: {}\nresult r2.variables['lev']._encoding: {} | _attrs: {}\nresult r2.variables['lev'] type: IndexVariable\n\nIndexVariable('lev', data) _encoding: None | _attrs: None\ncreate_default_index_implicit -> 'lev': type=IndexVariable _encoding={} _attrs={}",
+     "note": "Candidate (/testbed) real run: with source _encoding None, the result's data variable 'y' keeps _encoding None, while the new dim coord 'lev' ends up with _encoding {} and _attrs {} because create_default_index_implicit builds a fresh IndexVariable (encoding/attrs default to None then materialized as {}).",
+     "round": 10,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E15",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C64",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/tmp/sdsl_work/buggy_repo"
+      ],
+      "script": "/tmp/sdsl_work/scenario_encoding2.py"
+     },
+     "content": "source ds2.variables['y']._encoding: None | _attrs: {}\nsource ds2.variables['lev']._encoding: None | _attrs: {}\nresult r2.variables['y']._encoding: None | _attrs: {}\nresult r2.variables['lev']._encoding: {} | _attrs: {}\nresult r2.variables['lev'] type: IndexVariable\n\nIndexVariable('lev', data) _encoding: None | _attrs: None\ncreate_default_index_implicit -> 'lev': type=IndexVariable _encoding={} _attrs={}",
+     "note": "Buggy (/tmp/sdsl_work/buggy_repo) real run: identical output to the candidate for the None-encoding case (result 'y' _encoding None, result 'lev' _encoding {}).",
+     "round": 10,
+     "exercises": "real_code"
+    }
+   ],
+   "new_evidence_ids": [
+    "E8",
+    "E9",
+    "E10",
+    "E11",
+    "E12",
+    "E13",
+    "E14",
+    "E15"
+   ],
+   "errors": [],
+   "seconds": 240.0
+  },
+  {
+   "request": "Two checks, using real code execution.\n\nCHECK 1 \u2014 reachability of the AttributeError in ordinary user workflows on the CANDIDATE (/testbed):\n(a) Write a small netCDF file with scipy engine containing dim 'z' with data var 'y' and a 1-D coord 'lev' along 'z'. Then `ds = xr.open_dataset(path)` and call `ds.swap_dims(z=\"lev\")` \u2014 report exception type/message. Also do the same via `xr.open_dataarray`/`ds[\"y\"].swap_dims(z=\"lev\")` (DataArray.swap_dims) and report.\n(b) Same but with `xr.open_dataset(path, cache=False)`.\n(c) Same but after `.load()`.\n(d) Also test `xr.open_dataset(path).swap_dims(z=\"lev\")` where the file is opened with engine=\"h5netcdf\" if available.\nCompare each against the buggy repo (/tmp/sdsl_work/buggy_repo on sys.path) and report a table of results.\n\nCHECK 2 \u2014 does the existing xarray test suite catch this? Search the xarray test files (xarray/tests/) for tests that call swap_dims on lazily-loaded / open_dataset data, or that use swap_dims together with open_dataset / LazilyIndexedArray / MemoryCachedArray. Then actually RUN the relevant existing tests on the candidate, e.g.:\n  python -m pytest xarray/tests/test_dataset.py -k \"swap_dims\" -q\n  python -m pytest xarray/tests/test_dataarray.py -k \"swap_dims\" -q\n  python -m pytest xarray/tests/test_backends.py -k \"swap_dims\" -q\nand report pass/fail counts and any failure messages. Also grep for \"swap_dims\" in xarray/tests/test_backends.py and report the test names found.",
+   "ended_by": "report",
+   "rounds": 15,
+   "report": {
+    "evidence_ids": [
+     "E16",
+     "E17",
+     "E18",
+     "E19",
+     "E20",
+     "E21",
+     "E22",
+     "E23",
+     "E24",
+     "E25"
+    ],
+    "summary": "CHECK 1 \u2014 reachability on the CANDIDATE (/testbed), real runs (script /tmp/sdsl_work/check1_reachability.py, exit 0; file written with engine=\"scipy\", dim 'z', data var 'y', 1-D coord 'lev' along 'z'):\n\n| case | candidate /testbed | buggy /tmp/sdsl_work/buggy_repo |\n|---|---|---|\n| (a) xr.open_dataset(path, engine=\"scipy\") -> ds.swap_dims(z=\"lev\") | EXC AttributeError: 'MemoryCachedArray' object has no attribute 'copy' | OK dims={'lev': 11} |\n| (a) ds[\"y\"].swap_dims(z=\"lev\") (DataArray.swap_dims) | EXC AttributeError: 'MemoryCachedArray' object has no attribute 'copy' | EXC ValueError: dictionary update sequence element #0 has length 3; 2 is required |\n| (a2) xr.open_dataarray(path, engine=\"scipy\").swap_dims(z=\"lev\") | EXC AttributeError: 'MemoryCachedArray' object has no attribute 'copy' | EXC ValueError: dictionary update sequence element #0 has length 3; 2 is required |\n| (b) xr.open_dataset(path, cache=False).swap_dims(z=\"lev\") | EXC AttributeError: 'CopyOnWriteArray' object has no attribute 'copy' | OK dims={'lev': 11} |\n| (b) cache=False ds[\"y\"].swap_dims(z=\"lev\") | EXC AttributeError: 'CopyOnWriteArray' object has no attribute 'copy' | EXC ValueError: dictionary update sequence element #0 has length 3; 2 is required |\n| (c) xr.open_dataset(path).load().swap_dims(z=\"lev\") | OK dims={'lev': 11} | OK dims={'lev': 11} |\n| (c) .load() then ds[\"y\"].swap_dims(z=\"lev\") | EXC ValueError: dictionary update sequence element #0 has length 3; 2 is required | EXC ValueError: dictionary update sequence element #0 has length 3; 2 is required |\n| (d) engine=\"h5netcdf\" (available: True) ds.swap_dims(z=\"lev\") | EXC AttributeError: 'MemoryCachedArray' object has no attribute 'copy' | OK dims={'lev': 11} |\n| (d) h5netcdf ds[\"y\"].swap_dims(z=\"lev\") | EXC AttributeError: 'MemoryCachedArray' object has no attribute 'copy' | EXC ValueError: dictionary update sequence element #0 has length 3; 2 is required |\n| (d) h5netcdf cache=False ds.swap_dims(z=\"lev\") | EXC AttributeError: 'CopyOnWriteArray' object has no attribute 'copy' | OK dims={'lev': 11} |\n| (d) h5netcdf .load().swap_dims(z=\"lev\") | OK dims={'lev': 11} | OK dims={'lev': 11} |\n\nObserved `_data` types: default open_dataset -> MemoryCachedArray; cache=False -> CopyOnWriteArray; after .load() -> ndarray; h5netcdf same pattern. The DataArray.swap_dims ValueError (\"dictionary update sequence element #0 has length 3; 2 is required\") occurs in BOTH versions and also on in-memory datasets? No \u2014 on an in-memory dataset DataArray.swap_dims is OK in both versions (C74/C79: \"in-memory DataArray.swap_dims OK dims= {'lev': 11}\"); the ValueError is pre-existing for lazily-loaded data in the buggy version too, so it is not introduced by the patch.\n\nCandidate traceback (C74, C76, C82) points at the patched line:\n  File \"/testbed/xarray/core/dataarray.py\", line 2100, in swap_dims\n    ds = self._to_temp_dataset().swap_dims(dims_dict)\n  File \"/testbed/xarray/core/dataset.py\", line 3776, in swap_dims\n    var = IndexVariable(dims, v._data.copy(), v._attrs, v._encoding)\nAttributeError: 'MemoryCachedArray' object has no attribute 'copy'\nNote the failure occurs on the FIRST variable in the loop ('y' is first in ds.variables order ['y','z','lev']), and the source dataset is left unmodified (dims stay {'y': ('z',), 'z': ('z',), 'lev': ('z',)}), i.e. the AttributeError aborts swap_dims entirely for any lazily-opened dataset.\n\nCHECK 2 \u2014 test suite coverage:\n- `search_code_in_file \"swap_dims\" xarray/tests/test_backends.py` -> \"No code matches for 'swap_dims' in 'xarray/tests/test_backends.py' found.\" So there is NO backend test that exercises swap_dims on lazily-loaded data.\n- Existing swap_dims tests are in-memory only: xarray/tests/test_dataset.py:2958 `def test_swap_dims(self)` (Dataset({\"x\": [1,2,3], \"y\": (\"x\", list(\"abc\")), \"z\": 42}) etc., plus a MultiIndex case at 2988-2996) and xarray/tests/test_dataarray.py:1771 `def test_swap_dims(self)` (DataArray(np.random.randn(3), {\"x\": list(\"abc\")}, \"x\"), plus MultiIndex case at 1787-1794). Neither uses open_dataset / LazilyIndexedArray / MemoryCachedArray.\n- Other swap_dims references: xarray/tests/test_dask.py:1643, xarray/tests/test_sparse.py:383 (not backend-lazy).\n- Actual pytest runs on the candidate (/testbed):\n  `python -m pytest xarray/tests/test_dataset.py -k swap_dims -q` -> \"1 passed, 369 deselected in 1.11s\" (exit 0)\n  `python -m pytest xarray/tests/test_dataarray.py -k swap_dims -q` -> \"1 passed, 448 deselected in 0.62s\" (exit 0)\n  (test_backends.py -k swap_dims was not run in this round, but the grep shows zero matching tests there, so it would select nothing.)"
+   },
+   "summary": "CHECK 1 \u2014 reachability on the CANDIDATE (/testbed), real runs (script /tmp/sdsl_work/check1_reachability.py, exit 0; file written with engine=\"scipy\", dim 'z', data var 'y', 1-D coord 'lev' along 'z'):\n\n| case | candidate /testbed | buggy /tmp/sdsl_work/buggy_repo |\n|---|---|---|\n| (a) xr.open_dataset(path, engine=\"scipy\") -> ds.swap_dims(z=\"lev\") | EXC AttributeError: 'MemoryCachedArray' object has no attribute 'copy' | OK dims={'lev': 11} |\n| (a) ds[\"y\"].swap_dims(z=\"lev\") (DataArray.swap_dims) | EXC AttributeError: 'MemoryCachedArray' object has no attribute 'copy' | EXC ValueError: dictionary update sequence element #0 has length 3; 2 is required |\n| (a2) xr.open_dataarray(path, engine=\"scipy\").swap_dims(z=\"lev\") | EXC AttributeError: 'MemoryCachedArray' object has no attribute 'copy' | EXC ValueError: dictionary update sequence element #0 has length 3; 2 is required |\n| (b) xr.open_dataset(path, cache=False).swap_dims(z=\"lev\") | EXC AttributeError: 'CopyOnWriteArray' object has no attribute 'copy' | OK dims={'lev': 11} |\n| (b) cache=False ds[\"y\"].swap_dims(z=\"lev\") | EXC AttributeError: 'CopyOnWriteArray' object has no attribute 'copy' | EXC ValueError: dictionary update sequence element #0 has length 3; 2 is required |\n| (c) xr.open_dataset(path).load().swap_dims(z=\"lev\") | OK dims={'lev': 11} | OK dims={'lev': 11} |\n| (c) .load() then ds[\"y\"].swap_dims(z=\"lev\") | EXC ValueError: dictionary update sequence element #0 has length 3; 2 is required | EXC ValueError: dictionary update sequence element #0 has length 3; 2 is required |\n| (d) engine=\"h5netcdf\" (available: True) ds.swap_dims(z=\"lev\") | EXC AttributeError: 'MemoryCachedArray' object has no attribute 'copy' | OK dims={'lev': 11} |\n| (d) h5netcdf ds[\"y\"].swap_dims(z=\"lev\") | EXC AttributeError: 'MemoryCachedArray' object has no attribute 'copy' | EXC ValueError: dictionary update sequence element #0 has length 3; 2 is required |\n| (d) h5netcdf cache=False ds.swap_dims(z=\"lev\") | EXC AttributeError: 'CopyOnWriteArray' object has no attribute 'copy' | OK dims={'lev': 11} |\n| (d) h5netcdf .load().swap_dims(z=\"lev\") | OK dims={'lev': 11} | OK dims={'lev': 11} |\n\nObserved `_data` types: default open_dataset -> MemoryCachedArray; cache=False -> CopyOnWriteArray; after .load() -> ndarray; h5netcdf same pattern. The DataArray.swap_dims ValueError (\"dictionary update sequence element #0 has length 3; 2 is required\") occurs in BOTH versions and also on in-memory datasets? No \u2014 on an in-memory dataset DataArray.swap_dims is OK in both versions (C74/C79: \"in-memory DataArray.swap_dims OK dims= {'lev': 11}\"); the ValueError is pre-existing for lazily-loaded data in the buggy version too, so it is not introduced by the patch.\n\nCandidate traceback (C74, C76, C82) points at the patched line:\n  File \"/testbed/xarray/core/dataarray.py\", line 2100, in swap_dims\n    ds = self._to_temp_dataset().swap_dims(dims_dict)\n  File \"/testbed/xarray/core/dataset.py\", line 3776, in swap_dims\n    var = IndexVariable(dims, v._data.copy(), v._attrs, v._encoding)\nAttributeError: 'MemoryCachedArray' object has no attribute 'copy'\nNote the failure occurs on the FIRST variable in the loop ('y' is first in ds.variables order ['y','z','lev']), and the source dataset is left unmodified (dims stay {'y': ('z',), 'z': ('z',), 'lev': ('z',)}), i.e. the AttributeError aborts swap_dims entirely for any lazily-opened dataset.\n\nCHECK 2 \u2014 test suite coverage:\n- `search_code_in_file \"swap_dims\" xarray/tests/test_backends.py` -> \"No code matches for 'swap_dims' in 'xarray/tests/test_backends.py' found.\" So there is NO backend test that exercises swap_dims on lazily-loaded data.\n- Existing swap_dims tests are in-memory only: xarray/tests/test_dataset.py:2958 `def test_swap_dims(self)` (Dataset({\"x\": [1,2,3], \"y\": (\"x\", list(\"abc\")), \"z\": 42}) etc., plus a MultiIndex case at 2988-2996) and xarray/tests/test_dataarray.py:1771 `def test_swap_dims(self)` (DataArray(np.random.randn(3), {\"x\": list(\"abc\")}, \"x\"), plus MultiIndex case at 1787-1794). Neither uses open_dataset / LazilyIndexedArray / MemoryCachedArray.\n- Other swap_dims references: xarray/tests/test_dask.py:1643, xarray/tests/test_sparse.py:383 (not backend-lazy).\n- Actual pytest runs on the candidate (/testbed):\n  `python -m pytest xarray/tests/test_dataset.py -k swap_dims -q` -> \"1 passed, 369 deselected in 1.11s\" (exit 0)\n  `python -m pytest xarray/tests/test_dataarray.py -k swap_dims -q` -> \"1 passed, 448 deselected in 0.62s\" (exit 0)\n  (test_backends.py -k swap_dims was not run in this round, but the grep shows zero matching tests there, so it would select nothing.)",
+   "unclear": null,
+   "evidence": [],
+   "new_evidence_ids": [],
+   "errors": [],
+   "seconds": 77.1
+  }
+ ],
+ "investigator_notes": {
+  "index_build": "indexed 400 classes, 5501 functions; 0 files not parsed",
+  "index_build_patched": "indexed 400 classes, 5501 functions; 0 files not parsed",
+  "benzi_fingerprint": {
+   "same": false,
+   "only_local": [
+    "reproduce_swap_dims.py"
+   ],
+   "only_sandbox": [],
+   "different": []
+  },
+  "benzi": "off: local candidate copy differs from the sandbox"
+ },
+ "errors": [],
+ "prompt_version": "desa-reviewer-v2",
+ "prompt_sha256": "49539685a770f96cec7eca9827da239d1fef7a45d825a0d107cea9234e95791f",
+ "phase2_run": "20261212-203055",
+ "models": {
+  "reviewer": "deepseek/deepseek-v4.1-flash-1017",
+  "investigator": "deepseek/deepseek-v4.1-flash-1017"
+ },
+ "seconds": 583.3,
+ "llm_totals": {
+  "calls": 84,
+  "cached_calls": 0,
+  "prompt_tokens": 5248385,
+  "completion_tokens": 72324,
+  "reasoning_tokens": 57862,
+  "cost_usd": 0.062469088000000006,
+  "failures": 0,
+  "retries": 0,
+  "seconds_waiting": 0.0,
+  "provider_mismatches": 0,
+  "loops_aborted": 0,
+  "loop_seconds": 0.0,
+  "served_providers": {
+   "Relace": 84
+  },
+  "by_role": {
+   "desa_reviewer": {
+    "calls": 5,
+    "cached_calls": 0,
+    "prompt_tokens": 489435,
+    "completion_tokens": 26022,
+    "cost_usd": 0.013776712
+   },
+   "desa_investigator": {
+    "calls": 79,
+    "cached_calls": 0,
+    "prompt_tokens": 4758950,
+    "completion_tokens": 46302,
+    "cost_usd": 0.048692376000000016
+   }
+  }
+ },
+ "gold_free": true
+}

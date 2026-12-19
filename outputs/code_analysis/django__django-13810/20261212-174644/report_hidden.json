@@ -1,0 +1,56 @@
+{
+  "instance_id": "django__django-13810",
+  "report": {
+    "observed": "The bug is in BaseHandler.load_middleware (django/core/handlers/base.py:26-95). Inside the loop over reversed(settings.MIDDLEWARE), `handler` is reassigned by self.adapt_method_mode(...) at lines 54-57 BEFORE `mw_instance = middleware(handler)` is called at line 58. If the middleware's __init__ raises MiddlewareNotUsed, the `except` block logs (DEBUG only) and `continue`s at line 65, skipping the `handler = convert_exception_to_response(mw_instance)` / `handler_is_async = middleware_is_async` pair at lines 88-89. So `handler` is left as the mode-adapted callable while `handler_is_async` still describes the previous mode (E1, E2, E21).\n\nConcretely, in ASGI mode (is_async=True, handler_is_async=True) a sync-only middleware (sync_capable=True, async_capable=False) gets middleware_is_async=False, so adapt_method_mode wraps the async handler in async_to_sync and stores it in `handler`; the MiddlewareNotUsed `continue` then leaves that sync AsyncToSync object in place while handler_is_async stays True. The final adaptation at line 92 (adapt_method_mode(is_async=True, handler, handler_is_async=True)) therefore leaves the AsyncToSync object untouched, and self._middleware_chain becomes a synchronous callable (E3, E11).\n\nRuntime confirmation with the repo's real code: /tmp/repro/reproduce.py (E10) shows the control stack returning status 200 while the bug stack's top of chain is `<asgiref.sync.AsyncToSync object ...>`, iscoroutinefunction False, and the request raising RuntimeError from asgiref 3.4.1. A direct probe of load_middleware (E11) shows the same, and also that when the unused middleware is processed first the *next* async-capable middleware is handed an AsyncToSync get_response (wrong mode information), and that a sync-only middleware after the unused one gets a doubly-wrapped handler. Calling the poisoned chain returns a plain HttpResponse (E18), and awaiting that value raises exactly the issue's error: \"TypeError: object HttpResponse can't be used in 'await' expression\" (E17) \u2014 which is what get_response_async's `await self._middleware_chain(request)` (base.py:148, E5) does. convert_exception_to_response also branches on asyncio.iscoroutinefunction(get_response) (E22), so the wrong mode propagates into the wrapper built for later middleware.\n\nThe bug is symmetric: in WSGI mode (is_async=False) an async-only middleware (sync_capable=False, async_capable=True) raising MiddlewareNotUsed leaves handler wrapped in sync_to_async while handler_is_async stays False, so the final chain is a SyncToAsync coroutine function; a real django.test.Client request then fails with \"AttributeError: 'coroutine' object has no attribute '_resource_closers'\" while the control returns 200 (E12, E16).\n\nSpecification side: docs state that raising MiddlewareNotUsed makes Django \"remove that middleware from the middleware process\" (E6) and that Django adapts requests to fit each middleware's sync/async requirements, with a both-capable middleware receiving get_response unconverted and detecting the mode via asyncio.iscoroutinefunction (E7, E13); \"The returned callable must match the sync or async nature of the get_response method\" (E13). Callers of the buggy path: ASGIHandler.__init__ -> load_middleware(is_async=True) (E4), AsyncClientHandler.__call__ -> load_middleware(is_async=True) + await get_response_async (E14), WSGIHandler.__init__ -> load_middleware() (E15). Existing tests: MiddlewareNotUsedTests only cover DEBUG logging with the sync client (E8); MiddlewareSyncAsyncTests and AsyncMiddlewareTests cover sync/async adaptation and async middleware behavior (E9, E20); the whole middleware_exceptions suite (32 tests) passes on the unpatched base commit (E19), i.e. no existing test exercises MiddlewareNotUsed inside an async chain.",
+    "hypotheses": [
+      {
+        "statement": "The root cause is that load_middleware adapts `handler` before calling the middleware factory and, on MiddlewareNotUsed, `continue`s without restoring the pre-adaptation handler (or equivalently without keeping handler/handler_is_async in sync), so the chain's mode is corrupted for all subsequent middleware and for the final top-of-stack adaptation.",
+        "supporting": [
+          "E1",
+          "E2",
+          "E3",
+          "E11",
+          "E12",
+          "E21",
+          "E22"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The observable failure in ASGI is that _middleware_chain ends up a synchronous AsyncToSync callable, so get_response_async's await of it yields the issue's 'TypeError: object HttpResponse can't be used in 'await' expression' (with the report's asgiref; with asgiref 3.4.1 here it is a RuntimeError from async_to_sync instead).",
+        "supporting": [
+          "E5",
+          "E10",
+          "E17",
+          "E18"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The defect is not ASGI-specific: the mirror case (async-only middleware raising MiddlewareNotUsed under WSGI) leaves a SyncToAsync coroutine function as the chain, breaking synchronous requests.",
+        "supporting": [
+          "E12",
+          "E16",
+          "E15"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "A correct fix must keep the documented contract: a MiddlewareNotUsed middleware has no effect on the rest of the chain, sync-only middleware still works under ASGI (adapted, with the 'Asynchronous middleware ... adapted.' debug log), async-only middleware still works under WSGI, and both-capable middleware still receives a get_response whose coroutine-function-ness matches the request mode.",
+        "supporting": [
+          "E6",
+          "E7",
+          "E9",
+          "E13",
+          "E19",
+          "E20",
+          "E23"
+        ],
+        "contradicting": []
+      }
+    ],
+    "unclear": "The exact form a fix should take is not determined here (e.g. whether to adapt only after a successful instantiation, or to restore the previous handler on MiddlewareNotUsed); no fix is proposed. Also unclear: whether the DEBUG log messages for MiddlewareNotUsed (asserted verbatim by MiddlewareNotUsedTests, E8) must be emitted in async mode too, and whether the 'Synchronous/Asynchronous middleware ... adapted.' debug logs should be emitted for a middleware that then raises MiddlewareNotUsed (currently the adaptation happens before instantiation, so a debug log may be emitted for a middleware that is discarded). The last planned probe script (/tmp/sdsl_work/invariant.py) was written but not run because the investigation round limit was reached; its purpose was only to restate the control-vs-bug await behavior already shown in E10/E17/E18.",
+    "inconclusive": false
+  },
+  "note": "agent's own conclusions; not for the spec writer"
+}

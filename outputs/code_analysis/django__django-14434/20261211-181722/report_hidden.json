@@ -1,0 +1,49 @@
+{
+  "instance_id": "django__django-14434",
+  "report": {
+    "observed": "FACTS\n\nWhere the problem is (diagnostic):\n- django/db/backends/base/schema.py:1225-1265 `BaseDatabaseSchemaEditor._create_unique_sql`. Line 1244 binds `table = Table(model._meta.db_table, self.quote_name)` \u2014 a `django.db.backends.ddl_references.Table` instance \u2014 and line 1254 passes that same object to `self._index_columns(table, columns, col_suffixes=(), opclasses=opclasses)`. The same object is also used as the Statement's `table=` part (line 1259). (E1, E19)\n- django/db/backends/base/schema.py:1068-1069 `_index_columns` simply forwards `table` into `Columns(table, columns, self.quote_name, col_suffixes=col_suffixes)`. It performs no type coercion, so whatever is passed in becomes `Columns.table`. (E2)\n- django/db/backends/ddl_references.py:60-84: `TableColumns.references_column` is `self.table == table and column in self.columns`; `TableColumns.rename_column_references` guards on `self.table == table`. `Columns.__init__` passes `table` straight to `TableColumns.__init__`, which stores it as `self.table`. So a non-string `self.table` makes both methods no-ops for every string table name. (E3)\n- Runtime confirmation:\n  * /tmp/repro/repro3.py (explicit name, as used by UniqueConstraint): SQL is `CREATE UNIQUE INDEX \"my_uniq\" ON \"repro_m\" (\"name\")` yet `Statement.references_column('repro_m','name')` is False, `Columns.table` prints as `<Table '\"repro_m\"'>`, `Columns.table == 'repro_m'` is False, `Columns.references_column('repro_m','name')` is False, and `rename_column_references` leaves the column as `\"name\"`. (E8)\n  * /tmp/repro/repro.py (name=None): `references_column('repro_m','name')` is True \u2014 masked, because the `IndexName` part returns True. (E9)\n  * /tmp/repro/repro2.py (name=None): the deferred statement IS removed by a remove_column-style pass. (C44)\n  * My probe (/tmp/sdsl_work/probe_deferred.py) using both real call shapes (unique_together auto-named + `UniqueConstraint.create_sql`): in BOTH cases the columns part's `table` is of type `Table`; the auto-named one reports True for its columns, the named one reports False for both of its columns; a remove_field-style pass over 2 deferred statements kept 1 (should keep 0); after `rename_column_references('probe_m','name','renamed')` the auto-named statement was rewritten (`...(\"renamed\", \"other\")`) but the named one still reads `CREATE UNIQUE INDEX \"named_uniq\" ON \"probe_m\" (\"name\")`. (E18, E25)\n- The auto-named case only \"works\" because `IndexName` (line 1246) is constructed with the string `model._meta.db_table` and the same `columns` list object, so its own `rename_column_references` mutates the shared list \u2014 the Columns part is still broken in both branches. (E19)\n\nWho consumes the result (specification):\n- `BaseDatabaseSchemaEditor.remove_field`, schema.py:556-559: prunes `self.deferred_sql` entries with `sql.references_column(model._meta.db_table, field.column)` \u2014 plain strings. (E6)\n- `BaseDatabaseSchemaEditor._alter_field`, schema.py:696-702: on a column rename calls `sql.rename_column_references(model._meta.db_table, old_field.column, new_field.column)` on every Statement in deferred_sql \u2014 plain strings. (E5)\n- Deferred statements are executed in `schema_editor.__exit__` (schema.py:115-118) and replayed by the sqlite backend after `_remake_table` (sqlite3/schema.py:301-304). (E24)\n- Callers of `_create_unique_sql`: create_model for `unique_together` (schema.py:153-156, appended to deferred_sql) (E15); alter_unique_together-like path (schema.py:405-412) and the \"unique added to field\" path (schema.py:793) execute it directly (E16); `_unique_sql` for conditional/covering/functional uniques (schema.py:1192-1215, appended to deferred_sql at 1214) (E23); `UniqueConstraint.create_sql`/`constraint_sql` pass an explicit `self.name` (django/db/models/constraints.py:200-209) (E7).\n- The sibling, correct pattern is `_create_index_sql` (schema.py:1038-1059): it keeps `table = model._meta.db_table` (a plain string) for `_index_columns(...)`/`Expressions(...)` and only wraps it in `Table(table, self.quote_name)` for the Statement part. (E4)\n- `Expressions` (ddl_references.py:204-224) and `IndexColumns` (ddl_references.py:111-129 via `TableColumns`) use the same string-comparison contract; the PostgreSQL override of `_index_columns` (postgresql/schema.py:212-215) forwards `table` unchanged into `IndexColumns`. (E20, E21, E22)\n- Existing tests: `tests/backends/test_ddl_references.py` ColumnsTests (36-63) and ExpressionsTests (209-240) construct references with a plain string table and assert references_column/rename_column_references semantics (E12, E13); all 33 of them pass on the unpatched tree (E26). `tests/schema/tests.py:3822-3836` and 3838-3853 assert deferred statements stop referencing renamed tables/columns (E10, E11) \u2014 but the latter was SKIPPED under test_sqlite here (E27). `tests/schema/tests.py:3272-3277` executes `_create_unique_sql(model, [field.column], constraint_name)` with an explicit name (E17).",
+    "hypotheses": [
+      {
+        "statement": "The reported bug is caused solely by _create_unique_sql passing a ddl_references.Table object where ddl_references.Columns/TableColumns expect a plain table-name string, so Columns.references_column and Columns.rename_column_references never match the real table name.",
+        "supporting": [
+          "E1",
+          "E2",
+          "E3",
+          "E8",
+          "E18",
+          "E19"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The practical consequences are: (a) for explicitly named unique constraints (UniqueConstraint path) Statement.references_column is always False, so such deferred statements are not pruned by remove_field and are not rewritten by column renames in _alter_field; (b) the name=None path masks this only because IndexName shares and mutates the column list.",
+        "supporting": [
+          "E5",
+          "E6",
+          "E7",
+          "E25",
+          "E18",
+          "E9"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "A fix should keep `table` a plain string for the Columns/IndexColumns/Expressions parts and only wrap it in Table for the Statement part, matching the established _create_index_sql pattern; all existing ddl_references unit tests and the deferred-reference schema tests must still pass.",
+        "supporting": [
+          "E4",
+          "E12",
+          "E13",
+          "E20",
+          "E21",
+          "E22",
+          "E26",
+          "E10",
+          "E11"
+        ],
+        "contradicting": []
+      }
+    ],
+    "unclear": "No test currently fails on the unpatched tree for this bug: the 33 ddl_references tests only build Columns with string tables (E26), and the schema test that would catch stale deferred references (tests/schema/tests.py:3838-3853) was skipped under test_sqlite in this environment (E27). So the exact end-to-end user-visible failure (e.g. a migration that renames a column covered by a named/conditional UniqueConstraint, or removes such a column) was not reproduced against a real migration here \u2014 only simulated by directly inspecting/pruning/renaming Statement objects. Also not verified at runtime: the PostgreSQL-only path where opclasses cause IndexColumns to receive the Table object (E20, E21). No doctests/docs mention references_column (search_docs returned nothing), so documentation evidence for the contract comes only from code docstrings and tests."
+  },
+  "note": "agent's own conclusions; not for the spec writer"
+}

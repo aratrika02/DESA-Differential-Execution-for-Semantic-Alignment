@@ -1,0 +1,67 @@
+{
+ "report": {
+  "summary": "The patch adds a third branch to AlterField.reduce: when the following operation is itself an AlterField on the same model and same field name (case-insensitive, via is_same_field_operation), reduce now returns [operation] (a list containing only the later AlterField) instead of falling through to FieldOperation.reduce/Operation.reduce. Effect: the optimizer now drops the earlier AlterField and keeps only the last one, so consecutive (or optimizable-through) AlterFields on the same field collapse to a single operation. Previously the earlier AlterField was kept and the pair was not merged (reduce returned False, or True for a different field/model). No signature, default, file or side-effect changes; only the return value of AlterField.reduce for that one case changes, plus the resulting optimized operation lists produced by MigrationOptimizer (used by makemigrations, squashmigrations, optimizemigration and the autodetector).",
+  "changes": [
+   {
+    "where": "django/db/migrations/operations/fields.py:267-271 (AlterField.reduce, new elif branch)",
+    "condition": "self is an AlterField and operation is an AlterField with the same model_name (case-insensitive) and same name (case-insensitive) \u2014 i.e. is_same_field_operation(operation) is True. Reached from MigrationOptimizer.optimize_inner (django/db/migrations/optimizer.py:47) for every pair (operation, other) in the operation list, and by direct calls to AlterField.reduce.",
+    "before": "Fell through to `return super().reduce(operation, app_label)` -> FieldOperation.reduce (fields.py:69-72) -> `super().reduce(...) or not operation.references_field(self.model_name, self.name, app_label)`. Since the later AlterField references the same field, references_field returns True, so the result was False (a bool, not a list). The optimizer therefore kept both AlterFields: [AlterField(age, IntegerField), AlterField(age, FloatField)] stayed as two operations (1 iteration).",
+    "after": "Returns [operation], i.e. a list holding only the later AlterField. The optimizer replaces the pair with the later operation, so the earlier AlterField is dropped: [AlterField(age, IntegerField), AlterField(age, FloatField)] -> [AlterField(age, FloatField)] (2 iterations). Three consecutive AlterFields on the same field collapse to just the last one (3 iterations). Identical repeated AlterFields also collapse to one.",
+    "who_is_affected": "MigrationOptimizer.optimize_inner (django/db/migrations/optimizer.py:47-63) and therefore makemigrations (django/core/management/commands/makemigrations.py:313-316), squashmigrations (django/core/management/commands/squashmigrations.py:171), optimizemigration (django/core/management/commands/optimizemigration.py:63-64) and MigrationAutodetector (django/db/migrations/autodetector.py:413).",
+    "evidence_ids": [
+     "E1",
+     "E2",
+     "E3",
+     "E4"
+    ]
+   },
+   {
+    "where": "django/db/migrations/operations/fields.py:267-271 \u2014 intervening operations",
+    "condition": "Two same-field AlterFields that are NOT adjacent but separated only by operations that can be optimized through (e.g. AddField/RemoveField/AlterField/RenameField on a different field of the same model). The optimizer's right-reduction path (optimizer.py:50-52) applies the new list result.",
+    "before": "No reduction: [AlterField(Foo.age, Integer), AddField(Foo.other), AlterField(Foo.age, Float)] stayed unchanged (1 iteration); same for separators RemoveField(Foo.other), AlterField(Foo.other), RenameField(Foo.other->o2).",
+    "after": "The earlier AlterField is removed and the separator is kept: [AddField(Foo.other), AlterField(Foo.age, Float)]; [RemoveField(Foo.other), AlterField(Foo.age, Float)]; [AlterField(Foo.other), AlterField(Foo.age, Float)]; [RenameField(Foo.other->o2), AlterField(Foo.age, Float)] (2 iterations each).",
+    "who_is_affected": "Same optimizer callers as above; any migration whose operation list contains repeated AlterFields on one field separated by unrelated field operations.",
+    "evidence_ids": [
+     "E5"
+    ]
+   },
+   {
+    "where": "django/db/migrations/operations/fields.py:267-271 \u2014 cases that do NOT change",
+    "condition": "operation is an AlterField on a different field name or a different model; or operation is AddField/RemoveField/RenameField/RunSQL; or the two AlterFields are separated by a non-optimizable-through operation such as RunSQL.",
+    "before": "reduce returned True (different field/model AlterField), False (AddField same field, RunSQL), [RemoveField] (RemoveField same field), or [RenameField, AlterField] (RenameField same field); optimizer output unchanged.",
+    "after": "Identical results: reduce still returns True for AlterField on a different field/model, False for AddField same field and RunSQL, [RemoveField] for RemoveField, [RenameField, AlterField] for RenameField; [AlterField, RunSQL, AlterField] is still not reduced.",
+    "who_is_affected": "Callers relying on the previous pass-through behaviour for non-same-field operations; behaviour is unchanged for them.",
+    "evidence_ids": [
+     "E6",
+     "E7"
+    ]
+   },
+   {
+    "where": "django/db/migrations/operations/fields.py:267-271 \u2014 preserve_default and elidable interaction",
+    "condition": "The earlier AlterField has preserve_default=False (or the later one does), or either operation is an elidable AlterField subclass.",
+    "before": "Both AlterFields were kept, so the earlier operation's preserve_default=False still ran state_forwards/database_forwards. For an elidable AlterField subclass in second position, Operation.reduce returned [self] (the earlier AlterField), dropping the elidable one.",
+    "after": "The earlier AlterField (including its preserve_default=False) is discarded; only the later operation survives, so its preserve_default value is the one that takes effect. For an elidable AlterField subclass in second position, the new branch is hit first and returns [operation], so the elidable AlterField is now kept instead of being replaced by the earlier AlterField. Final ProjectState for the tested pairs was the same (FloatField, default 9 / NOT_PROVIDED) in both versions, but the intermediate operation list differs.",
+    "who_is_affected": "Migrations containing repeated AlterFields where the earlier one sets preserve_default=False, and any AlterField subclass with elidable=True.",
+    "evidence_ids": [
+     "E8",
+     "E9"
+    ]
+   },
+   {
+    "where": "django/db/migrations/operations/fields.py:267-271 \u2014 return type of AlterField.reduce",
+    "condition": "Direct call AlterField.reduce(other_AlterField_same_field, app_label).",
+    "before": "Returned the bool False (not a list).",
+    "after": "Returns a list of length 1 containing the same operation object passed in (identity preserved: result[0] is operation).",
+    "who_is_affected": "Any code calling AlterField.reduce directly and branching on isinstance(result, list) \u2014 notably MigrationOptimizer.optimize_inner (optimizer.py:48) and the left-reduction check at optimizer.py:53.",
+    "evidence_ids": [
+     "E10"
+    ]
+   }
+  ]
+ },
+ "evidence": [],
+ "ended_by": "report",
+ "rounds": 20,
+ "error": null,
+ "prompt_version": "desa-patch-analysis-v1"
+}

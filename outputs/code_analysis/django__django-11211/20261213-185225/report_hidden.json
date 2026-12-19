@@ -1,0 +1,60 @@
+{
+  "instance_id": "django__django-11211",
+  "report": {
+    "observed": "REPRODUCTION (real code, real run): the repro script on the unpatched base commit prints \"non-prefetched bar.foo name: foo-name / prefetched bar.foo: None / BUG_REPRODUCED\" (E1). A behaviour matrix on real Django (E7) shows: (A) UUID pk + CharField object_id -> prefetch gives None (bug); (B) integer pk + CharField object_id -> prefetch works; (C) UUID pk + UUIDField object_id -> prefetch works; (D) Prefetch('foo', to_attr=...) on case A also yields None.\n\nFAILING CODE PATH (trace, E14): QuerySet.prefetch_related -> prefetch_related_objects -> prefetch_one_level -> GenericForeignKey.get_prefetch_queryset (which DOES fetch the Foo) -> gfk_key (instance side) -> dict miss -> GenericForeignKey.__set__(value=None) at django/db/models/query.py:1780.\n\nROOT CAUSE (E2, E4, E16, E17): GenericForeignKey.get_prefetch_queryset returns two key callables that must agree. The related-object side is `lambda obj: (obj.pk, obj.__class__)` (fields.py:210) -> (UUID('566e...'), Foo). The instance side is `gfk_key` (fields.py:198-206) -> (model._meta.pk.get_prep_value(getattr(obj, self.fk_field)), model) -> ('566e...' str, Foo), because the GFK object-id column is a CharField holding the string and UUIDField does not override Field.get_prep_value (a no-op at fields/__init__.py:771-775). Measured at runtime (E4): rel_obj_attr key is (UUID(...), Foo), instance_attr key is ('566e...', Foo), lookup MISS. The DB query itself is fine: `Foo.objects.filter(pk__in=[str])` and `[uuid]` both return 1 row (E4).\n\nSILENT DEGRADATION (E3, E19): prefetch_one_level does `vals = rel_obj_cache.get(instance_attr_val, [])` (query.py:1770); a miss yields [] and then `val = None` is assigned via setattr(obj, cache_name, val) (query.py:1777-1780), so no error is raised.\n\nSECOND SYMPTOM (E13, E15): because the None is assigned through the descriptor, GenericForeignKey.__set__ (fields.py:246-255) writes ct=None and fk=None onto the instance. Measured: before prefetch ct_id=1, object_id=UUID(...); after prefetch ct_id=None, object_id=None, and foo stays None on every later access, while the DB row is unchanged (reloaded instance resolves fine).\n\nEXISTING TESTS: the whole prefetch_related suite passes on the base commit (94 tests, OK, E12). test_prefetch_GFK_nonint_pk (E6) only asserts query counts, never the resolved object. test_nullable_GFK (E10) does assert prefetched == non-prefetched values but only for integer pks. Test models (E11) have no GFK pointing at a UUID-pk model; the only UUID models in tests/prefetch_related/models.py are Pet/Flea used for m2m tests.\n\nDOCS: docs/ref/models/querysets.txt:1000-1025 (E9) states prefetch_related retrieves related objects in a single batch and explicitly supports GenericForeignKey prefetching (restricted to a homogeneous ContentType).\n\nRELATED ESTABLISHED BEHAVIOUR: GenericRelation's manager get_prefetch_queryset (fields.py:561-583, E8) explicitly normalises with `object_id_converter = instances[0]._meta.pk.to_python` on the related object's object-id field; GenericForeignKey.__get__ (fields.py:217-244, E5) validates a cached value with `rel_obj._meta.pk.to_python(pk_val) == rel_obj.pk`. Both use to_python, not get_prep_value.",
+    "hypotheses": [
+      {
+        "statement": "The bug is a type mismatch between the two key callables returned by GenericForeignKey.get_prefetch_queryset: the related-object key uses the raw PK (uuid.UUID) while the instance key uses pk.get_prep_value() on the stored CharField value (str), so the Python-side join in prefetch_one_level never matches for UUID pks.",
+        "supporting": [
+          "E2",
+          "E4",
+          "E16",
+          "E17",
+          "E3"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The mismatch is silent: prefetch_one_level defaults a missing key to [] and then assigns None through the descriptor, so the user sees None instead of an error, and GenericForeignKey.__set__ additionally wipes the instance's content-type and object-id fields.",
+        "supporting": [
+          "E3",
+          "E19",
+          "E13",
+          "E14",
+          "E15"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The correct conversion for the instance side is the target PK field's to_python (as used by GenericForeignKey.__get__ and by GenericRelation's prefetch), not get_prep_value; a fix that normalises both sides to the PK type would make case A behave like cases B and C.",
+        "supporting": [
+          "E5",
+          "E8",
+          "E18",
+          "E7"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The bug is not limited to the descriptor cache: Prefetch(..., to_attr=...) on the same models also stores None, so any fix must correct the join itself rather than only the cache assignment.",
+        "supporting": [
+          "E7"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "No existing test covers or would catch this case, so the fix must add coverage while keeping the 94 existing prefetch_related tests green (integer-pk GFK prefetch, UUID-pk with UUID object-id column, nullable GFK, GFK traversal, GenericRelation prefetch).",
+        "supporting": [
+          "E12",
+          "E6",
+          "E10",
+          "E11"
+        ],
+        "contradicting": []
+      }
+    ],
+    "unclear": "Not verified: whether the same mismatch also affects other non-integer PK types whose stored object-id string differs from the PK object (e.g. DecimalField, or a UUID stored in a TextField as in tests' Comment.object_pk) \u2014 only UUIDField was exercised. Also not verified: whether a fix should change the instance-side key, the related-object-side key, or both, and whether the None-assignment clobbering of ct/object-id fields is considered part of the same bug or a separate one (the issue only reports the None value). The trace shows only this run; other callers of get_prefetch_queryset (e.g. nested prefetch through a GFK, as in test_traverse_GFK) were not exercised with UUID pks.",
+    "inconclusive": false
+  },
+  "note": "agent's own conclusions; not for the spec writer"
+}

@@ -1,0 +1,239 @@
+{
+ "report": {
+  "summary": "The patch splits the memoized resolver factory in two: `get_resolver(urlconf=None)` is no longer an `lru_cache`-wrapped function; it resolves `None` to `settings.ROOT_URLCONF` first and then delegates to a new private, memoized `_get_resolver(urlconf)`. `clear_url_caches()` now clears `_get_resolver`'s cache instead of `get_resolver`'s. Net effects: `get_resolver()` and `get_resolver(settings.ROOT_URLCONF)` return the same cached `URLResolver` instance (one instance instead of two), `get_resolver` no longer exposes `cache_clear`/`cache_info`/`__wrapped__`, and `clear_url_caches()` still invalidates the resolver cache. `resolve()`, `reverse()`, handler and check callers behave the same in the runs performed.",
+  "changes": [
+   {
+    "where": "django/urls/resolvers.py::get_resolver / _get_resolver (lines 66-75)",
+    "condition": "Any call to get_resolver(urlconf) where urlconf is None (the default) and settings.ROOT_URLCONF is set, versus a call passing the same value explicitly",
+    "before": "get_resolver was itself decorated with @functools.lru_cache(maxsize=None) and did the `if urlconf is None: urlconf = settings.ROOT_URLCONF` lookup inside the cached function, so the cache key was the argument as passed: get_resolver() and get_resolver('urlpatterns_reverse.named_urls') were distinct cache entries and produced two separate URLResolver instances (buggy run: `get_resolver() is get_resolver('urlpatterns_reverse.named_urls'): False`, `get_resolver() is get_resolver(None): False`, 3 URLResolver instances created for 3 calls).",
+    "after": "get_resolver is a plain function that normalizes None to settings.ROOT_URLCONF before calling the memoized `_get_resolver(urlconf)`, so all three calls share one cache entry and one URLResolver instance (patched run: `get_resolver() is get_resolver('urlpatterns_reverse.named_urls'): True`, `get_resolver() is get_resolver(None): True`, 1 URLResolver instance created for 3 calls; `_get_resolver.cache_info()` = CacheInfo(hits=0, misses=1, currsize=1)).",
+    "who_is_affected": "All callers of get_resolver: django/urls/base.py resolve() (line 25) and reverse() (line 31), django/core/handlers/base.py _get_response() (lines 96/98), django/core/handlers/exception.py response_for_exception() (lines 46, 49, 58, 82, 90), django/core/checks/urls.py check_url_config()/check_url_namespaces_unique() (lines 12, 39), django/conf/urls/i18n.py is_language_prefix_patterns_used() (line 31), django/contrib/admindocs/views.py _get_view_func() (line 141), django/utils/autoreload.py run() (line 288), and tests such as tests/urlpatterns_reverse/tests.py (lines 378, 389, 393, 409, 486, 494).",
+    "evidence_ids": [
+     "C1",
+     "C3",
+     "C22",
+     "C23",
+     "C32",
+     "C33",
+     "C34"
+    ]
+   },
+   {
+    "where": "django/urls/resolvers.py::get_resolver (public attributes)",
+    "condition": "Code that accesses lru_cache attributes on get_resolver itself, e.g. get_resolver.cache_clear(), get_resolver.cache_info(), get_resolver.__wrapped__",
+    "before": "get_resolver was the lru_cache wrapper, so it exposed cache_clear/cache_info/__wrapped__ (buggy run: `get_resolver has cache_clear attr: True`, `get_resolver.cache_clear() -> OK`).",
+    "after": "get_resolver is a plain function with no cache attributes; the cache lives on the new private `_get_resolver` (patched run: `get_resolver has cache_clear attr: False`, `get_resolver.cache_clear() -> AttributeError: 'function' object has no attribute 'cache_clear'`; `resolvers module has _get_resolver: True`).",
+    "who_is_affected": "Any external/test code calling get_resolver.cache_clear() or get_resolver.cache_info(); in-repo the only cache_clear on the resolver cache is django/urls/base.py clear_url_caches(), which the patch updates to _get_resolver.cache_clear(). django/urls/__init__.py still exports only get_resolver (not _get_resolver).",
+    "evidence_ids": [
+     "C1",
+     "C2",
+     "C8",
+     "C14",
+     "C22",
+     "C23",
+     "C25",
+     "C26"
+    ]
+   },
+   {
+    "where": "django/urls/base.py::clear_url_caches (lines 93-96)",
+    "condition": "clear_url_caches() called, e.g. from the ROOT_URLCONF setting_changed receiver in django/test/signals.py root_urlconf_changed() (line 150) or directly by user/test code",
+    "before": "Called get_resolver.cache_clear(), clearing the single lru_cache that held all resolver instances keyed by the raw urlconf argument.",
+    "after": "Imports and calls _get_resolver.cache_clear() (base.py line 10 imports `_get_resolver`; line 95 calls it), clearing the memoized resolver cache. Observed effect is unchanged: after clear_url_caches() a fresh URLResolver is built (patched run: `after 2nd clear: d is a: False`, `clear_url_caches invalidates get_resolver(): True`; buggy run: `after 2nd clear: d is a: False`, `clear_url_caches invalidates get_resolver(): True`).",
+    "who_is_affected": "django/test/signals.py root_urlconf_changed() (override_settings(ROOT_URLCONF=...) in tests), django.test.utils, and any code calling django.urls.clear_url_caches().",
+    "evidence_ids": [
+     "C2",
+     "C11",
+     "C14",
+     "C22",
+     "C23",
+     "C25",
+     "C26"
+    ]
+   },
+   {
+    "where": "django/urls/resolvers.py::get_resolver (settings.ROOT_URLCONF read timing)",
+    "condition": "settings.ROOT_URLCONF is mutated at runtime without calling clear_url_caches()",
+    "before": "Because the None->ROOT_URLCONF lookup happened inside the cached function, the cache key for get_resolver() was always None, so after mutating settings.ROOT_URLCONF a subsequent get_resolver() returned the previously cached resolver for the old URLconf (buggy run: `after changing settings.ROOT_URLCONF, get_resolver() is old resolver: True | urlconf_module: urlpatterns_reverse.named_urls`).",
+    "after": "The lookup happens before the memoized call, so the cache key is the current ROOT_URLCONF value; after mutating the setting, get_resolver() builds/returns a resolver for the new URLconf (patched run: `get_resolver() is old resolver: False | urlconf_module: urlpatterns_reverse.nested_urls`).",
+    "who_is_affected": "Code that changes settings.ROOT_URLCONF without emitting setting_changed (which would call clear_url_caches), e.g. tests/runtests.py line 152 sets settings.ROOT_URLCONF = 'urls' directly; also any runtime reconfiguration path.",
+    "evidence_ids": [
+     "C1",
+     "C3",
+     "C25",
+     "C26",
+     "C27"
+    ]
+   },
+   {
+    "where": "django/urls/resolvers.py::get_resolver (argument hashing / error behaviour)",
+    "condition": "get_resolver called with an unhashable urlconf argument (e.g. a list)",
+    "before": "The lru_cache wrapper hashed the argument, raising TypeError: unhashable type: 'list'.",
+    "after": "get_resolver passes the argument through to _get_resolver, which is still lru_cache-wrapped, so the same TypeError is raised (both runs: `get_resolver(['a']) -> TypeError: unhashable type: 'list'`). No behaviour change for this case.",
+    "who_is_affected": "Callers passing non-string urlconf values; unchanged.",
+    "evidence_ids": [
+     "C25",
+     "C26"
+    ]
+   }
+  ]
+ },
+ "evidence": [
+  {
+   "id": "C1",
+   "kind": "tool_result",
+   "tool": "get_source",
+   "tool_args": {
+    "file": "django/urls/resolvers.py",
+    "start": 1,
+    "end": 120
+   },
+   "content": "django/urls/resolvers.py:1| \"\"\"\ndjango/urls/resolvers.py:2| This module converts requested URLs to callback view functions.\ndjango/urls/resolvers.py:3| \ndjango/urls/resolvers.py:4| URLResolver is the main class here. Its resolve() method takes a URL (as\ndjango/urls/resolvers.py:5| a string) and returns a ResolverMatch object which provides access to all\ndjango/urls/resolvers.py:6| attributes of the resolved URL match.\ndjango/urls/resolvers.py:7| \"\"\"\ndjango/urls/resolvers.py:8| import functools\ndjango/urls/resolvers.py:9| import inspect\ndjango/urls/resolvers.py:10| import re\ndjango/urls/resolvers.py:11| from importlib import import_module\ndjango/urls/resolvers.py:12| from urllib.parse import quote\ndjango/urls/resolvers.py:13| \ndjango/urls/resolvers.py:14| from asgiref.local import Local\ndjango/urls/resolvers.py:15| \ndjango/urls/resolvers.py:16| from django.conf import settings\ndjango/urls/resolvers.py:17| from django.core.checks import Error, Warning\ndjango/urls/resolvers.py:18| from django.core.checks.urls import check_resolver\ndjango/urls/resolvers.py:19| from django.core.exceptions import ImproperlyConfigured, ViewDoesNotExist\ndjango/urls/resolvers.py:20| from django.utils.datastructures import MultiValueDict\ndjango/urls/resolvers.py:21| from django.utils.functional import cached_property\ndjango/urls/resolvers.py:22| from django.utils.http import RFC3986_SUBDELIMS, escape_leading_slashes\ndjango/urls/resolvers.py:23| from django.utils.regex_helper import normalize\ndjango/urls/resolvers.py:24| from django.utils.translation import get_language\ndjango/urls/resolvers.py:25| \ndjango/urls/resolvers.py:26| from .converters import get_converter\ndjango/urls/resolvers.py:27| from .exceptions import NoReverseMatch, Resolver404\ndjango/urls/resolvers.py:28| from .utils import get_callable\ndjango/urls/resolvers.py:29| \ndjango/urls/resolvers.py:30| \ndjango/urls/resolvers.py:31| class ResolverMatch:\ndjango/urls/resolvers.py:32|     def __init__(self, func, args, kwargs, url_name=None, app_names=None, namespaces=None, route=None):\ndjango/urls/resolvers.py:33|         self.func = func\ndjango/urls/resolvers.py:34|         self.args = args\ndjango/urls/resolvers.py:35|         self.kwargs = kwargs\ndjango/urls/resolvers.py:36|         self.url_name = url_name\ndjango/urls/resolvers.py:37|         self.route = route\ndjango/urls/resolvers.py:38| \ndjango/urls/resolvers.py:39|         # If a URLRegexResolver doesn't have a namespace or app_name, it passes\ndjango/urls/resolvers.py:40|         # in an empty value.\ndjango/urls/resolvers.py:41|         self.app_names = [x for x in app_names if x] if app_names else []\ndjango/urls/resolvers.py:42|         self.app_name = ':'.join(self.app_names)\ndjango/urls/resolvers.py:43|         self.namespaces = [x for x in namespaces if x] if namespaces else []\ndjango/urls/resolvers.py:44|         self.namespace = ':'.join(self.namespaces)\ndjango/urls/resolvers.py:45| \ndjango/urls/resolvers.py:46|         if not hasattr(func, '__name__'):\ndjango/urls/resolvers.py:47|             # A class-based view\ndjango/urls/resolvers.py:48|             self._func_path = func.__class__.__module__ + '.' + func.__class__.__name__\ndjango/urls/resolvers.py:49|         else:\ndjango/urls/resolvers.py:50|             # A function-based view\ndjango/urls/resolvers.py:51|             self._func_path = func.__module__ + '.' + func.__name__\ndjango/urls/resolvers.py:52| \ndjango/urls/resolvers.py:53|         view_path = url_name or self._func_path\ndjango/urls/resolvers.py:54|         self.view_name = ':'.join(self.namespaces + [view_path])\ndjango/urls/resolvers.py:55| \ndjango/urls/resolvers.py:56|     def __getitem__(self, index):\ndjango/urls/resolvers.py:57|         return (self.func, self.args, self.kwargs)[index]\ndjango/urls/resolvers.py:58| \ndjango/urls/resolvers.py:59|     def __repr__(self):\ndjango/urls/resolvers.py:60|         return \"ResolverMatch(func=%s, args=%s, kwargs=%s, url_name=%s, app_names=%s, namespaces=%s, route=%s)\" % (\ndjango/urls/resolvers.py:61|             self._func_path, self.args, self.kwargs, self.url_name,\ndjango/urls/resolvers.py:62|             self.app_names, self.namespaces, self.route,\ndjango/urls/resolvers.py:63|         )\ndjango/urls/resolvers.py:64| \ndjango/urls/resolvers.py:65| \ndjango/urls/resolvers.py:66| def get_resolver(urlconf=None):\ndjango/urls/resolvers.py:67|     # Look up settings.ROOT_URLCONF before the memoized function call to avoid\ndjango/urls/resolvers.py:68|     # creating multiple URLResolver instances when called with None vs. the actual value\ndjango/urls/resolvers.py:69|     if urlconf is None:\ndjango/urls/resolvers.py:70|         urlconf = settings.ROOT_URLCONF\ndjango/urls/resolvers.py:71|     return _get_resolver(urlconf)\ndjango/urls/resolvers.py:72| \ndjango/urls/resolvers.py:73| @functools.lru_cache(maxsize=None)\ndjango/urls/resolvers.py:74| def _get_resolver(urlconf):\ndjango/urls/resolvers.py:75|     return URLResolver(RegexPattern(r'^/'), urlconf)\ndjango/urls/resolvers.py:76| \ndjango/urls/resolvers.py:77| \ndjango/urls/resolvers.py:78| @functools.lru_cache(maxsize=None)\ndjango/urls/resolvers.py:79| def get_ns_resolver(ns_pattern, resolver, converters):\ndjango/urls/resolvers.py:80|     # Build a namespaced resolver for the given parent URLconf pattern.\ndjango/urls/resolvers.py:81|     # This makes it possible to have captured parameters in the parent\ndjango/urls/resolvers.py:82|     # URLconf pattern.\ndjango/urls/resolvers.py:83|     pattern = RegexPattern(ns_pattern)\ndjango/urls/resolvers.py:84|     pattern.converters = dict(converters)\ndjango/urls/resolvers.py:85|     ns_resolver = URLResolver(pattern, resolver.url_patterns)\ndjango/urls/resolvers.py:86|     return URLResolver(RegexPattern(r'^/'), [ns_resolver])\ndjango/urls/resolvers.py:87| \ndjango/urls/resolvers.py:88| \ndjango/urls/resolvers.py:89| class LocaleRegexDescriptor:\ndjango/urls/resolvers.py:90|     def __init__(self, attr):\ndjango/urls/resolvers.py:91|         self.attr = attr\ndjango/url"
+  },
+  {
+   "id": "C2",
+   "kind": "tool_result",
+   "tool": "get_source",
+   "tool_args": {
+    "file": "django/urls/base.py",
+    "start": 1,
+    "end": 120
+   },
+   "content": "django/urls/base.py:1| from urllib.parse import urlsplit, urlunsplit\ndjango/urls/base.py:2| \ndjango/urls/base.py:3| from asgiref.local import Local\ndjango/urls/base.py:4| \ndjango/urls/base.py:5| from django.utils.encoding import iri_to_uri\ndjango/urls/base.py:6| from django.utils.functional import lazy\ndjango/urls/base.py:7| from django.utils.translation import override\ndjango/urls/base.py:8| \ndjango/urls/base.py:9| from .exceptions import NoReverseMatch, Resolver404\ndjango/urls/base.py:10| from .resolvers import get_ns_resolver, get_resolver, _get_resolver\ndjango/urls/base.py:11| from .utils import get_callable\ndjango/urls/base.py:12| \ndjango/urls/base.py:13| # SCRIPT_NAME prefixes for each thread are stored here. If there's no entry for\ndjango/urls/base.py:14| # the current thread (which is the only one we ever access), it is assumed to\ndjango/urls/base.py:15| # be empty.\ndjango/urls/base.py:16| _prefixes = Local()\ndjango/urls/base.py:17| \ndjango/urls/base.py:18| # Overridden URLconfs for each thread are stored here.\ndjango/urls/base.py:19| _urlconfs = Local()\ndjango/urls/base.py:20| \ndjango/urls/base.py:21| \ndjango/urls/base.py:22| def resolve(path, urlconf=None):\ndjango/urls/base.py:23|     if urlconf is None:\ndjango/urls/base.py:24|         urlconf = get_urlconf()\ndjango/urls/base.py:25|     return get_resolver(urlconf).resolve(path)\ndjango/urls/base.py:26| \ndjango/urls/base.py:27| \ndjango/urls/base.py:28| def reverse(viewname, urlconf=None, args=None, kwargs=None, current_app=None):\ndjango/urls/base.py:29|     if urlconf is None:\ndjango/urls/base.py:30|         urlconf = get_urlconf()\ndjango/urls/base.py:31|     resolver = get_resolver(urlconf)\ndjango/urls/base.py:32|     args = args or []\ndjango/urls/base.py:33|     kwargs = kwargs or {}\ndjango/urls/base.py:34| \ndjango/urls/base.py:35|     prefix = get_script_prefix()\ndjango/urls/base.py:36| \ndjango/urls/base.py:37|     if not isinstance(viewname, str):\ndjango/urls/base.py:38|         view = viewname\ndjango/urls/base.py:39|     else:\ndjango/urls/base.py:40|         *path, view = viewname.split(':')\ndjango/urls/base.py:41| \ndjango/urls/base.py:42|         if current_app:\ndjango/urls/base.py:43|             current_path = current_app.split(':')\ndjango/urls/base.py:44|             current_path.reverse()\ndjango/urls/base.py:45|         else:\ndjango/urls/base.py:46|             current_path = None\ndjango/urls/base.py:47| \ndjango/urls/base.py:48|         resolved_path = []\ndjango/urls/base.py:49|         ns_pattern = ''\ndjango/urls/base.py:50|         ns_converters = {}\ndjango/urls/base.py:51|         for ns in path:\ndjango/urls/base.py:52|             current_ns = current_path.pop() if current_path else None\ndjango/urls/base.py:53|             # Lookup the name to see if it could be an app identifier.\ndjango/urls/base.py:54|             try:\ndjango/urls/base.py:55|                 app_list = resolver.app_dict[ns]\ndjango/urls/base.py:56|                 # Yes! Path part matches an app in the current Resolver.\ndjango/urls/base.py:57|                 if current_ns and current_ns in app_list:\ndjango/urls/base.py:58|                     # If we are reversing for a particular app, use that\ndjango/urls/base.py:59|                     # namespace.\ndjango/urls/base.py:60|                     ns = current_ns\ndjango/urls/base.py:61|                 elif ns not in app_list:\ndjango/urls/base.py:62|                     # The name isn't shared by one of the instances (i.e.,\ndjango/urls/base.py:63|                     # the default) so pick the first instance as the default.\ndjango/urls/base.py:64|                     ns = app_list[0]\ndjango/urls/base.py:65|             except KeyError:\ndjango/urls/base.py:66|                 pass\ndjango/urls/base.py:67| \ndjango/urls/base.py:68|             if ns != current_ns:\ndjango/urls/base.py:69|                 current_path = None\ndjango/urls/base.py:70| \ndjango/urls/base.py:71|             try:\ndjango/urls/base.py:72|                 extra, resolver = resolver.namespace_dict[ns]\ndjango/urls/base.py:73|                 resolved_path.append(ns)\ndjango/urls/base.py:74|                 ns_pattern = ns_pattern + extra\ndjango/urls/base.py:75|                 ns_converters.update(resolver.pattern.converters)\ndjango/urls/base.py:76|             except KeyError as key:\ndjango/urls/base.py:77|                 if resolved_path:\ndjango/urls/base.py:78|                     raise NoReverseMatch(\ndjango/urls/base.py:79|                         \"%s is not a registered namespace inside '%s'\" %\ndjango/urls/base.py:80|                         (key, ':'.join(resolved_path))\ndjango/urls/base.py:81|                     )\ndjango/urls/base.py:82|                 else:\ndjango/urls/base.py:83|                     raise NoReverseMatch(\"%s is not a registered namespace\" % key)\ndjango/urls/base.py:84|         if ns_pattern:\ndjango/urls/base.py:85|             resolver = get_ns_resolver(ns_pattern, resolver, tuple(ns_converters.items()))\ndjango/urls/base.py:86| \ndjango/urls/base.py:87|     return iri_to_uri(resolver._reverse_with_prefix(view, prefix, *args, **kwargs))\ndjango/urls/base.py:88| \ndjango/urls/base.py:89| \ndjango/urls/base.py:90| reverse_lazy = lazy(reverse, str)\ndjango/urls/base.py:91| \ndjango/urls/base.py:92| \ndjango/urls/base.py:93| def clear_url_caches():\ndjango/urls/base.py:94|     get_callable.cache_clear()\ndjango/urls/base.py:95|     _get_resolver.cache_clear()\ndjango/urls/base.py:96|     get_ns_resolver.cache_clear()\ndjango/urls/base.py:97| \ndjango/urls/base.py:98| \ndjango/urls/base.py:99| def set_script_prefix(prefix):\ndjango/urls/base.py:100|     \"\"\"\ndjango/urls/base.py:101|     Set the script prefix for the current thread.\ndjango/urls/base.py:102|     \"\"\"\ndjango/urls/base.py:103|     if not prefix.endswith('/'):\ndjango/urls/base.py:104|         prefix += '/'\ndjango/urls/base.py:105|     _prefixes.value = prefix\ndjango/urls/base.py:106| \ndjango/urls/base.py:107| \ndjango/urls/base.py:108| def get_script_prefix():\ndjango/"
+  },
+  {
+   "id": "C3",
+   "kind": "tool_result",
+   "tool": "get_source",
+   "tool_args": {
+    "file": "/tmp/sdsl_work/buggy_repo/django/urls/resolvers.py",
+    "start": 60,
+    "end": 90
+   },
+   "content": "/tmp/sdsl_work/buggy_repo/django/urls/resolvers.py:60|         return \"ResolverMatch(func=%s, args=%s, kwargs=%s, url_name=%s, app_names=%s, namespaces=%s, route=%s)\" % (\n/tmp/sdsl_work/buggy_repo/django/urls/resolvers.py:61|             self._func_path, self.args, self.kwargs, self.url_name,\n/tmp/sdsl_work/buggy_repo/django/urls/resolvers.py:62|             self.app_names, self.namespaces, self.route,\n/tmp/sdsl_work/buggy_repo/django/urls/resolvers.py:63|         )\n/tmp/sdsl_work/buggy_repo/django/urls/resolvers.py:64| \n/tmp/sdsl_work/buggy_repo/django/urls/resolvers.py:65| \n/tmp/sdsl_work/buggy_repo/django/urls/resolvers.py:66| @functools.lru_cache(maxsize=None)\n/tmp/sdsl_work/buggy_repo/django/urls/resolvers.py:67| def get_resolver(urlconf=None):\n/tmp/sdsl_work/buggy_repo/django/urls/resolvers.py:68|     if urlconf is None:\n/tmp/sdsl_work/buggy_repo/django/urls/resolvers.py:69|         urlconf = settings.ROOT_URLCONF\n/tmp/sdsl_work/buggy_repo/django/urls/resolvers.py:70|     return URLResolver(RegexPattern(r'^/'), urlconf)\n/tmp/sdsl_work/buggy_repo/django/urls/resolvers.py:71| \n/tmp/sdsl_work/buggy_repo/django/urls/resolvers.py:72| \n/tmp/sdsl_work/buggy_repo/django/urls/resolvers.py:73| @functools.lru_cache(maxsize=None)\n/tmp/sdsl_work/buggy_repo/django/urls/resolvers.py:74| def get_ns_resolver(ns_pattern, resolver, converters):\n/tmp/sdsl_work/buggy_repo/django/urls/resolvers.py:75|     # Build a namespaced resolver for the given parent URLconf pattern.\n/tmp/sdsl_work/buggy_repo/django/urls/resolvers.py:76|     # This makes it possible to have captured parameters in the parent\n/tmp/sdsl_work/buggy_repo/django/urls/resolvers.py:77|     # URLconf pattern.\n/tmp/sdsl_work/buggy_repo/django/urls/resolvers.py:78|     pattern = RegexPattern(ns_pattern)\n/tmp/sdsl_work/buggy_repo/django/urls/resolvers.py:79|     pattern.converters = dict(converters)\n/tmp/sdsl_work/buggy_repo/django/urls/resolvers.py:80|     ns_resolver = URLResolver(pattern, resolver.url_patterns)\n/tmp/sdsl_work/buggy_repo/django/urls/resolvers.py:81|     return URLResolver(RegexPattern(r'^/'), [ns_resolver])\n/tmp/sdsl_work/buggy_repo/django/urls/resolvers.py:82| \n/tmp/sdsl_work/buggy_repo/django/urls/resolvers.py:83| \n/tmp/sdsl_work/buggy_repo/django/urls/resolvers.py:84| class LocaleRegexDescriptor:\n/tmp/sdsl_work/buggy_repo/django/urls/resolvers.py:85|     def __init__(self, attr):\n/tmp/sdsl_work/buggy_repo/django/urls/resolvers.py:86|         self.attr = attr\n/tmp/sdsl_work/buggy_repo/django/urls/resolvers.py:87| \n/tmp/sdsl_work/buggy_repo/django/urls/resolvers.py:88|     def __get__(self, instance, cls=None):\n/tmp/sdsl_work/buggy_repo/django/urls/resolvers.py:89|         \"\"\"\n/tmp/sdsl_work/buggy_repo/django/urls/resolvers.py:90|         Return a compiled regular expression based on the active language."
+  },
+  {
+   "id": "C8",
+   "kind": "tool_result",
+   "tool": "get_source",
+   "tool_args": {
+    "file": "django/urls/__init__.py",
+    "start": 1,
+    "end": 30
+   },
+   "content": "django/urls/__init__.py:1| from .base import (\ndjango/urls/__init__.py:2|     clear_script_prefix, clear_url_caches, get_script_prefix, get_urlconf,\ndjango/urls/__init__.py:3|     is_valid_path, resolve, reverse, reverse_lazy, set_script_prefix,\ndjango/urls/__init__.py:4|     set_urlconf, translate_url,\ndjango/urls/__init__.py:5| )\ndjango/urls/__init__.py:6| from .conf import include, path, re_path\ndjango/urls/__init__.py:7| from .converters import register_converter\ndjango/urls/__init__.py:8| from .exceptions import NoReverseMatch, Resolver404\ndjango/urls/__init__.py:9| from .resolvers import (\ndjango/urls/__init__.py:10|     LocalePrefixPattern, ResolverMatch, URLPattern, URLResolver,\ndjango/urls/__init__.py:11|     get_ns_resolver, get_resolver,\ndjango/urls/__init__.py:12| )\ndjango/urls/__init__.py:13| from .utils import get_callable, get_mod_func\ndjango/urls/__init__.py:14| \ndjango/urls/__init__.py:15| __all__ = [\ndjango/urls/__init__.py:16|     'LocalePrefixPattern', 'NoReverseMatch', 'URLPattern',\ndjango/urls/__init__.py:17|     'URLResolver', 'Resolver404', 'ResolverMatch', 'clear_script_prefix',\ndjango/urls/__init__.py:18|     'clear_url_caches', 'get_callable', 'get_mod_func', 'get_ns_resolver',\ndjango/urls/__init__.py:19|     'get_resolver', 'get_script_prefix', 'get_urlconf', 'include',\ndjango/urls/__init__.py:20|     'is_valid_path', 'path', 're_path', 'register_converter', 'resolve',\ndjango/urls/__init__.py:21|     'reverse', 'reverse_lazy', 'set_script_prefix', 'set_urlconf',\ndjango/urls/__init__.py:22|     'translate_url',\ndjango/urls/__init__.py:23| ]"
+  },
+  {
+   "id": "C11",
+   "kind": "tool_result",
+   "tool": "get_source",
+   "tool_args": {
+    "end": 200,
+    "file": "django/test/signals.py",
+    "start": 130
+   },
+   "content": "django/test/signals.py:130| @receiver(setting_changed)\ndjango/test/signals.py:131| def file_storage_changed(**kwargs):\ndjango/test/signals.py:132|     if kwargs['setting'] == 'DEFAULT_FILE_STORAGE':\ndjango/test/signals.py:133|         from django.core.files.storage import default_storage\ndjango/test/signals.py:134|         default_storage._wrapped = empty\ndjango/test/signals.py:135| \ndjango/test/signals.py:136| \ndjango/test/signals.py:137| @receiver(setting_changed)\ndjango/test/signals.py:138| def complex_setting_changed(**kwargs):\ndjango/test/signals.py:139|     if kwargs['enter'] and kwargs['setting'] in COMPLEX_OVERRIDE_SETTINGS:\ndjango/test/signals.py:140|         # Considering the current implementation of the signals framework,\ndjango/test/signals.py:141|         # this stacklevel shows the line containing the override_settings call.\ndjango/test/signals.py:142|         warnings.warn(\"Overriding setting %s can lead to unexpected behavior.\"\ndjango/test/signals.py:143|                       % kwargs['setting'], stacklevel=6)\ndjango/test/signals.py:144| \ndjango/test/signals.py:145| \ndjango/test/signals.py:146| @receiver(setting_changed)\ndjango/test/signals.py:147| def root_urlconf_changed(**kwargs):\ndjango/test/signals.py:148|     if kwargs['setting'] == 'ROOT_URLCONF':\ndjango/test/signals.py:149|         from django.urls import clear_url_caches, set_urlconf\ndjango/test/signals.py:150|         clear_url_caches()\ndjango/test/signals.py:151|         set_urlconf(None)\ndjango/test/signals.py:152| \ndjango/test/signals.py:153| \ndjango/test/signals.py:154| @receiver(setting_changed)\ndjango/test/signals.py:155| def static_storage_changed(**kwargs):\ndjango/test/signals.py:156|     if kwargs['setting'] in {\ndjango/test/signals.py:157|         'STATICFILES_STORAGE',\ndjango/test/signals.py:158|         'STATIC_ROOT',\ndjango/test/signals.py:159|         'STATIC_URL',\ndjango/test/signals.py:160|     }:\ndjango/test/signals.py:161|         from django.contrib.staticfiles.storage import staticfiles_storage\ndjango/test/signals.py:162|         staticfiles_storage._wrapped = empty\ndjango/test/signals.py:163| \ndjango/test/signals.py:164| \ndjango/test/signals.py:165| @receiver(setting_changed)\ndjango/test/signals.py:166| def static_finders_changed(**kwargs):\ndjango/test/signals.py:167|     if kwargs['setting'] in {\ndjango/test/signals.py:168|         'STATICFILES_DIRS',\ndjango/test/signals.py:169|         'STATIC_ROOT',\ndjango/test/signals.py:170|     }:\ndjango/test/signals.py:171|         from django.contrib.staticfiles.finders import get_finder\ndjango/test/signals.py:172|         get_finder.cache_clear()\ndjango/test/signals.py:173| \ndjango/test/signals.py:174| \ndjango/test/signals.py:175| @receiver(setting_changed)\ndjango/test/signals.py:176| def auth_password_validators_changed(**kwargs):\ndjango/test/signals.py:177|     if kwargs['setting'] == 'AUTH_PASSWORD_VALIDATORS':\ndjango/test/signals.py:178|         from django.contrib.auth.password_validation import get_default_password_validators\ndjango/test/signals.py:179|         get_default_password_validators.cache_clear()\ndjango/test/signals.py:180| \ndjango/test/signals.py:181| \ndjango/test/signals.py:182| @receiver(setting_changed)\ndjango/test/signals.py:183| def user_model_swapped(**kwargs):\ndjango/test/signals.py:184|     if kwargs['setting'] == 'AUTH_USER_MODEL':\ndjango/test/signals.py:185|         apps.clear_cache()\ndjango/test/signals.py:186|         try:\ndjango/test/signals.py:187|             from django.contrib.auth import get_user_model\ndjango/test/signals.py:188|             UserModel = get_user_model()\ndjango/test/signals.py:189|         except ImproperlyConfigured:\ndjango/test/signals.py:190|             # Some tests set an invalid AUTH_USER_MODEL.\ndjango/test/signals.py:191|             pass\ndjango/test/signals.py:192|         else:\ndjango/test/signals.py:193|             from django.contrib.auth import backends\ndjango/test/signals.py:194|             backends.UserModel = UserModel\ndjango/test/signals.py:195| \ndjango/test/signals.py:196|             from django.contrib.auth import forms\ndjango/test/signals.py:197|             forms.UserModel = UserModel\ndjango/test/signals.py:198| \ndjango/test/signals.py:199|             from django.contrib.auth.handlers import modwsgi\ndjango/test/signals.py:200|             modwsgi.UserModel = UserModel"
+  },
+  {
+   "id": "C14",
+   "kind": "tool_result",
+   "tool": "search_code",
+   "tool_args": {
+    "c": "get_resolver.cache_clear"
+   },
+   "content": "Found 1 code matches for 'get_resolver.cache_clear'.\n\ndjango/urls/base.py:92| \ndjango/urls/base.py:93| def clear_url_caches():\ndjango/urls/base.py:94|     get_callable.cache_clear()\ndjango/urls/base.py:95|     _get_resolver.cache_clear()\ndjango/urls/base.py:96|     get_ns_resolver.cache_clear()\ndjango/urls/base.py:97| \ndjango/urls/base.py:98|"
+  },
+  {
+   "id": "C22",
+   "kind": "tool_result",
+   "tool": "run_python",
+   "tool_args": {
+    "script": "/tmp/sdsl_work/probe_resolver.py",
+    "args": [
+     "/testbed"
+    ]
+   },
+   "content": "$ python /tmp/sdsl_work/probe_resolver.py /testbed\nexit code: 0\n--- stdout ---\nrepo: /testbed\nget_resolver has cache_clear attr: False\nresolvers module has _get_resolver: True\nget_resolver() is get_resolver('urlpatterns_reverse.named_urls'): True\nget_resolver() is get_resolver(None): True\nget_resolver() is get_resolver(): True\nafter clear_url_caches: URLResolver instances created for 3 calls: 1\nafter clear: a is b: True  a is c: True\nafter 2nd clear: d is a: False\n_get_resolver.cache_info(): CacheInfo(hits=0, misses=1, maxsize=None, currsize=1)\n\n--- stderr ---\n"
+  },
+  {
+   "id": "C23",
+   "kind": "tool_result",
+   "tool": "run_python",
+   "tool_args": {
+    "script": "/tmp/sdsl_work/probe_resolver.py",
+    "args": [
+     "/tmp/sdsl_work/buggy_repo"
+    ]
+   },
+   "content": "$ python /tmp/sdsl_work/probe_resolver.py /tmp/sdsl_work/buggy_repo\nexit code: 0\n--- stdout ---\nrepo: /tmp/sdsl_work/buggy_repo\nget_resolver has cache_clear attr: True\nresolvers module has _get_resolver: False\nget_resolver() is get_resolver('urlpatterns_reverse.named_urls'): False\nget_resolver() is get_resolver(None): False\nget_resolver() is get_resolver(): True\nafter clear_url_caches: URLResolver instances created for 3 calls: 3\nafter clear: a is b: False  a is c: False\nafter 2nd clear: d is a: False\n\n--- stderr ---\n"
+  },
+  {
+   "id": "C25",
+   "kind": "tool_result",
+   "tool": "run_python",
+   "tool_args": {
+    "args": [
+     "/testbed"
+    ],
+    "script": "/tmp/sdsl_work/probe2.py"
+   },
+   "content": "$ python /tmp/sdsl_work/probe2.py /testbed\nexit code: 0\n--- stdout ---\nrepo: /testbed\n1. get_resolver.cache_clear() -> AttributeError: 'function' object has no attribute 'cache_clear'\n2. after changing settings.ROOT_URLCONF, get_resolver() is old resolver: False | urlconf_module: urlpatterns_reverse.nested_urls\n3. get_resolver(['a']) -> TypeError: unhashable type: 'list'\n4. resolve('/extra/foo/') -> named-url2\n4. reverse('named-url2', kwargs={'extra': 'foo'}) -> /extra/foo/\n5. clear_url_caches invalidates get_resolver(): True\n6. get_resolver(None) is get_resolver(settings.ROOT_URLCONF): True\n\n--- stderr ---\n"
+  },
+  {
+   "id": "C26",
+   "kind": "tool_result",
+   "tool": "run_python",
+   "tool_args": {
+    "args": [
+     "/tmp/sdsl_work/buggy_repo"
+    ],
+    "script": "/tmp/sdsl_work/probe2.py"
+   },
+   "content": "$ python /tmp/sdsl_work/probe2.py /tmp/sdsl_work/buggy_repo\nexit code: 0\n--- stdout ---\nrepo: /tmp/sdsl_work/buggy_repo\n1. get_resolver.cache_clear() -> OK\n2. after changing settings.ROOT_URLCONF, get_resolver() is old resolver: True | urlconf_module: urlpatterns_reverse.named_urls\n3. get_resolver(['a']) -> TypeError: unhashable type: 'list'\n4. resolve('/extra/foo/') -> named-url2\n4. reverse('named-url2', kwargs={'extra': 'foo'}) -> /extra/foo/\n5. clear_url_caches invalidates get_resolver(): True\n6. get_resolver(None) is get_resolver(settings.ROOT_URLCONF): False\n\n--- stderr ---\n"
+  },
+  {
+   "id": "C27",
+   "kind": "tool_result",
+   "tool": "search_code",
+   "tool_args": {
+    "c": "settings.ROOT_URLCONF ="
+   },
+   "content": "Found 1 code matches for 'settings.ROOT_URLCONF ='.\n\ntests/runtests.py:149| \ntests/runtests.py:150|     # Redirect some settings for the duration of these tests.\ntests/runtests.py:151|     settings.INSTALLED_APPS = ALWAYS_INSTALLED_APPS\ntests/runtests.py:152|     settings.ROOT_URLCONF = 'urls'\ntests/runtests.py:153|     settings.STATIC_URL = '/static/'\ntests/runtests.py:154|     settings.STATIC_ROOT = os.path.join(TMPDIR, 'static')\ntests/runtests.py:155|     settings.TEMPLATES = [{"
+  },
+  {
+   "id": "C32",
+   "kind": "tool_result",
+   "tool": "search_code",
+   "tool_args": {
+    "c": "get_resolver("
+   },
+   "content": "Found 24 code matches for 'get_resolver('.\n\ndjango/conf/urls/i18n.py:28|         `True` if the default language should be prefixed\ndjango/conf/urls/i18n.py:29|     )\ndjango/conf/urls/i18n.py:30|     \"\"\"\ndjango/conf/urls/i18n.py:31|     for url_pattern in get_resolver(urlconf).url_patterns:\ndjango/conf/urls/i18n.py:32|         if isinstance(url_pattern.pattern, LocalePrefixPattern):\ndjango/conf/urls/i18n.py:33|             return True, url_pattern.pattern.prefix_default_language\ndjango/conf/urls/i18n.py:34|     return False, False\n\ndjango/contrib/admindocs/views.py:138|     @staticmethod\ndjango/contrib/admindocs/views.py:139|     def _get_view_func(view):\ndjango/contrib/admindocs/views.py:140|         urlconf = get_urlconf()\ndjango/contrib/admindocs/views.py:141|         if get_resolver(urlconf)._is_callback(view):\ndjango/contrib/admindocs/views.py:142|             mod, func = get_mod_func(view)\ndjango/contrib/admindocs/views.py:143|             try:\ndjango/contrib/admindocs/views.py:144|                 # Separate the module and function, e.g.\n\ndjango/core/checks/urls.py:9| def check_url_config(app_configs, **kwargs):\ndjango/core/checks/urls.py:10|     if getattr(settings, 'ROOT_URLCONF', None):\ndjango/core/checks/urls.py:11|         from django.urls import get_resolver\ndjango/core/checks/urls.py:12|         resolver = get_resolver()\ndjango/core/checks/urls.py:13|         return check_resolver(resolver)\ndjango/core/checks/urls.py:14|     return []\ndjango/core/checks/urls.py:15| \n\ndjango/core/checks/urls.py:36|         return []\ndjango/core/checks/urls.py:37| \ndjango/core/checks/urls.py:38|     from django.urls import get_resolver\ndjango/core/checks/urls.py:39|     resolver = get_resolver()\ndjango/core/checks/urls.py:40|     all_namespaces = _load_all_namespaces(resolver)\ndjango/core/checks/urls.py:41|     counter = Counter(all_namespaces)\ndjango/core/checks/urls.py:42|     non_unique_namespaces = [n for n, count in counter.items() if count > 1]\n\ndjango/core/handlers/base.py:93|         if hasattr(request, 'urlconf'):\ndjango/core/handlers/base.py:94|             urlconf = request.urlconf\ndjango/core/handlers/base.py:95|             set_urlconf(urlconf)\ndjango/core/handlers/base.py:96|             resolver = get_resolver(urlconf)\ndjango/core/handlers/base.py:97|         else:\ndjango/core/handlers/base.py:98|             resolver = get_resolver()\ndjango/core/handlers/base.py:99| \n\nNot shown (19): django/core/handlers/base.py:98, django/core/handlers/exception.py:46, django/core/handlers/exception.py:49, django/core/handlers/exception.py:58, django/core/handlers/exception.py:82, django/core/handlers/exception.py:90, django/urls/base.py:25, django/urls/base.py:31, django/urls/resolvers.py:66, django/urls/resolvers.py:71, django/urls/resolvers.py:74, django/utils/autoreload.py:288, tests/urlpatterns_reverse/tests.py:378, tests/urlpatterns_reverse/tests.py:389, tests/urlpatterns_reverse/tests.py:393, tests/urlpatterns_reverse/tests.py:409, tests/urlpatterns_reverse/tests.py:486, tests/urlpatterns_reverse/tests.py:494, tests/view_tests/views.py:58. Narrow the search (e.g. *_in_file / *_in_class)."
+  },
+  {
+   "id": "C33",
+   "kind": "tool_result",
+   "tool": "get_source",
+   "tool_args": {
+    "end": 110,
+    "file": "django/core/handlers/base.py",
+    "start": 60
+   },
+   "content": "django/core/handlers/base.py:60|         # We only assign to this when initialization is complete as it is used\ndjango/core/handlers/base.py:61|         # as a flag for initialization being complete.\ndjango/core/handlers/base.py:62|         self._middleware_chain = handler\ndjango/core/handlers/base.py:63| \ndjango/core/handlers/base.py:64|     def make_view_atomic(self, view):\ndjango/core/handlers/base.py:65|         non_atomic_requests = getattr(view, '_non_atomic_requests', set())\ndjango/core/handlers/base.py:66|         for db in connections.all():\ndjango/core/handlers/base.py:67|             if db.settings_dict['ATOMIC_REQUESTS'] and db.alias not in non_atomic_requests:\ndjango/core/handlers/base.py:68|                 view = transaction.atomic(using=db.alias)(view)\ndjango/core/handlers/base.py:69|         return view\ndjango/core/handlers/base.py:70| \ndjango/core/handlers/base.py:71|     def get_response(self, request):\ndjango/core/handlers/base.py:72|         \"\"\"Return an HttpResponse object for the given HttpRequest.\"\"\"\ndjango/core/handlers/base.py:73|         # Setup default url resolver for this thread\ndjango/core/handlers/base.py:74|         set_urlconf(settings.ROOT_URLCONF)\ndjango/core/handlers/base.py:75|         response = self._middleware_chain(request)\ndjango/core/handlers/base.py:76|         response._closable_objects.append(request)\ndjango/core/handlers/base.py:77|         if response.status_code >= 400:\ndjango/core/handlers/base.py:78|             log_response(\ndjango/core/handlers/base.py:79|                 '%s: %s', response.reason_phrase, request.path,\ndjango/core/handlers/base.py:80|                 response=response,\ndjango/core/handlers/base.py:81|                 request=request,\ndjango/core/handlers/base.py:82|             )\ndjango/core/handlers/base.py:83|         return response\ndjango/core/handlers/base.py:84| \ndjango/core/handlers/base.py:85|     def _get_response(self, request):\ndjango/core/handlers/base.py:86|         \"\"\"\ndjango/core/handlers/base.py:87|         Resolve and call the view, then apply view, exception, and\ndjango/core/handlers/base.py:88|         template_response middleware. This method is everything that happens\ndjango/core/handlers/base.py:89|         inside the request/response middleware.\ndjango/core/handlers/base.py:90|         \"\"\"\ndjango/core/handlers/base.py:91|         response = None\ndjango/core/handlers/base.py:92| \ndjango/core/handlers/base.py:93|         if hasattr(request, 'urlconf'):\ndjango/core/handlers/base.py:94|             urlconf = request.urlconf\ndjango/core/handlers/base.py:95|             set_urlconf(urlconf)\ndjango/core/handlers/base.py:96|             resolver = get_resolver(urlconf)\ndjango/core/handlers/base.py:97|         else:\ndjango/core/handlers/base.py:98|             resolver = get_resolver()\ndjango/core/handlers/base.py:99| \ndjango/core/handlers/base.py:100|         resolver_match = resolver.resolve(request.path_info)\ndjango/core/handlers/base.py:101|         callback, callback_args, callback_kwargs = resolver_match\ndjango/core/handlers/base.py:102|         request.resolver_match = resolver_match\ndjango/core/handlers/base.py:103| \ndjango/core/handlers/base.py:104|         # Apply view middleware\ndjango/core/handlers/base.py:105|         for middleware_method in self._view_middleware:\ndjango/core/handlers/base.py:106|             response = middleware_method(request, callback, callback_args, callback_kwargs)\ndjango/core/handlers/base.py:107|             if response:\ndjango/core/handlers/base.py:108|                 break\ndjango/core/handlers/base.py:109| \ndjango/core/handlers/base.py:110|         if response is None:"
+  },
+  {
+   "id": "C34",
+   "kind": "tool_result",
+   "tool": "get_source",
+   "tool_args": {
+    "end": 100,
+    "file": "django/core/handlers/exception.py",
+    "start": 40
+   },
+   "content": "django/core/handlers/exception.py:40| \ndjango/core/handlers/exception.py:41| def response_for_exception(request, exc):\ndjango/core/handlers/exception.py:42|     if isinstance(exc, Http404):\ndjango/core/handlers/exception.py:43|         if settings.DEBUG:\ndjango/core/handlers/exception.py:44|             response = debug.technical_404_response(request, exc)\ndjango/core/handlers/exception.py:45|         else:\ndjango/core/handlers/exception.py:46|             response = get_exception_response(request, get_resolver(get_urlconf()), 404, exc)\ndjango/core/handlers/exception.py:47| \ndjango/core/handlers/exception.py:48|     elif isinstance(exc, PermissionDenied):\ndjango/core/handlers/exception.py:49|         response = get_exception_response(request, get_resolver(get_urlconf()), 403, exc)\ndjango/core/handlers/exception.py:50|         log_response(\ndjango/core/handlers/exception.py:51|             'Forbidden (Permission denied): %s', request.path,\ndjango/core/handlers/exception.py:52|             response=response,\ndjango/core/handlers/exception.py:53|             request=request,\ndjango/core/handlers/exception.py:54|             exc_info=sys.exc_info(),\ndjango/core/handlers/exception.py:55|         )\ndjango/core/handlers/exception.py:56| \ndjango/core/handlers/exception.py:57|     elif isinstance(exc, MultiPartParserError):\ndjango/core/handlers/exception.py:58|         response = get_exception_response(request, get_resolver(get_urlconf()), 400, exc)\ndjango/core/handlers/exception.py:59|         log_response(\ndjango/core/handlers/exception.py:60|             'Bad request (Unable to parse request body): %s', request.path,\ndjango/core/handlers/exception.py:61|             response=response,\ndjango/core/handlers/exception.py:62|             request=request,\ndjango/core/handlers/exception.py:63|             exc_info=sys.exc_info(),\ndjango/core/handlers/exception.py:64|         )\ndjango/core/handlers/exception.py:65| \ndjango/core/handlers/exception.py:66|     elif isinstance(exc, SuspiciousOperation):\ndjango/core/handlers/exception.py:67|         if isinstance(exc, (RequestDataTooBig, TooManyFieldsSent)):\ndjango/core/handlers/exception.py:68|             # POST data can't be accessed again, otherwise the original\ndjango/core/handlers/exception.py:69|             # exception would be raised.\ndjango/core/handlers/exception.py:70|             request._mark_post_parse_error()\ndjango/core/handlers/exception.py:71| \ndjango/core/handlers/exception.py:72|         # The request logger receives events for any problematic request\ndjango/core/handlers/exception.py:73|         # The security logger receives events for all SuspiciousOperations\ndjango/core/handlers/exception.py:74|         security_logger = logging.getLogger('django.security.%s' % exc.__class__.__name__)\ndjango/core/handlers/exception.py:75|         security_logger.error(\ndjango/core/handlers/exception.py:76|             str(exc),\ndjango/core/handlers/exception.py:77|             extra={'status_code': 400, 'request': request},\ndjango/core/handlers/exception.py:78|         )\ndjango/core/handlers/exception.py:79|         if settings.DEBUG:\ndjango/core/handlers/exception.py:80|             response = debug.technical_500_response(request, *sys.exc_info(), status_code=400)\ndjango/core/handlers/exception.py:81|         else:\ndjango/core/handlers/exception.py:82|             response = get_exception_response(request, get_resolver(get_urlconf()), 400, exc)\ndjango/core/handlers/exception.py:83| \ndjango/core/handlers/exception.py:84|     elif isinstance(exc, SystemExit):\ndjango/core/handlers/exception.py:85|         # Allow sys.exit() to actually exit. See tickets #1023 and #4701\ndjango/core/handlers/exception.py:86|         raise\ndjango/core/handlers/exception.py:87| \ndjango/core/handlers/exception.py:88|     else:\ndjango/core/handlers/exception.py:89|         signals.got_request_exception.send(sender=None, request=request)\ndjango/core/handlers/exception.py:90|         response = handle_uncaught_exception(request, get_resolver(get_urlconf()), sys.exc_info())\ndjango/core/handlers/exception.py:91|         log_response(\ndjango/core/handlers/exception.py:92|             '%s: %s', response.reason_phrase, request.path,\ndjango/core/handlers/exception.py:93|             response=response,\ndjango/core/handlers/exception.py:94|             request=request,\ndjango/core/handlers/exception.py:95|             exc_info=sys.exc_info(),\ndjango/core/handlers/exception.py:96|         )\ndjango/core/handlers/exception.py:97| \ndjango/core/handlers/exception.py:98|     # Force a TemplateResponse to be rendered.\ndjango/core/handlers/exception.py:99|     if not getattr(response, 'is_rendered', True) and callable(getattr(response, 'render', None)):\ndjango/core/handlers/exception.py:100|         response = response.render()"
+  }
+ ],
+ "ended_by": "report",
+ "rounds": 20,
+ "error": null,
+ "prompt_version": "desa-patch-analysis-v1"
+}

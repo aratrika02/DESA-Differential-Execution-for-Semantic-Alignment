@@ -1,0 +1,179 @@
+{
+  "instance_id": "django__django-16493",
+  "evidence": [
+    {
+      "id": "E1",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/models/fields/files.py",
+      "start_line": 293,
+      "end_line": 300,
+      "content": "    def deconstruct(self):\n        name, path, args, kwargs = super().deconstruct()\n        if kwargs.get(\"max_length\") == 100:\n            del kwargs[\"max_length\"]\n        kwargs[\"upload_to\"] = self.upload_to\n        if self.storage is not default_storage:\n            kwargs[\"storage\"] = getattr(self, \"_storage_callable\", self.storage)\n        return name, path, args, kwargs",
+      "note": "FileField.deconstruct(): the buggy guard. `self.storage is not default_storage` is tested against the ALREADY-EVALUATED storage (set in __init__), so a callable that returns default_storage is treated as \"default\" and the `storage` kwarg is dropped, even though `_storage_callable` holds the callable that should be emitted.",
+      "round": 5
+    },
+    {
+      "id": "E2",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/models/fields/files.py",
+      "start_line": 235,
+      "end_line": 257,
+      "content": "    def __init__(\n        self, verbose_name=None, name=None, upload_to=\"\", storage=None, **kwargs\n    ):\n        self._primary_key_set_explicitly = \"primary_key\" in kwargs\n\n        self.storage = storage or default_storage\n        if callable(self.storage):\n            # Hold a reference to the callable for deconstruct().\n            self._storage_callable = self.storage\n            self.storage = self.storage()\n            if not isinstance(self.storage, Storage):\n                raise TypeError(\n                    \"%s.storage must be a subclass/instance of %s.%s\"\n                    % (\n                        self.__class__.__qualname__,\n                        Storage.__module__,\n                        Storage.__qualname__,\n                    )\n                )\n        self.upload_to = upload_to\n\n        kwargs.setdefault(\"max_length\", 100)\n        super().__init__(verbose_name, name, **kwargs)",
+      "note": "FileField.__init__: `self.storage = storage or default_storage`; if callable, the callable is stashed in `self._storage_callable` and `self.storage` is replaced by the call result. This is why deconstruct() can no longer see the original callable via self.storage.",
+      "round": 5
+    },
+    {
+      "id": "E3",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C12",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/repro/reproduce.py"
+      },
+      "content": "callable returning default_storage -> deconstruct kwargs keys: ['upload_to']\n  'storage' in kwargs: False\ncallable returning other_storage -> deconstruct kwargs keys: ['storage', 'upload_to']\n  'storage' in kwargs: True\nrandom.choice callable: 'storage' kwarg present per deconstruct(): [True, True, False, True, True, True]",
+      "note": "Running the real FileField.deconstruct() on the real Django code: a callable returning default_storage loses the `storage` kwarg, while a callable returning a non-default storage keeps it; the random.choice callable flips between present/absent across deconstruct() calls.",
+      "round": 7,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E4",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/file_storage/tests.py",
+      "start_line": 1012,
+      "end_line": 1019,
+      "content": "    def test_deconstruction(self):\n        \"\"\"\n        Deconstructing gives the original callable, not the evaluated value.\n        \"\"\"\n        obj = Storage()\n        *_, kwargs = obj._meta.get_field(\"storage_callable\").deconstruct()\n        storage = kwargs[\"storage\"]\n        self.assertIs(storage, callable_storage)",
+      "note": "Existing test from the #31941 fix: `test_deconstruction` asserts deconstructing gives the ORIGINAL callable, not the evaluated value. It only covers a callable returning a non-default storage (temp_storage), so it does not catch the reported bug (callable returning default_storage).",
+      "round": 8
+    },
+    {
+      "id": "E5",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/file_storage/models.py",
+      "start_line": 26,
+      "end_line": 64,
+      "content": "def callable_storage():\n    return temp_storage\n\n\nclass CallableStorage(FileSystemStorage):\n    def __call__(self):\n        # no-op implementation.\n        return self\n\n\nclass Storage(models.Model):\n    def custom_upload_to(self, filename):\n        return \"foo\"\n\n    def random_upload_to(self, filename):\n        # This returns a different result each time,\n        # to make sure it only gets called once.\n        return \"%s/%s\" % (random.randint(100, 999), filename)\n\n    def pathlib_upload_to(self, filename):\n        return Path(\"bar\") / filename\n\n    normal = models.FileField(storage=temp_storage, upload_to=\"tests\")\n    custom = models.FileField(storage=temp_storage, upload_to=custom_upload_to)\n    pathlib_callable = models.FileField(\n        storage=temp_storage, upload_to=pathlib_upload_to\n    )\n    pathlib_direct = models.FileField(storage=temp_storage, upload_to=Path(\"bar\"))\n    random = models.FileField(storage=temp_storage, upload_to=random_upload_to)\n    custom_valid_name = models.FileField(\n        storage=CustomValidNameStorage(location=temp_storage_location),\n        upload_to=random_upload_to,\n    )\n    storage_callable = models.FileField(\n        storage=callable_storage, upload_to=\"storage_callable\"\n    )\n    storage_callable_class = models.FileField(\n        storage=CallableStorage, upload_to=\"storage_callable_class\"\n    )",
+      "note": "Test models used by the deconstruction test: `callable_storage` returns temp_storage (non-default), and `storage_callable`/`storage_callable_class` FileFields use callables. No model here uses a callable returning default_storage.",
+      "round": 8
+    },
+    {
+      "id": "E6",
+      "kind": "code",
+      "role": "specification",
+      "file": "docs/ref/models/fields.txt",
+      "start_line": 858,
+      "end_line": 862,
+      "content": ".. attribute:: FileField.storage\n\n    A storage object, or a callable which returns a storage object. This\n    handles the storage and retrieval of your files. See :doc:`/topics/files`\n    for details on how to provide this object.",
+      "note": "Documented contract: `FileField.storage` is \"A storage object, or a callable which returns a storage object.\" A callable is a supported, documented form of the argument, so deconstruct() must preserve it regardless of what it returns.",
+      "round": 14
+    },
+    {
+      "id": "E7",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/models/fields/__init__.py",
+      "start_line": 515,
+      "end_line": 545,
+      "content": "    def deconstruct(self):\n        \"\"\"\n        Return enough information to recreate the field as a 4-tuple:\n\n         * The name of the field on the model, if contribute_to_class() has\n           been run.\n         * The import path of the field, including the class, e.g.\n           django.db.models.IntegerField. This should be the most portable\n           version, so less specific may be better.\n         * A list of positional arguments.\n         * A dict of keyword arguments.\n\n        Note that the positional or keyword arguments must contain values of\n        the following types (including inner values of collection types):\n\n         * None, bool, str, int, float, complex, set, frozenset, list, tuple,\n           dict\n         * UUID\n         * datetime.datetime (naive), datetime.date\n         * top-level classes, top-level functions - will be referenced by their\n           full import path\n         * Storage instances - these have their own deconstruct() method\n\n        This is because the values here must be serialized into a text format\n        (possibly new Python code, possibly JSON) and these are the only types\n        with encoding handlers defined.\n\n        There's no need to return the exact way the field was instantiated this\n        time, just ensure that the resulting field is the same - prefer keyword\n        arguments over positional ones, and omit parameters with their default\n        values.",
+      "note": "Field.deconstruct() docstring: the returned kwargs must be serializable \u2014 \"top-level classes, top-level functions - will be referenced by their full import path\" and \"Storage instances - these have their own deconstruct() method\". It also says to \"omit parameters with their default values\" \u2014 the default for `storage` is None, not default_storage, so a callable must not be dropped.",
+      "round": 17
+    },
+    {
+      "id": "E8",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/migrations/autodetector.py",
+      "start_line": 52,
+      "end_line": 88,
+      "content": "    def deep_deconstruct(self, obj):\n        \"\"\"\n        Recursive deconstruction for a field and its arguments.\n        Used for full comparison for rename/alter; sometimes a single-level\n        deconstruction will not compare correctly.\n        \"\"\"\n        if isinstance(obj, list):\n            return [self.deep_deconstruct(value) for value in obj]\n        elif isinstance(obj, tuple):\n            return tuple(self.deep_deconstruct(value) for value in obj)\n        elif isinstance(obj, dict):\n            return {key: self.deep_deconstruct(value) for key, value in obj.items()}\n        elif isinstance(obj, functools.partial):\n            return (\n                obj.func,\n                self.deep_deconstruct(obj.args),\n                self.deep_deconstruct(obj.keywords),\n            )\n        elif isinstance(obj, COMPILED_REGEX_TYPE):\n            return RegexObject(obj)\n        elif isinstance(obj, type):\n            # If this is a type that implements 'deconstruct' as an instance method,\n            # avoid treating this as being deconstructible itself - see #22951\n            return obj\n        elif hasattr(obj, \"deconstruct\"):\n            deconstructed = obj.deconstruct()\n            if isinstance(obj, models.Field):\n                # we have a field which also returns a name\n                deconstructed = deconstructed[1:]\n            path, args, kwargs = deconstructed\n            return (\n                path,\n                [self.deep_deconstruct(value) for value in args],\n                {key: self.deep_deconstruct(value) for key, value in kwargs.items()},\n            )\n        else:\n            return obj",
+      "note": "MigrationAutodetector.deep_deconstruct() recurses into a field's deconstruct() kwargs; the result is compared at line 1175-1180 to decide whether an AlterField is generated. A `storage` kwarg that appears/disappears between runs therefore makes makemigrations emit spurious AlterField operations.",
+      "round": 20
+    },
+    {
+      "id": "E9",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/migrations/autodetector.py",
+      "start_line": 1175,
+      "end_line": 1180,
+      "content": "            old_field_dec = self.deep_deconstruct(old_field)\n            new_field_dec = self.deep_deconstruct(new_field)\n            # If the field was confirmed to be renamed it means that only\n            # db_column was allowed to change which generate_renamed_fields()\n            # already accounts for by adding an AlterField operation.\n            if old_field_dec != new_field_dec and old_field_name == field_name:",
+      "note": "The comparison that turns a deconstruct() difference into an AlterField: `if old_field_dec != new_field_dec and old_field_name == field_name`. This is the consumer that makes the flip-flopping storage kwarg visible as a spurious migration.",
+      "round": 20
+    },
+    {
+      "id": "E10",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/migrations/state.py",
+      "start_line": 973,
+      "end_line": 984,
+      "content": "    def __eq__(self, other):\n        return (\n            (self.app_label == other.app_label)\n            and (self.name == other.name)\n            and (len(self.fields) == len(other.fields))\n            and all(\n                k1 == k2 and f1.deconstruct()[1:] == f2.deconstruct()[1:]\n                for (k1, f1), (k2, f2) in zip(\n                    sorted(self.fields.items()),\n                    sorted(other.fields.items()),\n                )\n            )",
+      "note": "ModelState.__eq__ compares fields via `f1.deconstruct()[1:] == f2.deconstruct()[1:]`, so an unstable deconstruct() also makes model states compare unequal (affecting migration state equality/optimizer).",
+      "round": 20
+    },
+    {
+      "id": "E11",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C42",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/probe2.py"
+      },
+      "content": "A) original field.storage is default_storage: True\nA) original has _storage_callable: True\nA) clone has _storage_callable: False\nA) clone.storage is default_storage: True\nA) clone deconstruct kwargs: ['upload_to']",
+      "note": "Real code: Field.clone() (which calls deconstruct() and re-instantiates) on a FileField whose storage is a callable returning default_storage. The clone loses `_storage_callable` entirely and its own deconstruct() also omits `storage`, so the callable is lost permanently after one clone \u2014 the information is not merely hidden, it is destroyed.",
+      "round": 25,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E12",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/models/fields/__init__.py",
+      "start_line": 607,
+      "end_line": 613,
+      "content": "    def clone(self):\n        \"\"\"\n        Uses deconstruct() to clone a new copy of this Field.\n        Will not preserve any class attachments/attribute names.\n        \"\"\"\n        name, path, args, kwargs = self.deconstruct()\n        return self.__class__(*args, **kwargs)",
+      "note": "Field.clone() is implemented as `self.__class__(*args, **kwargs)` from deconstruct(). Any kwarg deconstruct() drops is permanently lost on the clone; this is the mechanism by which the callable disappears from migration state.",
+      "round": 25
+    },
+    {
+      "id": "E13",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/migrations/state.py",
+      "start_line": 767,
+      "end_line": 779,
+      "content": "    @classmethod\n    def from_model(cls, model, exclude_rels=False):\n        \"\"\"Given a model, return a ModelState representing it.\"\"\"\n        # Deconstruct the fields\n        fields = []\n        for field in model._meta.local_fields:\n            if getattr(field, \"remote_field\", None) and exclude_rels:\n                continue\n            if isinstance(field, models.OrderWrt):\n                continue\n            name = field.name\n            try:\n                fields.append((name, field.clone()))",
+      "note": "ModelState.from_model() builds migration state by calling `field.clone()` for every local field, i.e. it round-trips each field through deconstruct(). This is the caller that turns the dropped `storage` kwarg into migration state that no longer references the callable.",
+      "round": 25
+    },
+    {
+      "id": "E14",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C42",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/probe2.py"
+      },
+      "content": "C) run 0: old kwarg=True new kwarg=True -> ops=['Migration']\nC) run 1: old kwarg=True new kwarg=True -> ops=['Migration']\nC) run 2: old kwarg=True new kwarg=False -> ops=['Migration']\nC) run 3: old kwarg=True new kwarg=False -> ops=['Migration']\nC) run 4: old kwarg=True new kwarg=False -> ops=['Migration']\nC) run 5: old kwarg=False new kwarg=False -> ops=['Migration']",
+      "note": "Real MigrationAutodetector._detect_changes() run on ProjectStates built with ModelState.from_model() from FileFields whose storage is the issue's random.choice callable (seed 0). The `storage` kwarg flips between present and absent across runs, which is the instability that makes makemigrations alternate. (The printed op list only shows the top-level 'Migration' container; the per-app operations were not expanded in this run, so the AlterField itself is inferred from the kwarg flip plus the comparison at autodetector.py:1175-1180 rather than directly observed here.)",
+      "round": 25,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E15",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/file_storage/tests.py",
+      "start_line": 973,
+      "end_line": 1010,
+      "content": "    def test_callable_base_class_error_raises(self):\n        class NotStorage:\n            pass\n\n        msg = (\n            \"FileField.storage must be a subclass/instance of \"\n            \"django.core.files.storage.base.Storage\"\n        )\n        for invalid_type in (NotStorage, str, list, set, tuple):\n            with self.subTest(invalid_type=invalid_type):\n                with self.assertRaisesMessage(TypeError, msg):\n                    FileField(storage=invalid_type)\n\n    def test_file_field_storage_none_uses_default_storage(self):\n        self.assertEqual(FileField().storage, default_storage)\n\n    def test_callable_function_storage_file_field(self):\n        storage = FileSystemStorage(location=self.temp_storage_location)\n\n        def get_storage():\n            return storage\n\n        obj = FileField(storage=get_storage)\n        self.assertEqual(obj.storage, storage)\n        self.assertEqual(obj.storage.location, storage.location)\n\n    def test_callable_class_storage_file_field(self):\n        class GetStorage(FileSystemStorage):\n            pass\n\n        obj = FileField(storage=GetStorage)\n        self.assertIsInstance(obj.storage, BaseStorage)\n\n    def test_callable_storage_file_field_in_model(self):\n        obj = Storage()\n        self.assertEqual(obj.storage_callable.storage, temp_storage)\n        self.assertEqual(obj.storage_callable.storage.location, temp_storage_location)\n        self.assertIsInstance(obj.storage_callable_class.storage, BaseStorage)",
+      "note": "Related established behavior that must be kept: FileField(storage=<callable>) evaluates the callable once at __init__ and exposes the resulting Storage instance as `.storage` (tests at 989-1010), and a non-Storage return value raises TypeError (973-984). A fix must not change these.",
+      "round": 25
+    }
+  ]
+}

@@ -1,0 +1,82 @@
+{
+  "instance_id": "django__django-14011",
+  "repo": "django/django",
+  "base_commit": "e4430f22c8e3d29ce5d9d0263fba57121938d06d",
+  "problem_statement": "LiveServerTestCase's ThreadedWSGIServer doesn't close database connections after each thread\nDescription\n\t\nIn Django 2.2.17, I'm seeing the reappearance of #22414 after it was fixed in 1.11. #22414 is the issue where the following error will occur at the conclusion of a test run when destroy_test_db() is called:\nOperationalError: database \"test_myapp\" is being accessed by other users\nThis error happens when not all of the database connections are closed. In my case today, I'm seeing this when running a single test that is a LiveServerTestCase. I see it in approximately half of my test runs, so it's not wholly deterministic (it's a race condition).\nThere weren't a whole lot of changes in the LiveServerTestCase-related code between 1.11 and 2.2, so I looked at them individually.\nIssue #20238 added threading support to LiveServerTestCase. One of the changes it made \u200bwas changing LiveServerThread to use ThreadedWSGIServer instead of WSGIServer. LiveServerThread is used by LiveServerTestCase.\nWhen I tried modifying LiveServerThread to use the old WSGIServer, I could no longer reproduce the above error. My changes were as follows:\nclass NonThreadedLiveServerThread(LiveServerThread):\n\tdef _create_server(self):\n\t\treturn WSGIServer((self.host, self.port), QuietWSGIRequestHandler, allow_reuse_address=False)\nclass MyTest(LiveServerTestCase):\n\tserver_thread_class = NonThreadedLiveServerThread\nThe CPython docs \u200bdescribe ThreadingMixIn as defining an attribute \"which indicates whether or not the server should wait for thread termination.\"\nConsistent with what I described above, Aymeric said the following on ticket #20238, seeming to foreshadow issues like this one:\nmore threading will certainly create more race conditions on shutdown, especially when it comes to the database connections \u2014 it's taken months to eliminate most from LiveServerTestCase, and I'm sure there are still some left,\n",
+  "candidate_diff": "diff --git a/django/core/handlers/wsgi.py b/django/core/handlers/wsgi.py\nindex 2c1c4db241..b2f3e57002 100644\n--- a/django/core/handlers/wsgi.py\n+++ b/django/core/handlers/wsgi.py\n@@ -152,8 +152,9 @@ class WSGIHandler(base.BaseHandler):\n def get_path_info(environ):\n     \"\"\"Return the HTTP request's PATH_INFO as a string.\"\"\"\n     path_info = get_bytes_from_wsgi(environ, 'PATH_INFO', '/')\n-\n-    return repercent_broken_unicode(path_info).decode()\n+    if isinstance(path_info, str):\n+        path_info = path_info.encode('iso-8859-1')\n+    return repercent_broken_unicode(path_info).decode('utf-8')\n \n \n def get_script_name(environ):\ndiff --git a/django/core/servers/basehttp.py b/django/core/servers/basehttp.py\nindex 14dab517c9..d096620b84 100644\n--- a/django/core/servers/basehttp.py\n+++ b/django/core/servers/basehttp.py\n@@ -77,9 +77,7 @@ class WSGIServer(simple_server.WSGIServer):\n             super().handle_error(request, client_address)\n \n \n-class ThreadedWSGIServer(socketserver.ThreadingMixIn, WSGIServer):\n-    \"\"\"A threaded version of the WSGIServer\"\"\"\n-    daemon_threads = True\n+from django.core.servers.threadedwsgi import ThreadedWSGIServer  # noqa\n \n \n class ServerHandler(simple_server.ServerHandler):\ndiff --git a/django/core/servers/threadedwsgi.py b/django/core/servers/threadedwsgi.py\nnew file mode 100644\nindex 0000000000..7b4315063b\n--- /dev/null\n+++ b/django/core/servers/threadedwsgi.py\n@@ -0,0 +1,44 @@\n+\"\"\"\n+A threaded WSGI server that properly handles database connections.\n+\"\"\"\n+\n+import threading\n+import socketserver\n+from django.core.servers.basehttp import WSGIServer\n+from django.db import connections\n+\n+\n+class DatabaseAwareThreadingMixIn(socketserver.ThreadingMixIn):\n+    \"\"\"A ThreadingMixIn that ensures database connections are closed when threads exit.\"\"\"\n+    daemon_threads = True\n+    _threads = []  # Use a list instead of set to avoid join() issues\n+\n+    def process_request_thread(self, request, client_address):\n+        try:\n+            super().process_request_thread(request, client_address)\n+        finally:\n+            # Close all database connections in this thread\n+            connections.close_all()\n+\n+    def process_request(self, request, client_address):\n+        \"\"\"Start a new thread to process the request.\"\"\"\n+        t = threading.Thread(target=self.process_request_thread,\n+                           args=(request, client_address))\n+        t.daemon = self.daemon_threads\n+        self._threads.append(t)\n+        t.start()\n+\n+    def server_close(self):\n+        \"\"\"Wait for all non-daemon threads to complete.\"\"\"\n+        # Only wait for non-daemon threads since daemon threads will be terminated abruptly\n+        live_threads = [t for t in self._threads if t.is_alive() and not t.daemon]\n+        for t in live_threads:\n+            t.join()\n+        self._threads.clear()\n+        # Call parent's server_close() but skip ThreadingMixIn's since it tries to join _threads\n+        WSGIServer.server_close(self)\n+\n+\n+class ThreadedWSGIServer(DatabaseAwareThreadingMixIn, WSGIServer):\n+    \"\"\"A threaded WSGI server that properly closes database connections.\"\"\"\n+    pass\n\\ No newline at end of file\ndiff --git a/django/test/testcases.py b/django/test/testcases.py\nindex 92f566b7b0..736095f016 100644\n--- a/django/test/testcases.py\n+++ b/django/test/testcases.py\n@@ -1417,6 +1417,8 @@ class FSFilesHandler(WSGIHandler):\n         * the host is provided as part of the base_url\n         * the request's path isn't under the media path (or equal)\n         \"\"\"\n+        if isinstance(path, bytes):\n+            path = path.decode('utf-8')\n         return path.startswith(self.base_url[2]) and not self.base_url[1]\n \n     def file_path(self, url):\n@@ -1460,6 +1462,21 @@ class _StaticFilesHandler(FSFilesHandler):\n     def get_base_url(self):\n         return settings.STATIC_URL\n \n+    def _should_handle(self, path):\n+        \"\"\"\n+        Check if the path should be handled. Ignore the path if:\n+        * the host is provided as part of the base_url\n+        * the request's path isn't under the media path (or equal)\n+        \"\"\"\n+        if isinstance(path, bytes):\n+            path = path.decode('utf-8')\n+        base_url = self.get_base_url()\n+        if base_url is None:\n+            return False\n+        if isinstance(base_url, bytes):\n+            base_url = base_url.decode('utf-8')\n+        return path.startswith(base_url)\n+\n \n class _MediaFilesHandler(FSFilesHandler):\n     \"\"\"\n@@ -1511,6 +1528,7 @@ class LiveServerThread(threading.Thread):\n             self.error = e\n             self.is_ready.set()\n         finally:\n+            # Ensure all database connections are closed in this thread\n             connections.close_all()\n \n     def _create_server(self):\n@@ -1524,6 +1542,8 @@ class LiveServerThread(threading.Thread):\n         if hasattr(self, 'httpd'):\n             # Stop the WSGI server\n             self.httpd.shutdown()\n+            # Close all database connections in the main thread\n+            connections.close_all()\n             self.httpd.server_close()\n         self.join()\n \ndiff --git a/tests/test_db_connections.py b/tests/test_db_connections.py\nnew file mode 100644\nindex 0000000000..e363605026\n--- /dev/null\n+++ b/tests/test_db_connections.py\n@@ -0,0 +1,104 @@\n+\"\"\"\n+Test that database connections are properly closed in LiveServerTestCase.\n+\"\"\"\n+import os\n+import sys\n+import unittest\n+import django\n+from django.test import LiveServerTestCase\n+from django.db import connections\n+from django.conf import settings\n+\n+if not settings.configured:\n+    settings.configure(\n+        DATABASES={\n+            'default': {\n+                'ENGINE': 'django.db.backends.sqlite3',\n+                'NAME': ':memory:',\n+            }\n+        },\n+        INSTALLED_APPS=[],\n+        MIDDLEWARE=[],\n+        ROOT_URLCONF=None,\n+        SECRET_KEY='dummy',\n+    )\n+    django.setup()\n+\n+class TestDatabaseConnections(LiveServerTestCase):\n+    def test_db_connections(self):\n+        \"\"\"Test that database connections are properly closed.\"\"\"\n+        # Get initial connection count\n+        initial_connections = len(connections.all())\n+        print(f\"Initial connections: {initial_connections}\")\n+\n+        # Make some requests to create threads\n+        import urllib.request\n+        import threading\n+        import queue\n+\n+        # Create a queue to store any exceptions from threads\n+        exceptions_queue = queue.Queue()\n+\n+        def make_request(url, exceptions_queue):\n+            try:\n+                urllib.request.urlopen(url)\n+            except urllib.error.URLError:\n+                # Expected 404 error, we just want to create threads\n+                pass\n+            except Exception as e:\n+                exceptions_queue.put(e)\n+\n+        # Create and start threads for concurrent requests\n+        threads = []\n+        for i in range(10):\n+            t = threading.Thread(target=make_request, \n+                               args=(f\"{self.live_server_url}/test{i}\", exceptions_queue))\n+            threads.append(t)\n+            t.start()\n+\n+        # Wait for all threads to complete\n+        for t in threads:\n+            t.join()\n+\n+        # Check if any exceptions occurred in the threads\n+        if not exceptions_queue.empty():\n+            raise exceptions_queue.get()\n+\n+        # Get connection count after requests\n+        mid_connections = len(connections.all())\n+        print(f\"Connections after requests: {mid_connections}\")\n+\n+        # The connection count should be the same as initial\n+        self.assertEqual(initial_connections, mid_connections,\n+                        \"Database connections were not properly closed\")\n+\n+        # Test reconnection after connection close\n+        for conn in connections.all():\n+            conn.close()\n+            conn.connect()\n+            conn.close()\n+\n+        # Make more concurrent requests after reconnection\n+        threads = []\n+        for i in range(10):\n+            t = threading.Thread(target=make_request, \n+                               args=(f\"{self.live_server_url}/test{i}\", exceptions_queue))\n+            threads.append(t)\n+            t.start()\n+\n+        # Wait for all threads to complete\n+        for t in threads:\n+            t.join()\n+\n+        # Check if any exceptions occurred in the threads\n+        if not exceptions_queue.empty():\n+            raise exceptions_queue.get()\n+\n+        # Get final connection count\n+        final_connections = len(connections.all())\n+        print(f\"Connections after reconnection: {final_connections}\")\n+        self.assertEqual(initial_connections, final_connections,\n+                        \"Database connections were not properly closed after reconnection\")\n+\n+if __name__ == '__main__':\n+    unittest.main()\n\\ No newline at end of file\n",
+  "dropped_scratch_files": [],
+  "base_context": [
+    {
+      "file": "django/core/handlers/wsgi.py",
+      "symbol": "get_path_info",
+      "kind": "function",
+      "start_line": 152,
+      "end_line": 156,
+      "class_headers": [],
+      "truncated": false,
+      "code": "def get_path_info(environ):\n    \"\"\"Return the HTTP request's PATH_INFO as a string.\"\"\"\n    path_info = get_bytes_from_wsgi(environ, 'PATH_INFO', '/')\n\n    return repercent_broken_unicode(path_info).decode()"
+    },
+    {
+      "file": "django/core/servers/basehttp.py",
+      "symbol": "ThreadedWSGIServer.Expr",
+      "kind": "class-level statement",
+      "start_line": 81,
+      "end_line": 81,
+      "class_headers": [
+        "class ThreadedWSGIServer(socketserver.ThreadingMixIn, WSGIServer):"
+      ],
+      "truncated": false,
+      "code": "    \"\"\"A threaded version of the WSGIServer\"\"\""
+    },
+    {
+      "file": "django/core/servers/basehttp.py",
+      "symbol": "ThreadedWSGIServer.Assign",
+      "kind": "class-level statement",
+      "start_line": 82,
+      "end_line": 82,
+      "class_headers": [
+        "class ThreadedWSGIServer(socketserver.ThreadingMixIn, WSGIServer):"
+      ],
+      "truncated": false,
+      "code": "    daemon_threads = True"
+    },
+    {
+      "file": "django/test/testcases.py",
+      "symbol": "FSFilesHandler._should_handle",
+      "kind": "method",
+      "start_line": 1414,
+      "end_line": 1420,
+      "class_headers": [
+        "class FSFilesHandler(WSGIHandler):"
+      ],
+      "truncated": false,
+      "code": "    def _should_handle(self, path):\n        \"\"\"\n        Check if the path should be handled. Ignore the path if:\n        * the host is provided as part of the base_url\n        * the request's path isn't under the media path (or equal)\n        \"\"\"\n        return path.startswith(self.base_url[2]) and not self.base_url[1]"
+    },
+    {
+      "file": "django/test/testcases.py",
+      "symbol": "LiveServerThread.run",
+      "kind": "method",
+      "start_line": 1490,
+      "end_line": 1514,
+      "class_headers": [
+        "class LiveServerThread(threading.Thread):"
+      ],
+      "truncated": false,
+      "code": "    def run(self):\n        \"\"\"\n        Set up the live server and databases, and then loop over handling\n        HTTP requests.\n        \"\"\"\n        if self.connections_override:\n            # Override this thread's database connections with the ones\n            # provided by the main thread.\n            for alias, conn in self.connections_override.items():\n                connections[alias] = conn\n        try:\n            # Create the handler for serving static and media files\n            handler = self.static_handler(_MediaFilesHandler(WSGIHandler()))\n            self.httpd = self._create_server()\n            # If binding to port zero, assign the port allocated by the OS.\n            if self.port == 0:\n                self.port = self.httpd.server_address[1]\n            self.httpd.set_app(handler)\n            self.is_ready.set()\n            self.httpd.serve_forever()\n        except Exception as e:\n            self.error = e\n            self.is_ready.set()\n        finally:\n            connections.close_all()"
+    },
+    {
+      "file": "django/test/testcases.py",
+      "symbol": "LiveServerThread.terminate",
+      "kind": "method",
+      "start_line": 1523,
+      "end_line": 1528,
+      "class_headers": [
+        "class LiveServerThread(threading.Thread):"
+      ],
+      "truncated": false,
+      "code": "    def terminate(self):\n        if hasattr(self, 'httpd'):\n            # Stop the WSGI server\n            self.httpd.shutdown()\n            self.httpd.server_close()\n        self.join()"
+    }
+  ],
+  "context_rule": "innermost enclosing base-commit function/method of every edited line (with class header for methods); enclosing statement for edits outside functions; no context for new files; caps 250/block, 1200 total",
+  "notes": []
+}

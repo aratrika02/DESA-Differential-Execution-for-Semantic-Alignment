@@ -1,0 +1,61 @@
+{
+  "instance_id": "django__django-11749",
+  "report": {
+    "observed": "The bug is in django/core/management/__init__.py::call_command (lines 76-160). It builds `parser = command.create_parser(...)`, maps option-string names to dests via `opt_mapping` (lines 116-119), translates kwargs into `arg_options` (line 120), and then appends to `parse_args` only those options for which `opt.required` is True AND `opt.dest in options` (lines 133-138), before calling `parser.parse_args(args=parse_args)` (line 139). It never inspects `parser._mutually_exclusive_groups`.\n\nRuntime facts (real code, unpatched repo):\n- The repro (E16, E2) reproduces exactly as reported: `call_command(Command(), '--shop-id=1')` prints `shop_id=1 shop_name=None`, while `call_command(Command(), shop_id=1)` raises `CommandError: Error: one of the arguments --shop-id --shop is required`.\n- Inspecting the parser (E5): the group members `--shop-id`/`--shop` are in `parser._actions` with `required=False` individually, while `parser._mutually_exclusive_groups` contains one group with `required=True` and members `[['--shop-id'], ['--shop']]`. For `shop_id=1` the forwarding list computed by call_command is empty (`parse_args = []`), and `parser.parse_args([])` raises the group error. `parser.parse_args(['--shop-id=1'])` succeeds.\n- The error surfaces as CommandError (not SystemExit) because CommandParser.error() raises `CommandError(\"Error: %s\" % message)` when not called from the command line (E6, base.py:50-61).\n- The failure is not specific to nargs='?'/type=int: it also occurs for store_const, append and store_true members of a required group (E9). `call_command(Command(), shop_name='foo')` fails identically (E5).\n- The same failure occurs for a required mutually exclusive group declared on a subparser: `call_command(SubCommand(), 'foo', x='1')` -> CommandError, while `'foo', '--x=1'` works (E7). call_command's `get_actions()` already recurses into subparser choices for required actions (E1).\n- Two members of the same group passed as kwargs raise the group error rather than argparse's \"not allowed with argument\" (E9); the group error is raised before call_command's unknown-option TypeError check, so it masks that check too (E9).\n- Related pre-existing quirk in the same forwarding code (E13): the condition tests `opt.dest in options` against the RAW options keys, so a required option passed by its option-string-derived name (`need_me_too`, mapped by opt_mapping to dest `needme2`) is not forwarded and argparse errors with \"the following arguments are required: -t/--need-me-too\".\n- Baseline tests: the 10 existing call_command/subparser tests in tests/user_commands/tests.py pass on the unpatched repo when run directly with unittest (E11); tests/runtests.py could not be used because the `test_sqlite` settings module is not importable in this environment.\n\nSpecification facts:\n- docs/ref/django-admin.txt:1919-1966 (E3) documents that **options are \"named options accepted on the command-line\", that named arguments may be given either as command-line strings or as kwargs (dest name), and that the return value is handle()'s return value.\n- Existing tests (E4, E8): test_call_command_with_required_parameters_in_options, test_call_command_with_required_parameters_in_mixed_options, test_subparser_dest_args, test_subparser_dest_required_args, test_subparser_invalid_option, test_call_command_unrecognized_option \u2014 required options via kwargs, mixed command-line+kwargs, required options inside subparsers, and unknown-option TypeError must all keep working. There is no existing test for a required mutually exclusive group (the missing coverage).\n- Related established behavior (E12): showmigrations declares a NON-required mutually exclusive group (--list/--plan, both dest='format') and callers pass `format='list'`/`format='plan'` as kwargs (tests/migrations/test_commands.py:234, 246, 272); that works today and must not regress.\n- docs/releases/2.0.txt:477-481 (E14) documents that call_command validates the options it receives against the command's parser (unknown options -> TypeError).\n- Data flow after parsing (E15): defaults merged with arg_options (kwargs win), unknown-option TypeError, positional args popped, skip_checks default True, then `command.execute(*args, **defaults)`; callers include django/test/testcases.py, django/test/runner.py, testserver, and db creation (C21).",
+    "hypotheses": [
+      {
+        "statement": "The root cause is that call_command decides what to forward to parse_args using only per-action `required` flags, ignoring required mutually exclusive groups, so a kwarg for a group member is never forwarded and argparse's group check fails.",
+        "supporting": [
+          "E1",
+          "E2",
+          "E5",
+          "E6",
+          "E10",
+          "E16"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "A correct fix must make kwargs for members of a required mutually exclusive group behave like the equivalent command-line form (i.e. call_command(Command(), shop_id=1) must reach handle() with shop_id=1, shop_name=None), while still raising the group error when no member is supplied.",
+        "supporting": [
+          "E2",
+          "E3",
+          "E5",
+          "E9"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "A fix must also cover required groups declared on subparsers, since call_command already recurses into subparser choices for required actions and the same failure occurs there.",
+        "supporting": [
+          "E1",
+          "E7",
+          "E8"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "A fix must not change behavior for non-required mutually exclusive groups (showmigrations format=... kwargs) nor break the existing required-option, mixed-option, subparser and unknown-option tests.",
+        "supporting": [
+          "E4",
+          "E8",
+          "E11",
+          "E12",
+          "E14"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "Any group-aware forwarding must look up the member's dest in arg_options (the translated mapping) rather than in the raw options keys, because the existing code's `opt.dest in options` test already fails for option-string-derived names.",
+        "supporting": [
+          "E13",
+          "E10"
+        ],
+        "contradicting": []
+      }
+    ],
+    "unclear": "Not established: (1) whether a fix should also enforce mutual exclusivity for kwargs (today `call_command(Command(), '--shop-id=1', shop_name='foo')` succeeds silently, E5, whereas the pure command-line form raises \"not allowed with argument\", E9) \u2014 the issue does not say, and no test or doc covers it; (2) whether the group error should keep masking the unknown-option TypeError when both a group member kwarg and an unknown kwarg are passed (E9); (3) whether the option-string-derived-name quirk (E13) is in scope; (4) the exact upstream fix shape (e.g. whether it forwards group members via `arg_options` and/or checks `parser._mutually_exclusive_groups` recursively) \u2014 no patch was inspected. Also, the full test suite could not be run here (tests/runtests.py needs an importable test_sqlite settings module), so only the 10 selected user_commands tests were verified as a baseline.",
+    "inconclusive": false
+  },
+  "note": "agent's own conclusions; not for the spec writer"
+}

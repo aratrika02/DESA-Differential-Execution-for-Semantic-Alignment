@@ -1,0 +1,158 @@
+{
+  "instance_id": "django__django-11734",
+  "repo": "django/django",
+  "base_commit": "999891bd80b3d02dd916731a7a239e1036174885",
+  "problem_statement": "OuterRef in exclude() or ~Q() uses wrong model.\nDescription\n\t\nThe following test (added to tests/queries/test_qs_combinators) fails when trying to exclude results using OuterRef()\ndef test_exists_exclude(self):\n\t# filter()\n\tqs = Number.objects.annotate(\n\t\tfoo=Exists(\n\t\t\tItem.objects.filter(tags__category_id=OuterRef('pk'))\n\t\t)\n\t).filter(foo=True)\n\tprint(qs) # works\n\t# exclude()\n\tqs = Number.objects.annotate(\n\t\tfoo =Exists(\n\t\t\tItem.objects.exclude(tags__category_id=OuterRef('pk'))\n\t\t)\n\t).filter(foo=True)\n\tprint(qs) # crashes\n\t# filter(~Q())\n\tqs = Number.objects.annotate(\n\t\tfoo =Exists(\n\t\t\tItem.objects.filter(~Q(tags__category_id=OuterRef('pk')))\n\t\t)\n\t).filter(foo=True)\n\tprint(qs) # crashes\nIt results in the following error\nValueError: This queryset contains a reference to an outer query and may only be used in a subquery\n",
+  "candidate_diff": "diff --git a/django/db/models/expressions.py b/django/db/models/expressions.py\nindex 2b59dd301a..e78a8dca61 100644\n--- a/django/db/models/expressions.py\n+++ b/django/db/models/expressions.py\n@@ -552,11 +552,31 @@ class ResolvedOuterRef(F):\n     \"\"\"\n     contains_aggregate = False\n \n-    def as_sql(self, *args, **kwargs):\n-        raise ValueError(\n-            'This queryset contains a reference to an outer query and may '\n-            'only be used in a subquery.'\n-        )\n+    def as_sql(self, compiler, connection, **kwargs):\n+        \"\"\"\n+        Generate the SQL for this reference.\n+        \"\"\"\n+        # Get the current query being compiled\n+        query = compiler.query\n+\n+        # If this is a subquery (which it should be), get the outer query\n+        outer_query = getattr(self, 'outer_query', None) or getattr(query, 'outer_query', None)\n+        if not outer_query:\n+            raise ValueError(\n+                'This queryset contains a reference to an outer query and may '\n+                'only be used in a subquery.'\n+            )\n+\n+        # Get the referenced field from the outer query's model\n+        field = outer_query.model._meta.get_field(self.name)\n+        \n+        # Build the column reference using the outer query's base table\n+        qn = compiler.quote_name_unless_alias\n+        outer_alias = outer_query.get_initial_alias()\n+        column = field.get_col(outer_alias)\n+        \n+        # Always use the outer query's base table to ensure consistent references\n+        return \"%s.%s\" % (qn(outer_query.base_table), qn(column.target.column)), []\n \n     def relabeled_clone(self, relabels):\n         return self\n@@ -564,10 +584,30 @@ class ResolvedOuterRef(F):\n \n class OuterRef(F):\n     def resolve_expression(self, query=None, allow_joins=True, reuse=None,\n-                           summarize=False, for_save=False, simple_col=False):\n+                           summarize=False, for_save=False, simple_col=False, outer_query=None):\n         if isinstance(self.name, self.__class__):\n             return self.name\n-        return ResolvedOuterRef(self.name)\n+        resolved = ResolvedOuterRef(self.name)\n+        if outer_query is not None:\n+            resolved.outer_query = outer_query\n+        elif query is not None:\n+            # For negated conditions, we need to ensure the outer query reference is preserved\n+            if hasattr(query, 'outer_query'):\n+                resolved.outer_query = query.outer_query\n+            # Also check if this is a subquery in a negated condition\n+            elif hasattr(query, 'where'):\n+                def find_outer_query(node):\n+                    if hasattr(node, 'outer_query'):\n+                        return node.outer_query\n+                    if hasattr(node, 'parent_query'):\n+                        return find_outer_query(node.parent_query)\n+                    if hasattr(node, 'query'):\n+                        return find_outer_query(node.query)\n+                    return None\n+                outer_query = find_outer_query(query.where)\n+                if outer_query:\n+                    resolved.outer_query = outer_query\n+        return resolved\n \n \n class Func(SQLiteNumericMixin, Expression):\n@@ -1058,6 +1098,20 @@ class Subquery(Expression):\n     def as_sql(self, compiler, connection, template=None, **extra_context):\n         connection.ops.check_expression_support(self)\n         template_params = {**self.extra, **extra_context}\n+\n+        # For negated conditions, we need to ensure the outer query reference is preserved\n+        if hasattr(compiler.query, 'outer_query'):\n+            def set_outer_query(node):\n+                if hasattr(node, 'children'):\n+                    for child in node.children:\n+                        set_outer_query(child)\n+                if hasattr(node, 'query'):\n+                    node.query.outer_query = compiler.query.outer_query\n+                if hasattr(node, 'rhs') and hasattr(node.rhs, 'query'):\n+                    node.rhs.query.outer_query = compiler.query.outer_query\n+            set_outer_query(self.query.where)\n+            self.query.outer_query = compiler.query.outer_query\n+\n         subquery_sql, sql_params = self.query.as_sql(compiler, connection)\n         template_params['subquery'] = subquery_sql[1:-1]\n \n@@ -1087,7 +1141,48 @@ class Exists(Subquery):\n         clone.negated = not self.negated\n         return clone\n \n+    def resolve_expression(self, query=None, allow_joins=True, reuse=None, summarize=False, for_save=False):\n+        # Set up outer query reference for proper OuterRef resolution\n+        if query is not None:\n+            self.query.outer_query = query\n+            # For negated conditions, we need to ensure all subqueries have the outer query reference\n+            def set_outer_query(node):\n+                if hasattr(node, 'children'):\n+                    for child in node.children:\n+                        set_outer_query(child)\n+                if hasattr(node, 'query'):\n+                    node.query.outer_query = query\n+                if hasattr(node, 'rhs') and hasattr(node.rhs, 'query'):\n+                    node.rhs.query.outer_query = query\n+                if hasattr(node, 'lhs') and hasattr(node.lhs, 'query'):\n+                    node.lhs.query.outer_query = query\n+            set_outer_query(self.query.where)\n+            # Also set outer_query on any subqueries in the where clause\n+            def set_subquery_outer_query(node):\n+                if hasattr(node, 'query'):\n+                    node.query.outer_query = query\n+                if hasattr(node, 'children'):\n+                    for child in node.children:\n+                        set_subquery_outer_query(child)\n+                if hasattr(node, 'rhs') and hasattr(node.rhs, 'query'):\n+                    node.rhs.query.outer_query = query\n+                if hasattr(node, 'lhs') and hasattr(node.lhs, 'query'):\n+                    node.lhs.query.outer_query = query\n+            set_subquery_outer_query(self.query.where)\n+        return super().resolve_expression(query, allow_joins, reuse, summarize, for_save)\n+\n     def as_sql(self, compiler, connection, template=None, **extra_context):\n+        # For negated conditions, we need to ensure all subqueries have the outer query reference\n+        if self.negated and hasattr(compiler.query, 'outer_query'):\n+            def set_outer_query(node):\n+                if hasattr(node, 'children'):\n+                    for child in node.children:\n+                        set_outer_query(child)\n+                if hasattr(node, 'query'):\n+                    node.query.outer_query = compiler.query.outer_query\n+                if hasattr(node, 'rhs') and hasattr(node.rhs, 'query'):\n+                    node.rhs.query.outer_query = compiler.query.outer_query\n+            set_outer_query(self.query.where)\n         sql, params = super().as_sql(compiler, connection, template, **extra_context)\n         if self.negated:\n             sql = 'NOT {}'.format(sql)\ndiff --git a/django/db/models/lookups.py b/django/db/models/lookups.py\nindex 105dc93251..2fbc57d195 100644\n--- a/django/db/models/lookups.py\n+++ b/django/db/models/lookups.py\n@@ -89,7 +89,11 @@ class Lookup:\n                 # transformed before being used for lookup\n                 value = Value(value, output_field=self.lhs.output_field)\n             value = self.apply_bilateral_transforms(value)\n-            value = value.resolve_expression(compiler.query)\n+            # For negated conditions, we need to ensure the outer query reference is preserved\n+            if hasattr(compiler.query, 'outer_query'):\n+                value = value.resolve_expression(compiler.query.outer_query)\n+            else:\n+                value = value.resolve_expression(compiler.query)\n         if hasattr(value, 'as_sql'):\n             return compiler.compile(value)\n         else:\n@@ -353,6 +357,19 @@ class In(FieldGetDbPrepValueIterableMixin, BuiltinLookup):\n             placeholder = '(' + ', '.join(sqls) + ')'\n             return (placeholder, sqls_params)\n         else:\n+            # For negated conditions, we need to ensure the outer query reference is preserved\n+            if hasattr(compiler.query, 'outer_query'):\n+                def set_outer_query(node):\n+                    if hasattr(node, 'query'):\n+                        node.query.outer_query = compiler.query.outer_query\n+                    if hasattr(node, 'children'):\n+                        for child in node.children:\n+                            set_outer_query(child)\n+                    if hasattr(node, 'rhs') and hasattr(node.rhs, 'query'):\n+                        node.rhs.query.outer_query = compiler.query.outer_query\n+                    if hasattr(node, 'lhs') and hasattr(node.lhs, 'query'):\n+                        node.lhs.query.outer_query = compiler.query.outer_query\n+                set_outer_query(self.rhs)\n             if not getattr(self.rhs, 'has_select_fields', True):\n                 self.rhs.clear_select_clause()\n                 self.rhs.add_fields(['pk'])\ndiff --git a/django/db/models/sql/compiler.py b/django/db/models/sql/compiler.py\nindex 77e023b92f..7aea457ec5 100644\n--- a/django/db/models/sql/compiler.py\n+++ b/django/db/models/sql/compiler.py\n@@ -403,6 +403,20 @@ class SQLCompiler:\n         return r\n \n     def compile(self, node):\n+        # For negated conditions, we need to ensure the outer query reference is preserved\n+        if hasattr(self.query, 'outer_query'):\n+            def set_outer_query(node):\n+                if hasattr(node, 'query'):\n+                    node.query.outer_query = self.query.outer_query\n+                if hasattr(node, 'children'):\n+                    for child in node.children:\n+                        set_outer_query(child)\n+                if hasattr(node, 'rhs') and hasattr(node.rhs, 'query'):\n+                    node.rhs.query.outer_query = self.query.outer_query\n+                if hasattr(node, 'lhs') and hasattr(node.lhs, 'query'):\n+                    node.lhs.query.outer_query = self.query.outer_query\n+            set_outer_query(node)\n+\n         vendor_impl = getattr(node, 'as_' + self.connection.vendor, None)\n         if vendor_impl:\n             sql, params = vendor_impl(self, self.connection)\ndiff --git a/django/db/models/sql/query.py b/django/db/models/sql/query.py\nindex 35f3c5e1ea..430a2fd244 100644\n--- a/django/db/models/sql/query.py\n+++ b/django/db/models/sql/query.py\n@@ -170,6 +170,7 @@ class Query(BaseExpression):\n         self.used_aliases = set()\n         self.filter_is_sticky = False\n         self.subquery = False\n+        self.outer_query = None  # Reference to the outer query for subqueries\n \n         # SQL-related attributes\n         # Select and related select clauses are expressions to use in the\n@@ -279,7 +280,36 @@ class Query(BaseExpression):\n             raise ValueError(\"Need either using or connection\")\n         if using:\n             connection = connections[using]\n-        return connection.ops.compiler(self.compiler)(self, connection, using)\n+        compiler = connection.ops.compiler(self.compiler)(self, connection, using)\n+        # For negated conditions, we need to ensure the outer query reference is preserved\n+        if hasattr(self, 'outer_query'):\n+            compiler.query.outer_query = self.outer_query\n+            # Also propagate outer_query to any subqueries in negated conditions\n+            def set_outer_query(node):\n+                if hasattr(node, 'query'):\n+                    node.query.outer_query = self.outer_query\n+                if hasattr(node, 'children'):\n+                    for child in node.children:\n+                        set_outer_query(child)\n+                if hasattr(node, 'rhs') and hasattr(node.rhs, 'query'):\n+                    node.rhs.query.outer_query = self.outer_query\n+                if hasattr(node, 'lhs') and hasattr(node.lhs, 'query'):\n+                    node.lhs.query.outer_query = self.outer_query\n+            if hasattr(self, 'where'):\n+                set_outer_query(self.where)\n+                # Also set outer_query on any subqueries in the where clause\n+                def set_subquery_outer_query(node):\n+                    if hasattr(node, 'query'):\n+                        node.query.outer_query = self.outer_query\n+                    if hasattr(node, 'children'):\n+                        for child in node.children:\n+                            set_subquery_outer_query(child)\n+                    if hasattr(node, 'rhs') and hasattr(node.rhs, 'query'):\n+                        node.rhs.query.outer_query = self.outer_query\n+                    if hasattr(node, 'lhs') and hasattr(node.lhs, 'query'):\n+                        node.lhs.query.outer_query = self.outer_query\n+                set_subquery_outer_query(self.where)\n+        return compiler\n \n     def get_meta(self):\n         \"\"\"\ndiff --git a/django/db/models/sql/where.py b/django/db/models/sql/where.py\nindex bf0828dc8b..646e2c7285 100644\n--- a/django/db/models/sql/where.py\n+++ b/django/db/models/sql/where.py\n@@ -76,6 +76,12 @@ class WhereNode(tree.Node):\n         else:\n             full_needed, empty_needed = 1, len(self.children)\n \n+        # For negated conditions, we need to ensure the outer query reference is preserved\n+        if self.negated and hasattr(compiler.query, 'outer_query'):\n+            for child in self.children:\n+                if hasattr(child, 'query'):\n+                    child.query.outer_query = compiler.query.outer_query\n+\n         for child in self.children:\n             try:\n                 sql, params = compiler.compile(child)\n@@ -197,11 +203,34 @@ class WhereNode(tree.Node):\n         if hasattr(node, 'lhs'):\n             node.lhs = cls._resolve_leaf(node.lhs, query, *args, **kwargs)\n         if hasattr(node, 'rhs'):\n+            # For negated conditions, we need to ensure the outer query reference is preserved\n+            if getattr(node, 'negated', False) and hasattr(query, 'outer_query'):\n+                if hasattr(node.rhs, 'query'):\n+                    node.rhs.query.outer_query = query.outer_query\n+                elif hasattr(node.rhs, 'children'):\n+                    for child in node.rhs.children:\n+                        if hasattr(child, 'query'):\n+                            child.query.outer_query = query.outer_query\n             node.rhs = cls._resolve_leaf(node.rhs, query, *args, **kwargs)\n \n-    def resolve_expression(self, *args, **kwargs):\n+    def resolve_expression(self, query=None, *args, **kwargs):\n         clone = self.clone()\n-        clone._resolve_node(clone, *args, **kwargs)\n+        if query is not None:\n+            clone.parent_query = query\n+            # For negated conditions, we need to ensure the outer query reference is preserved\n+            if hasattr(query, 'outer_query'):\n+                def set_outer_query(node):\n+                    if hasattr(node, 'query'):\n+                        node.query.outer_query = query.outer_query\n+                    if hasattr(node, 'children'):\n+                        for child in node.children:\n+                            set_outer_query(child)\n+                    if hasattr(node, 'rhs') and hasattr(node.rhs, 'query'):\n+                        node.rhs.query.outer_query = query.outer_query\n+                    if hasattr(node, 'lhs') and hasattr(node.lhs, 'query'):\n+                        node.lhs.query.outer_query = query.outer_query\n+                set_outer_query(clone)\n+        clone._resolve_node(clone, query, *args, **kwargs)\n         clone.resolved = True\n         return clone\n \ndiff --git a/testapp/__init__.py b/testapp/__init__.py\nnew file mode 100644\nindex 0000000000..a7506fdc94\n--- /dev/null\n+++ b/testapp/__init__.py\n@@ -0,0 +1 @@\n+# Empty init file\n\\ No newline at end of file\ndiff --git a/testapp/models.py b/testapp/models.py\nnew file mode 100644\nindex 0000000000..b66daef682\n--- /dev/null\n+++ b/testapp/models.py\n@@ -0,0 +1,10 @@\n+from django.db import models\n+\n+class Number(models.Model):\n+    pass\n+\n+class Tag(models.Model):\n+    category = models.ForeignKey(Number, on_delete=models.CASCADE)\n+\n+class Item(models.Model):\n+    tags = models.ManyToManyField(Tag)\n\\ No newline at end of file\n",
+  "dropped_scratch_files": [
+    "test_settings.py"
+  ],
+  "base_context": [
+    {
+      "file": "django/db/models/expressions.py",
+      "symbol": "ResolvedOuterRef.as_sql",
+      "kind": "method",
+      "start_line": 555,
+      "end_line": 559,
+      "class_headers": [
+        "class ResolvedOuterRef(F):"
+      ],
+      "truncated": false,
+      "code": "    def as_sql(self, *args, **kwargs):\n        raise ValueError(\n            'This queryset contains a reference to an outer query and may '\n            'only be used in a subquery.'\n        )"
+    },
+    {
+      "file": "django/db/models/expressions.py",
+      "symbol": "OuterRef.resolve_expression",
+      "kind": "method",
+      "start_line": 566,
+      "end_line": 570,
+      "class_headers": [
+        "class OuterRef(F):"
+      ],
+      "truncated": false,
+      "code": "    def resolve_expression(self, query=None, allow_joins=True, reuse=None,\n                           summarize=False, for_save=False, simple_col=False):\n        if isinstance(self.name, self.__class__):\n            return self.name\n        return ResolvedOuterRef(self.name)"
+    },
+    {
+      "file": "django/db/models/expressions.py",
+      "symbol": "Subquery.as_sql",
+      "kind": "method",
+      "start_line": 1058,
+      "end_line": 1066,
+      "class_headers": [
+        "class Subquery(Expression):"
+      ],
+      "truncated": false,
+      "code": "    def as_sql(self, compiler, connection, template=None, **extra_context):\n        connection.ops.check_expression_support(self)\n        template_params = {**self.extra, **extra_context}\n        subquery_sql, sql_params = self.query.as_sql(compiler, connection)\n        template_params['subquery'] = subquery_sql[1:-1]\n\n        template = template or template_params.get('template', self.template)\n        sql = template % template_params\n        return sql, sql_params"
+    },
+    {
+      "file": "django/db/models/expressions.py",
+      "symbol": "Exists.as_sql",
+      "kind": "method",
+      "start_line": 1090,
+      "end_line": 1094,
+      "class_headers": [
+        "class Exists(Subquery):"
+      ],
+      "truncated": false,
+      "code": "    def as_sql(self, compiler, connection, template=None, **extra_context):\n        sql, params = super().as_sql(compiler, connection, template, **extra_context)\n        if self.negated:\n            sql = 'NOT {}'.format(sql)\n        return sql, params"
+    },
+    {
+      "file": "django/db/models/lookups.py",
+      "symbol": "Lookup.process_rhs",
+      "kind": "method",
+      "start_line": 84,
+      "end_line": 96,
+      "class_headers": [
+        "class Lookup:"
+      ],
+      "truncated": false,
+      "code": "    def process_rhs(self, compiler, connection):\n        value = self.rhs\n        if self.bilateral_transforms:\n            if self.rhs_is_direct_value():\n                # Do not call get_db_prep_lookup here as the value will be\n                # transformed before being used for lookup\n                value = Value(value, output_field=self.lhs.output_field)\n            value = self.apply_bilateral_transforms(value)\n            value = value.resolve_expression(compiler.query)\n        if hasattr(value, 'as_sql'):\n            return compiler.compile(value)\n        else:\n            return self.get_db_prep_lookup(value, connection)"
+    },
+    {
+      "file": "django/db/models/lookups.py",
+      "symbol": "In.process_rhs",
+      "kind": "method",
+      "start_line": 333,
+      "end_line": 359,
+      "class_headers": [
+        "class In(FieldGetDbPrepValueIterableMixin, BuiltinLookup):"
+      ],
+      "truncated": false,
+      "code": "    def process_rhs(self, compiler, connection):\n        db_rhs = getattr(self.rhs, '_db', None)\n        if db_rhs is not None and db_rhs != connection.alias:\n            raise ValueError(\n                \"Subqueries aren't allowed across different databases. Force \"\n                \"the inner query to be evaluated using `list(inner_query)`.\"\n            )\n\n        if self.rhs_is_direct_value():\n            try:\n                rhs = OrderedSet(self.rhs)\n            except TypeError:  # Unhashable items in self.rhs\n                rhs = self.rhs\n\n            if not rhs:\n                raise EmptyResultSet\n\n            # rhs should be an iterable; use batch_process_rhs() to\n            # prepare/transform those values.\n            sqls, sqls_params = self.batch_process_rhs(compiler, connection, rhs)\n            placeholder = '(' + ', '.join(sqls) + ')'\n            return (placeholder, sqls_params)\n        else:\n            if not getattr(self.rhs, 'has_select_fields', True):\n                self.rhs.clear_select_clause()\n                self.rhs.add_fields(['pk'])\n            return super().process_rhs(compiler, connection)"
+    },
+    {
+      "file": "django/db/models/sql/compiler.py",
+      "symbol": "SQLCompiler.compile",
+      "kind": "method",
+      "start_line": 405,
+      "end_line": 411,
+      "class_headers": [
+        "class SQLCompiler:"
+      ],
+      "truncated": false,
+      "code": "    def compile(self, node):\n        vendor_impl = getattr(node, 'as_' + self.connection.vendor, None)\n        if vendor_impl:\n            sql, params = vendor_impl(self, self.connection)\n        else:\n            sql, params = node.as_sql(self, self.connection)\n        return sql, params"
+    },
+    {
+      "file": "django/db/models/sql/query.py",
+      "symbol": "Query.__init__",
+      "kind": "method",
+      "start_line": 153,
+      "end_line": 235,
+      "class_headers": [
+        "class Query(BaseExpression):"
+      ],
+      "truncated": false,
+      "code": "    def __init__(self, model, where=WhereNode):\n        self.model = model\n        self.alias_refcount = {}\n        # alias_map is the most important data structure regarding joins.\n        # It's used for recording which joins exist in the query and what\n        # types they are. The key is the alias of the joined table (possibly\n        # the table name) and the value is a Join-like object (see\n        # sql.datastructures.Join for more information).\n        self.alias_map = {}\n        # Sometimes the query contains references to aliases in outer queries (as\n        # a result of split_exclude). Correct alias quoting needs to know these\n        # aliases too.\n        self.external_aliases = set()\n        self.table_map = {}     # Maps table names to list of aliases.\n        self.default_cols = True\n        self.default_ordering = True\n        self.standard_ordering = True\n        self.used_aliases = set()\n        self.filter_is_sticky = False\n        self.subquery = False\n\n        # SQL-related attributes\n        # Select and related select clauses are expressions to use in the\n        # SELECT clause of the query.\n        # The select is used for cases where we want to set up the select\n        # clause to contain other than default fields (values(), subqueries...)\n        # Note that annotations go to annotations dictionary.\n        self.select = ()\n        self.where = where()\n        self.where_class = where\n        # The group_by attribute can have one of the following forms:\n        #  - None: no group by at all in the query\n        #  - A tuple of expressions: group by (at least) those expressions.\n        #    String refs are also allowed for now.\n        #  - True: group by all select fields of the model\n        # See compiler.get_group_by() for details.\n        self.group_by = None\n        self.order_by = ()\n        self.low_mark, self.high_mark = 0, None  # Used for offset/limit\n        self.distinct = False\n        self.distinct_fields = ()\n        self.select_for_update = False\n        self.select_for_update_nowait = False\n        self.select_for_update_skip_locked = False\n        self.select_for_update_of = ()\n\n        self.select_related = False\n        # Arbitrary limit for select_related to prevents infinite recursion.\n        self.max_depth = 5\n\n        # Holds the selects defined by a call to values() or values_list()\n        # excluding annotation_select and extra_select.\n        self.values_select = ()\n\n        # SQL annotation-related attributes\n        self.annotations = {}  # Maps alias -> Annotation Expression\n        self.annotation_select_mask = None\n        self._annotation_select_cache = None\n\n        # Set combination attributes\n        self.combinator = None\n        self.combinator_all = False\n        self.combined_queries = ()\n\n        # These are for extensions. The contents are more or less appended\n        # verbatim to the appropriate clause.\n        self.extra = {}  # Maps col_alias -> (col_sql, params).\n        self.extra_select_mask = None\n        self._extra_select_cache = None\n\n        self.extra_tables = ()\n        self.extra_order_by = ()\n\n        # A tuple that is a set of model field names and either True, if these\n        # are the fields to defer, or False if these are the only fields to\n        # load.\n        self.deferred_loading = (frozenset(), True)\n\n        self._filtered_relations = {}\n\n        self.explain_query = False\n        self.explain_format = None\n        self.explain_options = {}"
+    },
+    {
+      "file": "django/db/models/sql/query.py",
+      "symbol": "Query.get_compiler",
+      "kind": "method",
+      "start_line": 277,
+      "end_line": 282,
+      "class_headers": [
+        "class Query(BaseExpression):"
+      ],
+      "truncated": false,
+      "code": "    def get_compiler(self, using=None, connection=None):\n        if using is None and connection is None:\n            raise ValueError(\"Need either using or connection\")\n        if using:\n            connection = connections[using]\n        return connection.ops.compiler(self.compiler)(self, connection, using)"
+    },
+    {
+      "file": "django/db/models/sql/where.py",
+      "symbol": "WhereNode.as_sql",
+      "kind": "method",
+      "start_line": 65,
+      "end_line": 115,
+      "class_headers": [
+        "class WhereNode(tree.Node):"
+      ],
+      "truncated": false,
+      "code": "    def as_sql(self, compiler, connection):\n        \"\"\"\n        Return the SQL version of the where clause and the value to be\n        substituted in. Return '', [] if this node matches everything,\n        None, [] if this node is empty, and raise EmptyResultSet if this\n        node can't match anything.\n        \"\"\"\n        result = []\n        result_params = []\n        if self.connector == AND:\n            full_needed, empty_needed = len(self.children), 1\n        else:\n            full_needed, empty_needed = 1, len(self.children)\n\n        for child in self.children:\n            try:\n                sql, params = compiler.compile(child)\n            except EmptyResultSet:\n                empty_needed -= 1\n            else:\n                if sql:\n                    result.append(sql)\n                    result_params.extend(params)\n                else:\n                    full_needed -= 1\n            # Check if this node matches nothing or everything.\n            # First check the amount of full nodes and empty nodes\n            # to make this node empty/full.\n            # Now, check if this node is full/empty using the\n            # counts.\n            if empty_needed == 0:\n                if self.negated:\n                    return '', []\n                else:\n                    raise EmptyResultSet\n            if full_needed == 0:\n                if self.negated:\n                    raise EmptyResultSet\n                else:\n                    return '', []\n        conn = ' %s ' % self.connector\n        sql_string = conn.join(result)\n        if sql_string:\n            if self.negated:\n                # Some backends (Oracle at least) need parentheses\n                # around the inner SQL in the negated case, even if the\n                # inner SQL contains just a single expression.\n                sql_string = 'NOT (%s)' % sql_string\n            elif len(result) > 1 or self.resolved:\n                sql_string = '(%s)' % sql_string\n        return sql_string, result_params"
+    },
+    {
+      "file": "django/db/models/sql/where.py",
+      "symbol": "WhereNode._resolve_node",
+      "kind": "method",
+      "start_line": 192,
+      "end_line": 200,
+      "class_headers": [
+        "class WhereNode(tree.Node):"
+      ],
+      "truncated": false,
+      "code": "    @classmethod\n    def _resolve_node(cls, node, query, *args, **kwargs):\n        if hasattr(node, 'children'):\n            for child in node.children:\n                cls._resolve_node(child, query, *args, **kwargs)\n        if hasattr(node, 'lhs'):\n            node.lhs = cls._resolve_leaf(node.lhs, query, *args, **kwargs)\n        if hasattr(node, 'rhs'):\n            node.rhs = cls._resolve_leaf(node.rhs, query, *args, **kwargs)"
+    },
+    {
+      "file": "django/db/models/sql/where.py",
+      "symbol": "WhereNode.resolve_expression",
+      "kind": "method",
+      "start_line": 202,
+      "end_line": 206,
+      "class_headers": [
+        "class WhereNode(tree.Node):"
+      ],
+      "truncated": false,
+      "code": "    def resolve_expression(self, *args, **kwargs):\n        clone = self.clone()\n        clone._resolve_node(clone, *args, **kwargs)\n        clone.resolved = True\n        return clone"
+    }
+  ],
+  "context_rule": "innermost enclosing base-commit function/method of every edited line (with class header for methods); enclosing statement for edits outside functions; no context for new files; caps 250/block, 1200 total",
+  "notes": []
+}

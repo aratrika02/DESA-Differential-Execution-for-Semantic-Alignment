@@ -1,0 +1,60 @@
+{
+  "instance_id": "django__django-13128",
+  "repo": "django/django",
+  "base_commit": "2d67222472f80f251607ae1b720527afceba06ad",
+  "problem_statement": "make temporal subtraction work without ExpressionWrapper\nDescription\n\t\nclass Experiment(models.Model):\n\tstart = models.DateTimeField()\n\tend = models.DateTimeField()\nExperiment.objects.annotate(\n\tdelta=F('end') - F('start') + Value(datetime.timedelta(), output_field=DurationField())\n)\nThis gives:\ndjango.core.exceptions.FieldError: Expression contains mixed types: DateTimeField, DurationField. You must set output_field.\n",
+  "candidate_diff": "diff --git a/django/db/backends/sqlite3/operations.py b/django/db/backends/sqlite3/operations.py\nindex 1f77b3109f..66f3f0642a 100644\n--- a/django/db/backends/sqlite3/operations.py\n+++ b/django/db/backends/sqlite3/operations.py\n@@ -271,6 +271,8 @@ class DatabaseOperations(BaseDatabaseOperations):\n             converters.append(self.convert_uuidfield_value)\n         elif internal_type in ('NullBooleanField', 'BooleanField'):\n             converters.append(self.convert_booleanfield_value)\n+        elif internal_type == 'DurationField':\n+            converters.append(self.convert_durationfield_value)\n         return converters\n \n     def convert_datetimefield_value(self, value, expression, connection):\n@@ -317,6 +319,13 @@ class DatabaseOperations(BaseDatabaseOperations):\n     def convert_booleanfield_value(self, value, expression, connection):\n         return bool(value) if value in (1, 0) else value\n \n+    def convert_durationfield_value(self, value, expression, connection):\n+        if value is not None:\n+            if isinstance(value, datetime.timedelta):\n+                return value\n+            return datetime.timedelta(microseconds=int(value))\n+        return value\n+\n     def bulk_insert_sql(self, fields, placeholder_rows):\n         return \" UNION ALL \".join(\n             \"SELECT %s\" % \", \".join(row)\n@@ -335,10 +344,11 @@ class DatabaseOperations(BaseDatabaseOperations):\n     def combine_duration_expression(self, connector, sub_expressions):\n         if connector not in ['+', '-']:\n             raise DatabaseError('Invalid connector for timedelta: %s.' % connector)\n-        fn_params = [\"'%s'\" % connector] + sub_expressions\n-        if len(fn_params) > 3:\n+        if len(sub_expressions) > 2:\n             raise ValueError('Too many params for timedelta operations.')\n-        return \"django_format_dtdelta(%s)\" % ', '.join(fn_params)\n+        if connector == '+':\n+            return '(%s + %s)' % tuple(sub_expressions)\n+        return '(%s - %s)' % tuple(sub_expressions)\n \n     def integer_field_range(self, internal_type):\n         # SQLite doesn't enforce any integer constraints\n@@ -350,6 +360,10 @@ class DatabaseOperations(BaseDatabaseOperations):\n         params = (*lhs_params, *rhs_params)\n         if internal_type == 'TimeField':\n             return 'django_time_diff(%s, %s)' % (lhs_sql, rhs_sql), params\n+        elif internal_type == 'DateTimeField':\n+            # Convert text timestamps to seconds since epoch and subtract\n+            # Use julianday for higher precision\n+            return 'CAST(ROUND((julianday(%s) - julianday(%s)) * 86400 * 1000000) AS INTEGER)' % (lhs_sql, rhs_sql), params\n         return 'django_timestamp_diff(%s, %s)' % (lhs_sql, rhs_sql), params\n \n     def insert_statement(self, ignore_conflicts=False):\ndiff --git a/django/db/models/expressions.py b/django/db/models/expressions.py\nindex d913658291..9c5e188b3e 100644\n--- a/django/db/models/expressions.py\n+++ b/django/db/models/expressions.py\n@@ -299,17 +299,42 @@ class BaseExpression:\n         the output_field property.\n         \"\"\"\n         sources_iter = (source for source in self.get_source_fields() if source is not None)\n-        for output_field in sources_iter:\n-            for source in sources_iter:\n-                if not isinstance(output_field, source.__class__):\n-                    raise FieldError(\n-                        'Expression contains mixed types: %s, %s. You must '\n-                        'set output_field.' % (\n-                            output_field.__class__.__name__,\n-                            source.__class__.__name__,\n-                        )\n+        sources = list(sources_iter)\n+        if not sources:\n+            return None\n+        output_field = sources[0]\n+        for source in sources[1:]:\n+            if not isinstance(output_field, source.__class__):\n+                # Special cases for temporal operations\n+                if isinstance(self, CombinedExpression):\n+                    # Case 1: Subtracting two datetime fields gives a duration\n+                    if (self.connector == self.SUB and\n+                        isinstance(output_field, fields.DateTimeField) and\n+                        isinstance(source, fields.DateTimeField)):\n+                        return fields.DurationField()\n+                    # Case 2: Adding durations gives a duration\n+                    if (self.connector == self.ADD and\n+                        isinstance(output_field, fields.DurationField) and\n+                        isinstance(source, fields.DurationField)):\n+                        return fields.DurationField()\n+                    # Case 3: Adding a duration to a datetime subtraction gives a duration\n+                    if (self.connector == self.ADD and\n+                        isinstance(output_field, fields.DateTimeField) and\n+                        isinstance(source, fields.DateTimeField)):\n+                        return fields.DurationField()\n+                    # Case 4: Adding a timedelta Value to a datetime subtraction gives a duration\n+                    if (self.connector == self.ADD and\n+                        isinstance(output_field, fields.DateTimeField) and\n+                        isinstance(source, fields.DurationField)):\n+                        return fields.DurationField()\n+                raise FieldError(\n+                    'Expression contains mixed types: %s, %s. You must '\n+                    'set output_field.' % (\n+                        output_field.__class__.__name__,\n+                        source.__class__.__name__,\n                     )\n-            return output_field\n+                )\n+        return output_field\n \n     @staticmethod\n     def _convert_value_noop(value, expression, connection):\n",
+  "dropped_scratch_files": [],
+  "base_context": [
+    {
+      "file": "django/db/backends/sqlite3/operations.py",
+      "symbol": "DatabaseOperations.get_db_converters",
+      "kind": "method",
+      "start_line": 259,
+      "end_line": 274,
+      "class_headers": [
+        "class DatabaseOperations(BaseDatabaseOperations):"
+      ],
+      "truncated": false,
+      "code": "    def get_db_converters(self, expression):\n        converters = super().get_db_converters(expression)\n        internal_type = expression.output_field.get_internal_type()\n        if internal_type == 'DateTimeField':\n            converters.append(self.convert_datetimefield_value)\n        elif internal_type == 'DateField':\n            converters.append(self.convert_datefield_value)\n        elif internal_type == 'TimeField':\n            converters.append(self.convert_timefield_value)\n        elif internal_type == 'DecimalField':\n            converters.append(self.get_decimalfield_converter(expression))\n        elif internal_type == 'UUIDField':\n            converters.append(self.convert_uuidfield_value)\n        elif internal_type in ('NullBooleanField', 'BooleanField'):\n            converters.append(self.convert_booleanfield_value)\n        return converters"
+    },
+    {
+      "file": "django/db/backends/sqlite3/operations.py",
+      "symbol": "DatabaseOperations.combine_duration_expression",
+      "kind": "method",
+      "start_line": 335,
+      "end_line": 341,
+      "class_headers": [
+        "class DatabaseOperations(BaseDatabaseOperations):"
+      ],
+      "truncated": false,
+      "code": "    def combine_duration_expression(self, connector, sub_expressions):\n        if connector not in ['+', '-']:\n            raise DatabaseError('Invalid connector for timedelta: %s.' % connector)\n        fn_params = [\"'%s'\" % connector] + sub_expressions\n        if len(fn_params) > 3:\n            raise ValueError('Too many params for timedelta operations.')\n        return \"django_format_dtdelta(%s)\" % ', '.join(fn_params)"
+    },
+    {
+      "file": "django/db/backends/sqlite3/operations.py",
+      "symbol": "DatabaseOperations.subtract_temporals",
+      "kind": "method",
+      "start_line": 347,
+      "end_line": 353,
+      "class_headers": [
+        "class DatabaseOperations(BaseDatabaseOperations):"
+      ],
+      "truncated": false,
+      "code": "    def subtract_temporals(self, internal_type, lhs, rhs):\n        lhs_sql, lhs_params = lhs\n        rhs_sql, rhs_params = rhs\n        params = (*lhs_params, *rhs_params)\n        if internal_type == 'TimeField':\n            return 'django_time_diff(%s, %s)' % (lhs_sql, rhs_sql), params\n        return 'django_timestamp_diff(%s, %s)' % (lhs_sql, rhs_sql), params"
+    },
+    {
+      "file": "django/db/models/expressions.py",
+      "symbol": "BaseExpression._resolve_output_field",
+      "kind": "method",
+      "start_line": 287,
+      "end_line": 312,
+      "class_headers": [
+        "class BaseExpression:"
+      ],
+      "truncated": false,
+      "code": "    def _resolve_output_field(self):\n        \"\"\"\n        Attempt to infer the output type of the expression. If the output\n        fields of all source fields match then, simply infer the same type\n        here. This isn't always correct, but it makes sense most of the time.\n\n        Consider the difference between `2 + 2` and `2 / 3`. Inferring\n        the type here is a convenience for the common case. The user should\n        supply their own output_field with more complex computations.\n\n        If a source's output field resolves to None, exclude it from this check.\n        If all sources are None, then an error is raised higher up the stack in\n        the output_field property.\n        \"\"\"\n        sources_iter = (source for source in self.get_source_fields() if source is not None)\n        for output_field in sources_iter:\n            for source in sources_iter:\n                if not isinstance(output_field, source.__class__):\n                    raise FieldError(\n                        'Expression contains mixed types: %s, %s. You must '\n                        'set output_field.' % (\n                            output_field.__class__.__name__,\n                            source.__class__.__name__,\n                        )\n                    )\n            return output_field"
+    }
+  ],
+  "context_rule": "innermost enclosing base-commit function/method of every edited line (with class header for methods); enclosing statement for edits outside functions; no context for new files; caps 250/block, 1200 total",
+  "notes": []
+}

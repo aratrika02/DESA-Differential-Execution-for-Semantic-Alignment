@@ -1,0 +1,75 @@
+{
+ "report": {
+  "summary": "The patch rewrites `BaseDatabaseSchemaEditor._delete_composed_index` so that it no longer passes `constraint_kwargs` (`unique=True` / `index=True`) into `_constraint_names`; instead it collects *all* constraints on the given columns (still excluding names declared in `Meta.constraints` / `Meta.indexes`) and then keeps only those whose name ends with `_uniq` (when `constraint_kwargs['unique']` is truthy) or `_idx` (otherwise). The ValueError message now also names the constraint type. Verified on SQLite: removing an `index_together` while a `unique_together` covers the same columns used to raise `ValueError: Found wrong number (2) of constraints ...` and now succeeds, dropping only the `_idx` index. The patch also adds a new, otherwise unreferenced `testapp` package (`__init__.py`, `apps.py` with `TestAppConfig`).",
+  "changes": [
+   {
+    "where": "django/db/backends/base/schema.py:406-418 (BaseDatabaseSchemaEditor._delete_composed_index)",
+    "condition": "Called with constraint_kwargs={'index': True} (i.e. from alter_index_together when an index_together entry is removed) AND the same columns also carry a unique constraint (e.g. a unique_together on the same columns). On SQLite both the `_idx` index and the `_uniq` unique index are reported by introspection with index=True, so the old `index=True` filter matched 2 names.",
+    "before": "`self._constraint_names(model, columns, exclude=..., **constraint_kwargs)` with index=True returned both names -> `len(constraint_names) != 1` -> `ValueError(\"Found wrong number (2) of constraints for <table>(<cols>)\")`; no SQL was executed and the index_together index was left in place.",
+    "after": "`_constraint_names` is called without constraint_kwargs (all constraints on those columns), then filtered to names ending in `_idx`; exactly one name matches, so `_delete_constraint_sql(sql_delete_index, ...)` is executed and the `_idx` index is dropped while the `_uniq` constraint remains. Verified: /testbed run prints `B alter_index_together -> OK` with remaining `['__primary__', '__unnamed_constraint_1__', 'contenttypes_tag2_title_slug_bb8ac17a_uniq']`, while the unpatched repo prints `B alter_index_together -> ValueError: Found wrong number (2) of constraints for contenttypes_tag2(title, slug)` and leaves both `_idx` and `_uniq`.",
+    "who_is_affected": "BaseDatabaseSchemaEditor.alter_index_together (schema.py:396) and, through it, migration operations that remove an index_together (AlterIndexTogether) on any backend whose introspection reports a unique constraint as an index (SQLite confirmed). MySQL's override (django/db/backends/mysql/schema.py:115-129) forwards to this method via super()._delete_composed_index(model, fields, *args).",
+    "evidence_ids": [
+     "E1",
+     "E2",
+     "E3",
+     "E6",
+     "E7",
+     "E9"
+    ]
+   },
+   {
+    "where": "django/db/backends/base/schema.py:413-418 (constraint_type / suffix filter)",
+    "condition": "Any call where the constraint that should be deleted does not have a name ending in `_uniq` (unique case) or `_idx` (index case) \u2014 e.g. names truncated by a backend with a short identifier limit, or constraints created outside `_create_unique_sql` / `_create_index_sql(suffix='_idx')`.",
+    "before": "Selection was based on the introspection flags (`unique=True` / `index=True`) only, so the actual name text was irrelevant; any single matching constraint was deleted regardless of its name.",
+    "after": "Selection is based on the name suffix. `_create_index_name` truncates `hash_suffix_part` to `max_length // 3` when the full name exceeds the limit (schema.py:936-937); with Oracle's `max_name_length() == 30` the 13-char `'<8 hex>_uniq'` suffix is cut to 10 chars, so the stored name ends with `_u` rather than `_uniq` and the filter would match 0 names -> `ValueError(\"Found wrong number (0) of unique constraints for ...\")`. This consequence is derived from the code (not executed here, no Oracle server available).",
+    "who_is_affected": "alter_unique_together (schema.py:380, constraint_kwargs={'unique': True}) and alter_index_together (schema.py:396) on backends that truncate identifiers (Oracle max_name_length=30) or when constraint names were produced by other means.",
+    "evidence_ids": [
+     "E1",
+     "E2",
+     "E5",
+     "E8"
+    ]
+   },
+   {
+    "where": "django/db/backends/base/schema.py:420-426 (ValueError message)",
+    "condition": "Whenever the filtered list does not contain exactly one name (0 or >=2), for both the unique and the index path.",
+    "before": "`ValueError(\"Found wrong number (%s) of constraints for %s(%s)\")` \u2014 no constraint type in the message.",
+    "after": "`ValueError(\"Found wrong number (%s) of %s constraints for %s(%s)\")` with `constraint_type` ('unique' or 'index') inserted, e.g. `Found wrong number (2) of index constraints for ...`. No test in the repository asserts this message text (the only matches for 'Found wrong number' are in django/db/backends/base/schema.py).",
+    "who_is_affected": "Callers of alter_unique_together / alter_index_together that surface the exception text (migrations, user code, error-message assertions).",
+    "evidence_ids": [
+     "E1",
+     "E2",
+     "E11"
+    ]
+   },
+   {
+    "where": "django/db/backends/base/schema.py:406-410 (removal of **constraint_kwargs)",
+    "condition": "Cases where the old flag filter and the new suffix filter agree: a single unique_together on the columns with no index_together (unique path), or a single index_together with no unique_together (index path).",
+    "before": "`_constraint_names(..., unique=True)` / `(..., index=True)` returned exactly one name and it was deleted.",
+    "after": "All constraints on the columns are fetched, then the `_uniq` / `_idx` suffix filter leaves exactly one name and it is deleted \u2014 same outcome. Verified: case A (unique_together removed while an index_together exists on the same columns) prints `A alter_unique_together -> OK` and leaves the `_idx` index in both versions; cases C and D (only unique_together / only index_together) print `OK` and leave only `__primary__` and `__unnamed_constraint_1__` in both versions.",
+    "who_is_affected": "alter_unique_together / alter_index_together for the ordinary single-constraint case \u2014 behaviour unchanged.",
+    "evidence_ids": [
+     "E1",
+     "E2",
+     "E6",
+     "E7"
+    ]
+   },
+   {
+    "where": "testapp/__init__.py, testapp/apps.py (new files)",
+    "condition": "Always present in the tree after the patch; nothing in the repository imports or registers them.",
+    "before": "No `testapp` package at the repository root.",
+    "after": "New package `testapp` with an empty `__init__.py` and `apps.py` defining `class TestAppConfig(AppConfig): name = 'testapp'`. No settings module or code references it (the only non-test match for 'testapp' is testapp/apps.py itself; tests/migrations/test_autodetector.py uses 'testapp' only as a ModelState app_label string). It has no effect on the schema-editor behaviour above.",
+    "who_is_affected": "None of the existing code paths; the files are inert unless an INSTALLED_APPS entry is added.",
+    "evidence_ids": [
+     "E10"
+    ]
+   }
+  ]
+ },
+ "evidence": [],
+ "ended_by": "report",
+ "rounds": 20,
+ "error": null,
+ "prompt_version": "desa-patch-analysis-v1"
+}

@@ -1,0 +1,58 @@
+{
+  "instance_id": "django__django-11400",
+  "report": {
+    "observed": "Both reported bugs reproduce on the unpatched base commit (E9, run of /tmp/repro/reproduce.py against the real admin changelist machinery).\n\n1) RelatedFieldListFilter does not fall back to the related model's Meta.ordering.\n   - Code: django/contrib/admin/filters.py:196-201 (E1). `field_choices()` starts with `ordering = ()`, then only overwrites it with `related_admin.get_ordering(request)` when a ModelAdmin for `field.remote_field.model` is registered, and always passes `ordering` to `field.get_choices(include_blank=False, ordering=ordering)`.\n   - ModelAdmin.get_ordering() returns `self.ordering or ()` (E6), so a registered related admin that defines no ordering yields `()`, not None \u2014 the empty tuple still gets passed through.\n   - Mechanism: Field.get_choices() ends in `.order_by(*ordering)` (E5); with an empty tuple this becomes `.order_by()`, which *clears* the model's default ordering. Verified by running the real get_choices on a real FK (E10): `order_by()` -> ['Charlie','Alice','Bob'], `get_choices(ordering=())` -> [(1,'Charlie'),(2,'Alice'),(3,'Bob')], while `get_choices(ordering=('name',))` -> [(2,'Alice'),(3,'Bob'),(1,'Charlie')]; the emitted SQL for `order_by()` contains no ORDER BY (E25). So `()` is not a neutral default here; it actively discards Meta.ordering.\n   - Observed choices: with Author.Meta.ordering=('name',) and no registered Author admin -> ['Charlie','Alice','Bob'] (expected ['Alice','Bob','Charlie']) (E9). With Author registered under an admin that defines no ordering, get_ordering(request) -> () and the result is the same ['Charlie','Alice','Bob'] (E16), i.e. the bug persists in the \"registered but un-ordered admin\" case too.\n\n2) RelatedOnlyFieldListFilter does not order the related model at all.\n   - Code: django/contrib/admin/filters.py:419-422 (E2). `field_choices()` calls `field.get_choices(include_blank=False, limit_choices_to={'pk__in': pk_qs})` with no `ordering` kwarg, so get_choices' default `ordering=()` applies -> `order_by()` -> Meta.ordering cleared.\n   - Observed: with Author registered under a ModelAdmin with ordering=('-name',), choices are ['Charlie','Alice','Bob'] instead of ['Charlie','Bob','Alice'] (E9); identical output with and without a related-admin ordering (E17), and the rendered sidebar choice list shows exactly that same order (E17), so the defect is user-visible in the admin filter sidebar, not only in the API.\n\nRelated facts observed:\n- The same field_choices code path serves reverse relations: the filter's field can be a ManyToOneRel, whose get_choices (django/db/models/fields/reverse_related.py:117-127, E20) also does `.order_by(*ordering)`; a real reverse-FK filter returned unordered pk order (E18).\n- lookup_choices is produced in RelatedFieldListFilter.__init__ line 170 (E3) and rendered in order by choices() at lines 209-214 (E4); the trace confirms line 170 and field_choices are on the executed path with field=<ForeignKey ...> (E24).\n- Established sibling behaviour for the identical \"ask the related ModelAdmin for ordering\" problem: ModelAdmin.get_field_queryset (options.py:206-217, E23) returns None when the related admin's ordering is None or `()`, deliberately letting the field decide (i.e. the model's default/Meta ordering applies). ChangeList._get_default_ordering (views/main.py:239-245, E11) likewise prefers ModelAdmin.ordering and otherwise falls back to `lookup_opts.ordering` (Meta.ordering). Docs describe ModelAdmin.ordering as the same format as Meta.ordering (E19).\n- Existing tests that must keep passing: test_relatedfieldlistfilter_foreignkey_ordering / _ordering_reverse pin RelatedFieldListFilter.lookup_choices to the related ModelAdmin's ordering asc and desc (E7); test_relatedfieldlistfilter_foreignkey and the three RelatedOnly tests only compare sorted() lists / select by display, so they constrain membership, not order (E21, E13, E22). The whole admin_filters suite (32 tests) passes at baseline (E15). The test app models (Book, Department, Employee, Bookmark, and auth.User) define no Meta.ordering (E14), which is why the suite cannot catch the missing fallback.\n- Only these two places pass an ordering into get_choices from the admin filters (E1, E2); other get_choices callers (forms/widgets, radio fields in options.py:200) do not pass ordering (C44).",
+    "hypotheses": [
+      {
+        "statement": "RelatedFieldListFilter's wrong order is caused by passing an empty ordering tuple instead of None/absent ordering to field.get_choices(), which then calls .order_by() and strips the related model's Meta.ordering.",
+        "supporting": [
+          "E1",
+          "E5",
+          "E6",
+          "E10",
+          "E25",
+          "E16",
+          "E9"
+        ]
+      },
+      {
+        "statement": "RelatedOnlyFieldListFilter's wrong order is caused by omitting the ordering kwarg entirely at filters.py:422, so it never honours the related ModelAdmin's ordering nor Meta.ordering.",
+        "supporting": [
+          "E2",
+          "E9",
+          "E17",
+          "E5"
+        ]
+      },
+      {
+        "statement": "A correct fix must preserve the existing contract that a related ModelAdmin's ordering wins when it is non-empty (asc and desc), and must also work on the reverse-relation (ForeignObjectRel.get_choices) path.",
+        "supporting": [
+          "E7",
+          "E15",
+          "E20",
+          "E18",
+          "E22"
+        ]
+      },
+      {
+        "statement": "The intended fallback chain (related ModelAdmin ordering, else the related model's Meta.ordering) is established behaviour elsewhere in the admin, so the fix should mirror ModelAdmin.get_field_queryset / ChangeList._get_default_ordering rather than inventing new semantics.",
+        "supporting": [
+          "E23",
+          "E11",
+          "E19"
+        ]
+      },
+      {
+        "statement": "Existing admin_filters tests cannot detect this bug because none of the related models used there define Meta.ordering and the RelatedOnly tests compare only sorted lists.",
+        "supporting": [
+          "E14",
+          "E13",
+          "E21",
+          "E15"
+        ]
+      }
+    ],
+    "unclear": "The issue and repro only exercise a forward ForeignKey. I confirmed the reverse-relation path (ManyToOneRel -> ForeignObjectRel.get_choices) is also affected in principle and observed unordered output there (E18), but I did not establish what ordering a reverse relation *should* use: the reverse rel's related_model is the target model, whose Meta.ordering in my probe was on the other model, so the expected order for reverse relations is not settled by the evidence. Also unclear: whether a fix should treat a related ModelAdmin's `()` from get_ordering() as \"no ordering -> fall back to Meta.ordering\" (which is what get_field_queryset does, E23) \u2014 the evidence strongly suggests yes but the issue text does not state it explicitly. No ordering-related documentation was found that states what order the list_filter sidebar choices should have (E12 shows docs only describe limiting choices), so the \"expected\" behaviour rests on the issue plus the sibling-code precedent. I did not run a test with a related model that has Meta.ordering and also a related ModelAdmin with ordering=None, nor a model whose Meta.ordering is a non-simple ordering (e.g. '-name', 'pk'); and I did not check whether related_admin.get_ordering(request) may return None (overridden hooks) in the filters path."
+  },
+  "note": "agent's own conclusions; not for the spec writer"
+}

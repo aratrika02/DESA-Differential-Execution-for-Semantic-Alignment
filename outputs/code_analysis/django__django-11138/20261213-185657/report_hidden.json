@@ -1,0 +1,54 @@
+{
+  "instance_id": "django__django-11138",
+  "report": {
+    "observed": "The reported bug reproduces on a real Django run (SQLite in-memory, C25/E7): with USE_TZ=True, settings.TIME_ZONE='Africa/Nairobi' (UTC+3) and DATABASES['default']['TIME_ZONE']='Asia/Bangkok' (UTC+7), an aware datetime 2011-09-02 03:00+07:00 is stored as the naive value '2011-09-02 03:00:00' (database tz) and round-trips correctly through the ORM. But date/extract lookups ignore the database TIME_ZONE: the generated SQL is `django_datetime_cast_date(\"tzrepro_event\".\"dt\", 'Africa/Nairobi')` \u2014 only the app tz is passed. Consequently filter(dt__date=date(2011,9,1)).exists() is False (should be True; that instant is 2011-09-01 23:00 in Africa/Nairobi), filter(dt__date=date(2011,9,2)).exists() is True (the UTC date), and ExtractHour(dt) returns 6 instead of 23.\n\nCode path established statically: Extract.as_sql (django/db/models/functions/datetime.py:43-61) and TruncBase.as_sql (169-189) take tzname from TimezoneMixin.get_tzname(), which returns only timezone.get_current_timezone_name(); TruncDate.as_sql (278-283) and TruncTime.as_sql (291-296) do the same, and these are registered for __date/__time (311-312). They call connection.ops.datetime_extract_sql / datetime_trunc_sql / datetime_cast_date_sql / datetime_cast_time_sql, whose base signatures (base/operations.py:112-141) accept only (field_name, tzname) \u2014 no database time zone.\n\nBackend implementations: MySQL _convert_field_to_tz hardcodes CONVERT_TZ(field, 'UTC', tzname) (mysql/operations.py:71-78; 'CONVERT_TZ' appears nowhere else in the tree) and all MySQL datetime cast/time/extract/trunc helpers funnel through it. Oracle does the equivalent with FROM_TZ(field, '0:00') AT TIME ZONE tzname (oracle/operations.py:97-108). SQLite passes only tzname to its registered functions, and _sqlite_datetime_parse applies timezone.localtime(dt, pytz.timezone(tzname)) \u2014 i.e. assumes the stored value is UTC (sqlite3/operations.py:87-108, sqlite3/base.py:401-473, function registration at sqlite3/base.py:195-201). PostgreSQL, by contrast, uses '%s AT TIME ZONE tzname' with no source zone because it handles zones natively.\n\nSpecification-side facts: BaseDatabaseWrapper.timezone_name returns settings_dict['TIME_ZONE'] (or 'UTC' when unset) and .timezone returns pytz.timezone(settings_dict['TIME_ZONE']) (base/base.py:109-146). Writes already honor the database tz: adapt_datetimefield_value does timezone.make_naive(value, self.connection.timezone) on SQLite (sqlite3/operations.py:208-223) and MySQL (mysql/operations.py:185-199), which is exactly the asymmetry the issue describes. docs/ref/settings.txt:628-646 documents that when USE_TZ is True and the database doesn't support time zones (SQLite, MySQL, Oracle), Django \"reads and writes datetimes in local time according to this option if it is set and in UTC if it isn't\". Existing tests ForcedTimeZoneDatabaseTests (tests/timezones/tests.py:520-579) exercise only read (test_read_datetime) and write (test_write_datetime) under a per-connection TIME_ZONE, not date/extract/trunc; the base ops tests (tests/backends/base/test_operations.py:104-118) only assert NotImplementedError for the abstract signatures; tests/timezones/tests.py:582-600 asserts that setting TIME_ZONE for a timezone-aware backend (PostgreSQL) is an ImproperlyConfigured error.",
+    "hypotheses": [
+      {
+        "statement": "The root cause is that the datetime cast/extract/trunc SQL helpers for the backends that store naive datetimes (MySQL, Oracle, SQLite) assume the stored value is UTC and convert only to the target/app time zone; the connection's TIME_ZONE (which the write path does honor via adapt_datetimefield_value) is never passed or used, so lookups are computed from a wrong source zone.",
+        "supporting": [
+          "E1",
+          "E2",
+          "E3",
+          "E4",
+          "E5",
+          "E7",
+          "E10",
+          "E12",
+          "E13"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "A correct fix must convert from the connection's TIME_ZONE (default 'UTC') to the target tzname for these backends, which requires the ops-layer helpers to receive the database time zone (their current (field_name, tzname) signatures carry only the app tz).",
+        "supporting": [
+          "E14",
+          "E6",
+          "E12",
+          "E8"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "When the connection TIME_ZONE equals the target tzname the conversion should be a no-op (no CONVERT_TZ), so MySQL works without timezone tables loaded \u2014 the issue's second complaint.",
+        "supporting": [
+          "E8",
+          "E1"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "Behavior that must be preserved: writes/reads under a non-UTC database TIME_ZONE (ForcedTimeZoneDatabaseTests), the documented read/write semantics of DATABASES TIME_ZONE, the abstract NotImplementedError contract of the base ops methods, and PostgreSQL's source-less 'AT TIME ZONE' SQL (its TIME_ZONE option is an error).",
+        "supporting": [
+          "E6",
+          "E8",
+          "E9",
+          "E11",
+          "E14"
+        ],
+        "contradicting": []
+      }
+    ],
+    "unclear": "No MySQL/Oracle server is available here, so the MySQL CONVERT_TZ and Oracle FROM_TZ SQL could only be inspected statically, not executed; the runtime evidence comes from SQLite, which shares the same logical flaw but a different SQL surface. Also unverified: how the fix is expected to plumb the database time zone into the ops helpers (e.g. via connection.timezone_name inside the ops methods vs. a new signature), whether the default (TIME_ZONE unset -> 'UTC') path must produce byte-identical SQL to today, and whether DST-aware (pytz) zone names, not just fixed offsets, must be handled in the conversion. Existing tests and docs describe only read/write behavior, so no existing test states the expected date-lookup result under a non-UTC database TIME_ZONE \u2014 the expected values in the reproduction come from the issue and the documented contract rather than from a test."
+  },
+  "note": "agent's own conclusions; not for the spec writer"
+}

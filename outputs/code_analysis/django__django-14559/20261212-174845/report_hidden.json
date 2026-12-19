@@ -1,0 +1,62 @@
+{
+  "instance_id": "django__django-14559",
+  "report": {
+    "observed": "WHAT THE CODE DOES (diagnostic, E1/E2/E24, C1/C39/C42): QuerySet.bulk_update() (django/db/models/query.py:527-569) validates batch_size/fields/pks, builds one (pks, update_kwargs) pair per batch, then inside `with transaction.atomic(using=self.db, savepoint=False):` runs `self.filter(pk__in=pks).update(**update_kwargs)` at line 568 and throws the result away. The body ends at line 568 with no return statement, so the method implicitly returns None; line 569 only sets `bulk_update.alters_data = True`. The empty-input path at lines 543-544 is a bare `return` (also None).\n\nRUNTIME CONFIRMATION (E4/C4, E10/C21, E15/C28): running the reproduction script on the unpatched repo prints \"bulk_update() returned: None\", \"rows actually updated: 10\", \"update() returned: 10\", BUG_REPRODUCED. A wider probe showed None on every path: multi-batch (batch_size=3 over 10 objects), empty list, duplicate-pk batch, and a batch whose row had been deleted. A function-mode trace shows the real chain bulk_update:568 -> QuerySet.filter(pk__in=...) -> QuerySet.update(kwargs={'note': <Case ...>}), i.e. the matched-row count is produced one frame below bulk_update and simply not captured.\n\nTHE COUNT IS ALREADY AVAILABLE (E3/C3, E20/C36): QuerySet.update() (query.py:769-785) returns `rows` from `query.get_compiler(self.db).execute_sql(CURSOR)`. Calling the real update() on the same pk__in + Case batches bulk_update builds (batch arithmetic from the real connection.ops.bulk_batch_size) gives: batch of 10 -> 10; duplicate pk in one batch -> 1; deleted row -> 0; empty pk__in -> 0. So the per-batch value is \"rows matched\", not \"objects passed\", and a multi-batch call would need the counts summed, not the last one returned.\n\nSPECIFICATION EVIDENCE: update() is documented as returning \"the number of rows matched (which may not be equal to the number of rows updated if some rows already have the new value)\" (E5). bulk_update()'s docs (E6/E12/E22) and its docstring (E22) say nothing about a return value \u2014 the docs themselves encode the buggy None behavior. The sibling bulk_create() is documented as returning a list (E23), and QuerySet.delete() returns (deleted, rows_count) (E18), so returning a count is the established convention for QuerySet write methods. Manager wrappers pass the QuerySet method's return value straight through (`return getattr(self.get_queryset(), name)(*args, **kwargs)`, E13), so no manager change is needed for a count to reach user code. The one in-repo caller, method_set_order (base.py:2133-2140, E14), discards the result. Documented caveat: \"When an individual batch contains duplicates, only the first instance in that batch will result in an update\" (E11) \u2014 consistent with the measured duplicate-pk count of 1. Existing tests that must keep passing: test_simple (1 query, E7), test_batch_size (len(notes) queries with batch_size=1, E8), test_empty_objects (0 queries, E9), test_functions (F()/Lower() expressions, E16), test_large_batch (2000 objects, multi-batch, E17). Baseline: all 25 tests in tests/queries/test_bulk_update.py pass on the unpatched repo (E21/C37) and none of them asserts on the return value, so the suite is silent about the bug.",
+    "hypotheses": [
+      {
+        "statement": "bulk_update() returns None because it discards the return value of the inner QuerySet.update() calls and has no return statement; the matched-row count is already computed one frame below and is simply dropped.",
+        "supporting": [
+          "E1",
+          "E2",
+          "E3",
+          "E4",
+          "E10",
+          "E15",
+          "E24"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "A correct fix must return the SUM of the per-batch update() counts (not the last batch's count, and not len(objs)), because bulk_update splits work into multiple batches (batch_size, or max_batch_size on SQLite/Oracle) and each batch's update() reports only its own matched rows.",
+        "supporting": [
+          "E8",
+          "E10",
+          "E17",
+          "E20",
+          "E11"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The returned value should be 'rows matched', matching update()'s documented contract, so a batch containing a duplicate pk contributes 1 and a batch whose rows no longer exist contributes 0.",
+        "supporting": [
+          "E5",
+          "E11",
+          "E20"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The empty-input path (objs == []) currently returns None via a bare `return`; a fix must keep it issuing zero queries and should return 0 to be consistent with update() on an empty queryset (measured 0).",
+        "supporting": [
+          "E2",
+          "E9",
+          "E20"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The documentation and docstring currently describe bulk_update() without any return value, so they encode the buggy behavior and would need updating alongside the code fix.",
+        "supporting": [
+          "E6",
+          "E12",
+          "E22",
+          "E23"
+        ],
+        "contradicting": []
+      }
+    ],
+    "unclear": "Not verified: (a) whether the intended fix returns 0 or None for the empty-objs early return \u2014 the issue does not say, and the existing test test_empty_objects only asserts 0 queries, not a value; (b) behavior on backends other than SQLite (PostgreSQL/Oracle/MySQL) \u2014 all runtime evidence here is SQLite only, and the postgres bulk_update test (tests/postgres_tests/test_bulk_update.py) could not be run without a PostgreSQL server; (c) whether multi-table-inheritance ancestors (the documented \"extra query per ancestor\" caveat) would contribute to a returned count \u2014 the code in this version has no ancestor handling in bulk_update, so this could not be exercised; (d) whether any third-party/out-of-repo code depends on bulk_update() returning None (no in-repo caller does; method_set_order discards it)."
+  },
+  "note": "agent's own conclusions; not for the spec writer"
+}

@@ -1,0 +1,72 @@
+{
+ "report": {
+  "summary": "The patch adds a single early guard at the top of `URLValidator.__call__` (django/core/validators.py:104-106): after the existing `isinstance(value, str)` check, any string containing `\\r`, `\\n` or `\\t` is rejected with the standard `ValidationError(self.message, code=self.code, params={'value': value})`. Before the patch such strings were only rejected if the URL regex happened to fail; because the IDN fallback path re-parses the value with `urlsplit()`, which strips `\\t`, `\\r` and `\\n`, many URLs with embedded/trailing control characters were accepted. After the patch they are always rejected. Values without those three characters, non-str values, and values that were already rejected behave identically. Only django/core/validators.py changed (no test, signature, default or return-type changes); the validators test suite still passes on the patched tree.",
+  "changes": [
+   {
+    "where": "django/core/validators.py:104-106 (URLValidator.__call__, new guard inserted between the isinstance check and the scheme check)",
+    "condition": "value is a str that contains at least one of '\\r', '\\n', '\\t' anywhere (leading, trailing, embedded in scheme/netloc/userinfo/path/query/fragment). Non-str values are unaffected (the isinstance check at line 102 still fires first); strings without those three characters never reach the new raise.",
+    "before": "No such check existed (buggy version lines 101-107 go straight from the isinstance check to `scheme = value.split('://')[0].lower()`). Such values were accepted whenever the URL regex matched, or when the regex failed but the IDN fallback succeeded: `urlsplit(value)` strips '\\t', '\\r', '\\n' (verified: urlsplit('http://www.djangoproject.com/\\n') -> netloc 'www.djangoproject.com', path '/'; urlsplit('http://example.com/a\\tb') -> path '/ab'; urlsplit('http://exa\\nmple.com/') -> netloc 'example.com'), so `urlunsplit(...)` produced a clean URL that passed `super().__call__(url)`.",
+    "after": "A ValidationError with message 'Enter a valid URL.', code 'invalid' and params {'value': value} is raised immediately, before the scheme check, before the regex, and before any urlsplit/punycode work.",
+    "who_is_affected": "Every caller of URLValidator: django.forms.fields.URLField (default_validators = [validators.URLValidator()], strip=True, so only embedded control chars survive stripping), django.db.models.URLField (default_validators = [validators.URLValidator()], reached via Model.full_clean()/field.clean()), django.contrib.admin.widgets.AdminURLFieldWidget.get_context (uses the validator to compute the `url_valid` context flag for the admin change form), and any user code calling URLValidator() directly.",
+    "evidence_ids": [
+     "E1",
+     "E2",
+     "E3",
+     "E4",
+     "E5"
+    ]
+   },
+   {
+    "where": "django/core/validators.py:104-106 \u2014 cases that flip from accepted to rejected",
+    "condition": "Concretely, values that were accepted before and are rejected after: 'http://www.djangoproject.com/\\n', '.../\\r', '.../\\t'; 'http://example.com/a\\nb', '.../a\\rb', '.../a\\tb'; 'http://exa\\nmple.com/', 'http://exa\\tmple.com/'; 'http://user\\n:pass@example.com/'; 'http://example.com/?a=\\tb'; 'http://[::ffff:192.9.5.5]\\n'; 'http://\\u00e9xample.com/\\n'; 'http://example.com/\\nhttp://x.com/'.",
+    "before": "All of these returned None (validation passed) \u2014 confirmed by running the same inputs against /tmp/sdsl_work/buggy_repo.",
+    "after": "All of these raise ValidationError(code='invalid', message 'Enter a valid URL.') \u2014 confirmed by running the same inputs against /testbed.",
+    "who_is_affected": "Form/model URL fields and admin URL widget receiving user input containing CR/LF/TAB; also the two existing regression tests in tests/validators/tests.py:230-231 ('http://www.djangoproject.com/\\n' and 'http://[::ffff:192.9.5.5]\\n' expected ValidationError) now pass through the new early branch instead of the regex/IDN path.",
+    "evidence_ids": [
+     "E4",
+     "E5",
+     "E6"
+    ]
+   },
+   {
+    "where": "django/core/validators.py:104-106 \u2014 cases whose outcome is unchanged",
+    "condition": "Values already rejected before the patch: leading '\\n' ('\\nhttp://www.djangoproject.com/'), '\\n'/'\\t' inside the scheme ('ht\\ntp://example.com/', 'ht\\ttp://example.com/'), '\\n'/'\\t' with an otherwise invalid host ('http://-invalid.com\\n', 'http://-invalid.com\\t'), '\\n' only, '\\t' only, 'http://example.com/\\r\\nSet-Cookie: x=1', 'http://example.com/\\x0c' (form feed), 'http://example.com/\\x0b' (vertical tab), 'http://example.com/\\u2028', over-long hostname + '\\n', trailing space. Values without \\r/\\n/\\t: all valid URLs, 'http://[::ffff:192.9.5.5]', 'http://\\u00e9xample.com/', 'http://example.com/\\x00' (NUL, still accepted), '', None, 56, 'no_scheme', 'http://-invalid.com'.",
+    "before": "ValidationError (or None for the accepted ones).",
+    "after": "Identical result. For the already-rejected-with-control-char cases the same ValidationError (same message, code and params) is now raised from the new line instead of from the scheme check / regex / urlsplit ValueError branch, so the observable outcome is the same; only the internal path and the work done (no regex match, no urlsplit, no punycode) differ. \\x0b, \\x0c and \\u2028 are not in the forbidden set and are still rejected by the regex's `[^\\s]` classes.",
+    "who_is_affected": "No caller sees a different result for these inputs.",
+    "evidence_ids": [
+     "E4",
+     "E5"
+    ]
+   },
+   {
+    "where": "django/core/validators.py:104-106 \u2014 ordering relative to the scheme check and the IDN fallback",
+    "condition": "Any str containing \\r/\\n/\\t, including values that would also fail the scheme check or that would make urlsplit raise ValueError (e.g. 'http://[::1\\n').",
+    "before": "The scheme check ran first (`value.split('://')[0].lower()`), then the regex, then the IDN fallback with urlsplit/punycode/urlunsplit, then the IPv6 and 253-char hostname checks.",
+    "after": "The control-character check short-circuits all of that: the scheme check, the regex, the IDN/punycode fallback, the IPv6 validation and the hostname-length check are never executed for such values. The raised error object is identical to the one those later branches would have raised, so no caller-visible difference beyond the skipped work.",
+    "who_is_affected": "Same callers as above; also relevant to the 'Trailing junk does not take forever to reject' concern in tests/validators/tests.py:232-234, since the regex is no longer run for control-character input.",
+    "evidence_ids": [
+     "E1",
+     "E2",
+     "E4"
+    ]
+   },
+   {
+    "where": "Repository-wide scope of the patch",
+    "condition": "All files in the tree.",
+    "before": "django/core/validators.py had no control-character guard.",
+    "after": "A recursive diff of /testbed against /tmp/sdsl_work/buggy_repo shows the only source change is the 3 added lines in django/core/validators.py (plus .pyc artifacts); tests/validators is byte-identical, so no tests, signatures, defaults, return types or new files were added. `python tests/runtests.py validators` passes on the patched tree (19 tests, OK).",
+    "who_is_affected": "No API surface change; behaviour change is confined to URLValidator.__call__.",
+    "evidence_ids": [
+     "E7",
+     "E8"
+    ]
+   }
+  ]
+ },
+ "evidence": [],
+ "ended_by": "report",
+ "rounds": 20,
+ "error": null,
+ "prompt_version": "desa-patch-analysis-v1"
+}

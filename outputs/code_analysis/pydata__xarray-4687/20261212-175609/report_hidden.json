@@ -1,0 +1,59 @@
+{
+  "instance_id": "pydata__xarray-4687",
+  "report": {
+    "observed": "FACTS (all verified on this checkout, xarray 0.20.3.dev52+gd3b6aa6d8):\n\n1. The bug reproduces. Running the provided /tmp/repro/reproduce.py (C42/E13) gives: scenario 1 input attrs {'foo': 'bar'} -> result attrs {}; scenario 2 input attrs {'attr_1','attr_2'} -> result attrs {}; Dataset variant -> attrs {}; and dtype int8 -> int64.\n\n2. Code path. xarray/core/computation.py::where (lines 1730-1820) is a thin wrapper: it calls apply_ufunc(duck_array_ops.where, cond, x, y, join=\"exact\", dataset_join=\"exact\", dask=\"allowed\") with NO keep_attrs argument (E1). apply_ufunc then does `if keep_attrs is None: keep_attrs = _get_keep_attrs(default=False)` and converts False -> \"drop\" (E2). That \"drop\" is threaded into apply_dataarray_vfunc (E3: name from result_name, attrs = merge_attrs(..., combine_attrs=\"drop\") -> {}) and apply_variable_ufunc (E4: attrs = merge_attrs([...], combine_attrs=keep_attrs) -> {}), and into apply_dataset_vfunc (C27: attrs = merge_attrs([x.attrs for x in objs], combine_attrs=keep_attrs)). So the empty attrs are produced by the generic apply_ufunc machinery, driven by where's missing keep_attrs.\n\n3. Contrast with the method form. xarray/core/ops.py::where_method (E5), used by DataArray.where/Dataset.where via xarray/core/common.py:1291, calls the same apply_ufunc with keep_attrs=True. Runtime confirms: da.where(da==0,-1).attrs == {'foo':'bar'} while xr.where(da==0,-1,da).attrs == {} (C20/E10).\n\n4. The global option currently controls xr.where: with xr.set_options(keep_attrs=True) xr.where keeps attrs; with keep_attrs=False it drops them (C20/E10). _get_keep_attrs(default) resolves the global \"keep_attrs\" option which may be True/False/'default' (E6).\n\n5. Important subtlety found at runtime: apply_ufunc copies attrs from the FIRST argument. xr.where passes cond first, and cond (a comparison result) has empty attrs \u2014 (da == 0).attrs == {} (C22/E11). So apply_ufunc(duck_array_ops.where, cond, -1, da, keep_attrs=True).attrs == {} while apply_ufunc(..., da, cond, -1, keep_attrs=True).attrs == {'foo':'bar'}. Consequently simply adding keep_attrs=True to where would still return {} for both MCVEs (C22/E11: xr.where(data==1, data, 0).attrs == {} even though data has attrs).\n\n6. Dataset path: with keep_attrs=True, Dataset-level attrs survive ({'ds_attr': 'keepme'}) but data-variable attrs do not (a.attrs == {}) (C22/E11), because apply_dataset_vfunc merges only Dataset attrs and apply_dict_of_variables_vfunc does not pass keep_attrs down.\n\n7. dtype: duck_array_ops.where (E18) casts x and y to a shared dtype via as_shared_dtype/dtypes.result_type, so int8 data with python ints 5/0 promotes to int64 \u2014 the secondary observation in the issue, independent of attrs.\n\n8. Existing tests: test_computation.py::test_where (E7) only checks values/coords on attr-free input; test_dataset.py::test_where (E14) asserts attrs ARE preserved for the METHOD form (da.where / ds.where, incl. data-variable attrs); test_computation.py::test_keep_attrs (E8) documents apply_ufunc's contract (keep_attrs=True copies attrs from the first argument for DataArray, Variable and Dataset, incl. coord attrs; False drops them); test_units.py::test_where_dataarray/test_where_dataset (C14) compare xr.where output with assert_identical against unit-stripped references. Static callers of computation.where are only tests plus argmin/argmax/resample tests (E19).\n\n9. Docs: apply_ufunc docstring says keep_attrs = \"Whether to copy attributes from the first argument to the output\" (E9); arithmetic/binary ops (including ==) use keep_attrs=_get_keep_attrs(default=True) (E12); FAQ says attrs are not propagated unless explicitly flagged, with a global flag (E15); howdoi points users to xr.set_options(keep_attrs=True) (E16); xr.where is public API (E17).",
+    "hypotheses": [
+      {
+        "statement": "The reported attribute loss is caused by xarray/core/computation.py::where calling apply_ufunc without keep_attrs, so apply_ufunc falls back to _get_keep_attrs(default=False) -> 'drop', and the drop strategy is applied by apply_dataarray_vfunc / apply_variable_ufunc / apply_dataset_vfunc.",
+        "supporting": [
+          "E1",
+          "E2",
+          "E3",
+          "E4",
+          "E10",
+          "E13"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "A correct fix must make xr.where honour the global keep_attrs option with a True default (like binary ops and the .where method), i.e. attrs preserved by default and still droppable via xr.set_options(keep_attrs=False).",
+        "supporting": [
+          "E5",
+          "E6",
+          "E10",
+          "E12",
+          "E14",
+          "E15",
+          "E16"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "Adding keep_attrs=True alone is NOT sufficient: because xr.where passes cond as the first argument and apply_ufunc copies attrs from the first argument, the result would still have empty attrs for the issue's examples (cond has no attrs). A correct fix must take attrs from x/y (or otherwise not from cond).",
+        "supporting": [
+          "E9",
+          "E11"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "For Dataset inputs, preserving only Dataset-level attrs is not enough: data-variable attrs are also dropped on the apply_ufunc path even with keep_attrs=True, whereas the .where method preserves them (test_dataset.py::test_where asserts this).",
+        "supporting": [
+          "E11",
+          "E14"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The dtype change (int8 -> int64) is a separate issue from attrs, arising from duck_array_ops.where's as_shared_dtype promotion of x/y with python int scalars; it is not caused by the keep_attrs path.",
+        "supporting": [
+          "E18",
+          "E13"
+        ],
+        "contradicting": []
+      }
+    ],
+    "unclear": "Which argument's attrs a fixed xr.where should prefer is not settled by the evidence: the issue's expectation is that attrs of the data argument (x or y) survive, but apply_ufunc's documented rule is \"copy attributes from the first argument\", and cond is first. It is also unclear whether a fix should change where's argument order, pass keep_attrs explicitly, or change apply_ufunc/apply_dataset_vfunc so data-variable attrs are preserved for Dataset inputs (currently they are not, even with keep_attrs=True). Whether the dtype promotion (int8 -> int64) is in scope for the same fix is also unclear \u2014 the issue mentions it as a possible numpy problem, and it comes from as_shared_dtype, a different code path. No test currently covers xr.where attribute preservation, so the exact expected attrs for the Dataset/data-variable case is not pinned down by existing tests."
+  },
+  "note": "agent's own conclusions; not for the spec writer"
+}

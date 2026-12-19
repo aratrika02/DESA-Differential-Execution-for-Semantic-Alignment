@@ -1,0 +1,50 @@
+{
+  "instance_id": "django__django-14053",
+  "report": {
+    "observed": "WHAT HAPPENS (diagnostic, reproduced on the unpatched base commit)\n\n1. The failing path is: collectstatic Command.collect() (django/contrib/staticfiles/management/commands/collectstatic.py:124-140) -> ManifestFilesMixin.post_process (storage.py:397-401, `yield from super().post_process(...)`) -> HashedFilesMixin.post_process (storage.py:203-249) -> HashedFilesMixin._post_process (storage.py:251-321). A dynamic trace (E19) shows _post_process called 3 times: once from line 231 (first pass over ALL paths) and twice from line 238 (the `for i in range(self.max_post_process_passes)` loop over the adjustable_paths subset), and both post_process frames resumed 11 times, i.e. one resume per yield.\n\n2. HashedFilesMixin.post_process yields `name, hashed_name, processed` for every file of every pass (lines 231-232 and 238-239) with no deduplication. _post_process unconditionally yields at line 321 for every name in `paths`, whether or not that file changed in this pass (E2). For adjustable files, `processed = True` is set unconditionally at line 308; only `substitutions` is set False when the hash is unchanged (lines 305-307) (E20). So a *.css file with no references at all (dashboard.css) is still reported processed=True on every pass.\n\n3. Measured on a 4-file tree (css/base.css importing css/other.css and referencing img/x.png, plus a self-contained css/dashboard.css, img/x.png): post_process yields 10 items for 4 files (E10). Pass 1 yields all 4; passes 2 and 3 yield only the 3 adjustable .css files, with dashboard.css and other.css carrying the SAME hashed_name and processed=True as before. base.css legitimately changes once (8c2509e3f24a -> 97c61031cfed) and is then yielded a third time unchanged. The loop stops after pass 3 because no substitutions occurred.\n\n4. Consequence in collectstatic: stats['post_processed'] has 10 entries for 4 files (E5), and the real verbosity=2 output prints \"4 static files copied ..., 10 post-processed\" with three \"Post-processed 'css/base.css' as ...\" lines (E22) \u2014 exactly the issue's symptom. On a SECOND run over an unchanged tree nothing is copied (modified == [], all 4 files unmodified) yet post_processed still has 9 entries (E15), i.e. more files post-processed than copied (issue point 1). The first-pass yield for base.css names the intermediate hash css/base.8c2509e3f24a.css, which is never the final name and is not left on disk (keep_intermediate_files=False for ManifestFilesMixin), so collectstatic logs a \"Post-processed ... as ...\" line for a file that does not exist (issue point 3).\n\n5. The existing test suite does not catch this: tests/staticfiles_tests/test_storage.py (32 tests) passes on the unpatched commit (E16); test_post_processing only uses assertIn on stats['post_processed'] and never checks length or uniqueness (E8).\n\nWHAT MUST BE KEPT (specification)\n\n- post_process's documented contract: it yields 3-tuples (original_path, processed_path, processed) to collectstatic, `processed` a bool or an exception (E6, E23); the docstring's per-file notion \"If either of these are performed on a file, then that file is considered post-processed\" (E21).\n- Multi-pass processing itself must stay: docs say several passes are needed until hashes converge, bounded by max_post_process_passes (default 5) (E7, E14).\n- Convergence results: after all passes the manifest maps each original name to the CONVERGED hashed name (base.css -> base.97c61031cfed.css, not the pass-1 name) and the saved CSS has all nested references rewritten to hashed names (E11).\n- ManifestFilesMixin.post_process must still reset hashed_files, delegate, and save the manifest once after the stream is exhausted (E12).\n- Error convention: a non-converging import loop must still yield ('All', None, RuntimeError('Max post-process passes exceeded')) and collectstatic must report \"Post-processing 'All' failed!\" (E9); a ValueError during substitution must still be yielded as the `processed` value (storage.py:290, collectstatic.py:129-134, E3).\n- collectstatic's consumption contract: one yield -> one \"Post-processed\" log line at verbosity 2 and one append to post_processed_files; len(post_processed) feeds the summary count (E3, E4); verbosity=1 must not print post-process lines, verbosity=2 must (E18).\n- No extra intermediate files may be left behind: test_intermediate_files expects exactly 2 'relative.*' files (E13).\n- All 32 existing staticfiles storage tests must keep passing (E16).",
+    "hypotheses": [
+      {
+        "statement": "The duplicate yields come from HashedFilesMixin.post_process forwarding every per-pass yield of _post_process, including passes in which a file's hash did not change; the fix must report each original file once (with its final hashed name) while still running all passes internally.",
+        "supporting": [
+          "E1",
+          "E2",
+          "E10",
+          "E19",
+          "E20",
+          "E22",
+          "E15"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "Files that need no adjustment (dashboard.css) are reported as processed on every pass because `processed = True` is set unconditionally for adjustable files, independent of whether substitutions occurred; so the duplicate reports are not limited to files whose content changed.",
+        "supporting": [
+          "E20",
+          "E10",
+          "E22"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The first-pass yield reports an intermediate hashed name that is not the final name and is not present on disk, so collectstatic's log line for that yield is misleading; a correct fix should report the converged name.",
+        "supporting": [
+          "E10",
+          "E11",
+          "E15",
+          "E22"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The existing tests are too weak to detect the bug (assertIn only), so a fix will need new assertions on the number/uniqueness of post_processed entries; the current 32 tests must still pass.",
+        "supporting": [
+          "E8",
+          "E16"
+        ],
+        "contradicting": []
+      }
+    ],
+    "unclear": "Not verified: (a) whether a fix should suppress the yield entirely for files whose hash never changed (i.e. report processed=False / skip the log line) or report them once with processed=True \u2014 the issue only demands one report per file, and the docs' \"considered post-processed\" wording is ambiguous for a *.css file that was re-saved with identical content; (b) how third-party subclasses (WhiteNoise, S3 backends) consume the stream beyond the documented 3-tuple contract \u2014 no such code is in this repo, so their exact expectations are inferred from the issue text only; (c) the behaviour of CachedStaticFilesStorage mentioned in the issue cannot be checked here because that class no longer exists in this tree (search for it returns nothing); (d) I did not run the full Django test suite, only tests/staticfiles_tests/test_storage.py (32 tests, all passing) and the management-command verbosity tests were read but not executed."
+  },
+  "note": "agent's own conclusions; not for the spec writer"
+}

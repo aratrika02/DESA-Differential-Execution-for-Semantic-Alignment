@@ -1,0 +1,306 @@
+{
+  "instance_id": "django__django-11885",
+  "evidence": [
+    {
+      "id": "E1",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/models/deletion.py",
+      "start_line": 312,
+      "end_line": 315,
+      "content": "            # fast deletes\n            for qs in self.fast_deletes:\n                count = qs._raw_delete(using=self.using)\n                deleted_counter[qs.model._meta.label] += count",
+      "note": "The fast-delete execution loop in Collector.delete: it iterates self.fast_deletes and issues one _raw_delete (one DELETE statement) per collected queryset, with no grouping by table. This is where the N separate DELETEs per table are emitted.",
+      "round": 5
+    },
+    {
+      "id": "E2",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/models/deletion.py",
+      "start_line": 214,
+      "end_line": 228,
+      "content": "        if collect_related:\n            if keep_parents:\n                parents = set(model._meta.get_parent_list())\n            for related in get_candidate_relations_to_delete(model._meta):\n                # Preserve parent reverse relationships if keep_parents=True.\n                if keep_parents and related.model in parents:\n                    continue\n                field = related.field\n                if field.remote_field.on_delete == DO_NOTHING:\n                    continue\n                batches = self.get_del_batches(new_objs, field)\n                for batch in batches:\n                    sub_objs = self.related_objects(related, batch)\n                    if self.can_fast_delete(sub_objs, from_field=field):\n                        self.fast_deletes.append(sub_objs)",
+      "note": "Collector.collect: for each candidate relation (each FK pointing at the model) it builds a separate sub_objs queryset via related_objects() and appends it to self.fast_deletes. Two FKs from the same table (e.g. Entry.created_by / Entry.updated_by, or the two FKs of a self-referential m2m through table) therefore produce two separate fast-delete querysets for the same table.",
+      "round": 5
+    },
+    {
+      "id": "E3",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/models/deletion.py",
+      "start_line": 252,
+      "end_line": 258,
+      "content": "    def related_objects(self, related, objs):\n        \"\"\"\n        Get a QuerySet of objects related to `objs` via the relation `related`.\n        \"\"\"\n        return related.related_model._base_manager.using(self.using).filter(\n            **{\"%s__in\" % related.field.name: objs}\n        )",
+      "note": "Collector.related_objects builds the fast-delete queryset as a single filter on one FK column (\"<field>__in\"), so each relation yields its own WHERE clause and its own DELETE.",
+      "round": 5
+    },
+    {
+      "id": "E4",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/models/deletion.py",
+      "start_line": 70,
+      "end_line": 72,
+      "content": "        # fast_deletes is a list of queryset-likes that can be deleted without\n        # fetching the objects into memory.\n        self.fast_deletes = []",
+      "note": "Documented contract of self.fast_deletes: \"a list of queryset-likes that can be deleted without fetching the objects into memory\". Any fix must keep this attribute a list of queryset-likes (external code/tests may inspect it).",
+      "round": 5
+    },
+    {
+      "id": "E5",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/models/query.py",
+      "start_line": 728,
+      "end_line": 734,
+      "content": "    def _raw_delete(self, using):\n        \"\"\"\n        Delete objects found from the given queryset in single direct SQL\n        query. No signals are sent and there is no protection for cascades.\n        \"\"\"\n        return sql.DeleteQuery(self.model).delete_qs(self, using)\n    _raw_delete.alters_data = True",
+      "note": "QuerySet._raw_delete is the public-ish entry point the Collector calls; its docstring promises a single direct SQL query, no signals, no cascade protection. A combined fast delete must still go through this contract (one SQL statement per call).",
+      "round": 5
+    },
+    {
+      "id": "E6",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/models/sql/subqueries.py",
+      "start_line": 44,
+      "end_line": 76,
+      "content": "    def delete_qs(self, query, using):\n        \"\"\"\n        Delete the queryset in one SQL query (if possible). For simple queries\n        this is done by copying the query.query.where to self.query, for\n        complex queries by using subquery.\n        \"\"\"\n        innerq = query.query\n        # Make sure the inner query has at least one table in use.\n        innerq.get_initial_alias()\n        # The same for our new query.\n        self.get_initial_alias()\n        innerq_used_tables = tuple([t for t in innerq.alias_map if innerq.alias_refcount[t]])\n        if not innerq_used_tables or innerq_used_tables == tuple(self.alias_map):\n            # There is only the base table in use in the query.\n            self.where = innerq.where\n        else:\n            pk = query.model._meta.pk\n            if not connections[using].features.update_can_self_select:\n                # We can't do the delete using subquery.\n                values = list(query.values_list('pk', flat=True))\n                if not values:\n                    return 0\n                return self.delete_batch(values, using)\n            else:\n                innerq.clear_select_clause()\n                innerq.select = [\n                    pk.get_col(self.get_initial_alias())\n                ]\n                values = innerq\n            self.where = self.where_class()\n            self.add_q(Q(pk__in=values))\n        cursor = self.get_compiler(using).execute_sql(CURSOR)\n        return cursor.rowcount if cursor else 0",
+      "note": "DeleteQuery.delete_qs: turns a queryset into one DELETE. When only the base table is used it copies innerq.where verbatim (line 58), so a combined OR-ed WHERE built by the Collector would be preserved; otherwise it falls back to a pk__in subquery. This is the established behavior a combined fast delete must keep working with.",
+      "round": 5
+    },
+    {
+      "id": "E7",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C13",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/repro/reproduce.py"
+      },
+      "content": "=== person.delete() with self-referential m2m ===\n  DELETE FROM \"reproapp_person_friends\" WHERE \"reproapp_person_friends\".\"from_person_id\" IN (1)\n  DELETE FROM \"reproapp_person_friends\" WHERE \"reproapp_person_friends\".\"to_person_id\" IN (1)\n  DELETE FROM \"reproapp_person\" WHERE \"reproapp_person\".\"id\" IN (1)\n  DELETE statements per table: {'reproapp_person_friends': 2, 'reproapp_person': 1}\n=== user.delete() with two FKs from Entry ===\n  DELETE FROM \"reproapp_entry\" WHERE \"reproapp_entry\".\"created_by_id\" IN (1)\n  DELETE FROM \"reproapp_entry\" WHERE \"reproapp_entry\".\"updated_by_id\" IN (1)\n  DELETE FROM \"reproapp_user\" WHERE \"reproapp_user\".\"id\" IN (1)\n  DELETE statements per table: {'reproapp_entry': 2, 'reproapp_user': 1}\nFast deletes were not combined per table: reproapp_person_friends: 2 separate DELETE queries; reproapp_entry: 2 separate DELETE queries\nBUG_REPRODUCED",
+      "note": "Running the real Django Collector on the issue's models (in-memory SQLite) shows the bug: two separate fast-delete DELETEs per table (one per FK column) instead of one OR-combined DELETE per table. Exercises real code: Model.delete -> Collector.collect/delete -> QuerySet._raw_delete -> DeleteQuery.delete_qs.",
+      "round": 9,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E8",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/delete/tests.py",
+      "start_line": 492,
+      "end_line": 524,
+      "content": "class FastDeleteTests(TestCase):\n\n    def test_fast_delete_fk(self):\n        u = User.objects.create(\n            avatar=Avatar.objects.create()\n        )\n        a = Avatar.objects.get(pk=u.avatar_id)\n        # 1 query to fast-delete the user\n        # 1 query to delete the avatar\n        self.assertNumQueries(2, a.delete)\n        self.assertFalse(User.objects.exists())\n        self.assertFalse(Avatar.objects.exists())\n\n    def test_fast_delete_m2m(self):\n        t = M2MTo.objects.create()\n        f = M2MFrom.objects.create()\n        f.m2m.add(t)\n        # 1 to delete f, 1 to fast-delete m2m for f\n        self.assertNumQueries(2, f.delete)\n\n    def test_fast_delete_revm2m(self):\n        t = M2MTo.objects.create()\n        f = M2MFrom.objects.create()\n        f.m2m.add(t)\n        # 1 to delete t, 1 to fast-delete t's m_set\n        self.assertNumQueries(2, f.delete)\n\n    def test_fast_delete_qs(self):\n        u1 = User.objects.create()\n        u2 = User.objects.create()\n        self.assertNumQueries(1, User.objects.filter(pk=u1.pk).delete)\n        self.assertEqual(User.objects.count(), 1)\n        self.assertTrue(User.objects.filter(pk=u2.pk).exists())",
+      "note": "FastDeleteTests: existing tests pin the exact query counts of the fast-delete path (test_fast_delete_fk: 2 queries; test_fast_delete_m2m / test_fast_delete_revm2m: 2 queries; test_fast_delete_qs: 1 query). A fix that combines fast deletes per table must keep these counts (they each involve only one relation per table, so they should be unaffected) and must not change the returned (count, per-label dict) results.",
+      "round": 9
+    },
+    {
+      "id": "E9",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/delete/tests.py",
+      "start_line": 544,
+      "end_line": 560,
+      "content": "    def test_fast_delete_inheritance(self):\n        c = Child.objects.create()\n        p = Parent.objects.create()\n        # 1 for self, 1 for parent\n        self.assertNumQueries(2, c.delete)\n        self.assertFalse(Child.objects.exists())\n        self.assertEqual(Parent.objects.count(), 1)\n        self.assertEqual(Parent.objects.filter(pk=p.pk).count(), 1)\n        # 1 for self delete, 1 for fast delete of empty \"child\" qs.\n        self.assertNumQueries(2, p.delete)\n        self.assertFalse(Parent.objects.exists())\n        # 1 for self delete, 1 for fast delete of empty \"child\" qs.\n        c = Child.objects.create()\n        p = c.parent_ptr\n        self.assertNumQueries(2, p.delete)\n        self.assertFalse(Parent.objects.exists())\n        self.assertFalse(Child.objects.exists())",
+      "note": "test_fast_delete_inheritance pins query counts for parent/child fast deletes, including the case of an *empty* fast-delete queryset (\"1 for self delete, 1 for fast delete of empty child qs\"). A combining fix must still issue a query (or preserve the count) for empty fast-delete querysets and must not merge querysets of different models.",
+      "round": 9
+    },
+    {
+      "id": "E10",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/delete/tests.py",
+      "start_line": 330,
+      "end_line": 344,
+      "content": "    def test_large_delete(self):\n        TEST_SIZE = 2000\n        objs = [Avatar() for i in range(0, TEST_SIZE)]\n        Avatar.objects.bulk_create(objs)\n        # Calculate the number of queries needed.\n        batch_size = connection.ops.bulk_batch_size(['pk'], objs)\n        # The related fetches are done in batches.\n        batches = ceil(len(objs) / batch_size)\n        # One query for Avatar.objects.all() and then one related fast delete for\n        # each batch.\n        fetches_to_mem = 1 + batches\n        # The Avatar objects are going to be deleted in batches of GET_ITERATOR_CHUNK_SIZE\n        queries = fetches_to_mem + TEST_SIZE // GET_ITERATOR_CHUNK_SIZE\n        self.assertNumQueries(queries, Avatar.objects.all().delete)\n        self.assertFalse(Avatar.objects.exists())",
+      "note": "test_large_delete documents the batching contract of the fast-delete path: related fetches are batched and there is \"one related fast delete for each batch\". A per-table combining fix must not break batching (it must not merge across batches in a way that changes the documented query count).",
+      "round": 9
+    },
+    {
+      "id": "E11",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/models/query.py",
+      "start_line": 324,
+      "end_line": 336,
+      "content": "    def __or__(self, other):\n        self._merge_sanity_check(other)\n        if isinstance(self, EmptyQuerySet):\n            return other\n        if isinstance(other, EmptyQuerySet):\n            return self\n        query = self if self.query.can_filter() else self.model._base_manager.filter(pk__in=self.values('pk'))\n        combined = query._chain()\n        combined._merge_known_related_objects(other)\n        if not other.query.can_filter():\n            other = other.model._base_manager.filter(pk__in=other.values('pk'))\n        combined.query.combine(other.query, sql.OR)\n        return combined",
+      "note": "QuerySet.__or__ / Query.combine(sql.OR) is the established mechanism for OR-combining two querysets on the same model; it is what a per-table combined fast delete would rely on. Note it requires the same base model and non-sliced queries.",
+      "round": 11
+    },
+    {
+      "id": "E12",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C25",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/inspect_fast_deletes.py"
+      },
+      "content": "=== person.delete() collection ===\n  data (models to delete in memory): {'Person': 1}\n  len(fast_deletes) = 2\n   - model=Person_friends  where='(AND: <django.db.models.fields.related_lookups.RelatedIn object at 0x2acce1f149e8>)'\n     sql=SELECT \"reproapp_person_friends\".\"id\", \"reproapp_person_friends\".\"from_person_id\", \"reproapp_person_friends\".\"to_person_id\" FROM \"reproapp_person_friends\" WHERE \"reproapp_person_friends\".\"from_person_id\" IN (1)\n   - model=Person_friends  where='(AND: <django.db.models.fields.related_lookups.RelatedIn object at 0x2acce1f14d68>)'\n     sql=SELECT \"reproapp_person_friends\".\"id\", \"reproapp_person_friends\".\"from_person_id\", \"reproapp_person_friends\".\"to_person_id\" FROM \"reproapp_person_friends\" WHERE \"reproapp_person_friends\".\"to_person_id\" IN (1)\n  OR-combined Person_friends -> SELECT \"reproapp_person_friends\".\"id\", \"reproapp_person_friends\".\"from_person_id\", \"reproapp_person_friends\".\"to_person_id\" FROM \"reproapp_person_friends\" WHERE (\"reproapp_person_friends\".\"from_person_id\" IN (1) OR \"reproapp_person_friends\".\"to_person_id\" IN (1))\n=== user.delete() collection ===\n  data (models to delete in memory): {'User': 1}\n  len(fast_deletes) = 2\n   - model=Entry  where='(AND: <django.db.models.fields.related_lookups.RelatedIn object at 0x2acce1f2f208>)'\n     sql=SELECT \"reproapp_entry\".\"id\", \"reproapp_entry\".\"created_by_id\", \"reproapp_entry\".\"updated_by_id\" FROM \"reproapp_entry\" WHERE \"reproapp_entry\".\"created_by_id\" IN (1)\n   - model=Entry  where='(AND: <django.db.models.fields.related_lookups.RelatedIn object at 0x2acce1f2f710>)'\n     sql=SELECT \"reproapp_entry\".\"id\", \"reproapp_entry\".\"created_by_id\", \"reproapp_entry\".\"updated_by_id\" FROM \"reproapp_entry\" WHERE \"reproapp_entry\".\"updated_by_id\" IN (1)\n  OR-combined Entry -> SELECT \"reproapp_entry\".\"id\", \"reproapp_entry\".\"created_by_id\", \"reproapp_entry\".\"updated_by_id\" FROM \"reproapp_entry\" WHERE (\"reproapp_entry\".\"created_by_id\" IN (1) OR \"reproapp_entry\".\"updated_by_id\" IN (1))",
+      "note": "Real Collector.collect on the issue's models: self.fast_deletes holds TWO querysets for the SAME model (Person_friends through model, and Entry), each filtered on a different FK column. The two querysets are OR-combinable with QuerySet.__or__, producing exactly the single OR-ed WHERE the issue asks for. Shows the grouping key must be the queryset's model (including auto-created m2m through models).",
+      "round": 12,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E13",
+      "kind": "tool_result",
+      "role": "specification",
+      "result_id": "C27",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/combined_raw_delete.py"
+      },
+      "content": "=== _raw_delete on OR-combined through-model queryset ===\n  DELETE FROM \"reproapp_person_friends\" WHERE (\"reproapp_person_friends\".\"from_person_id\" IN (1) OR \"reproapp_person_friends\".\"to_person_id\" IN (1))\n  rows deleted: 2\n  through rows left: 0",
+      "note": "Calling the real QuerySet._raw_delete on an OR-combined fast-delete queryset emits exactly ONE DELETE with the OR-ed WHERE the issue asks for, and deletes the right rows. So the existing DeleteQuery.delete_qs path already supports a combined queryset; only the Collector's grouping is missing.",
+      "round": 16,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E14",
+      "kind": "tool_result",
+      "role": "specification",
+      "result_id": "C29",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/count_double.py"
+      },
+      "content": "through rows before delete: [(1, 2), (2, 1), (1, 1)]\ncount: 3\n  BEGIN\n  DELETE FROM \"reproapp_person_friends\" WHERE \"reproapp_person_friends\".\"from_person_id\" IN (1)\n  DELETE FROM \"reproapp_person_friends\" WHERE \"reproapp_person_friends\".\"to_person_id\" IN (1)\n  DELETE FROM \"reproapp_person\" WHERE \"reproapp_person\".\"id\" IN (1)\nreturned: 4 {'reproapp.Person_friends': 3, 'reproapp.Person': 1}\nthrough rows after: 0\nentry rows before: 1\n  BEGIN\n  DELETE FROM \"reproapp_entry\" WHERE \"reproapp_entry\".\"created_by_id\" IN (1)\n  DELETE FROM \"reproapp_entry\" WHERE \"reproapp_entry\".\"updated_by_id\" IN (1)\n  DELETE FROM \"reproapp_user\" WHERE \"reproapp_user\".\"id\" IN (1)\nreturned: 2 {'reproapp.Entry': 1, 'reproapp.User': 1}",
+      "note": "Baseline return values of the real Collector.delete() that a fix must preserve: 3 through rows (one of which matches BOTH FK conditions) yield {'reproapp.Person_friends': 3, 'reproapp.Person': 1} and total 4; one Entry row matching both FKs yields {'reproapp.Entry': 1, 'reproapp.User': 1} and total 2. Because the second DELETE runs after the first, rows matching both conditions are not double-counted today; an OR-combined DELETE must keep the same per-label counts.",
+      "round": 16,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E15",
+      "kind": "code",
+      "role": "specification",
+      "file": "docs/ref/models/querysets.txt",
+      "start_line": 2530,
+      "end_line": 2534,
+      "content": "Django needs to fetch objects into memory to send signals and handle cascades.\nHowever, if there are no cascades and no signals, then Django may take a\nfast-path and delete objects without fetching into memory. For large\ndeletes this can result in significantly reduced memory usage. The amount of\nexecuted queries can be reduced, too.",
+      "note": "Documented contract of the fast-delete path: \"if there are no cascades and no signals, then Django may take a fast-path and delete objects without fetching into memory. For large deletes this can result in significantly reduced memory usage. The amount of executed queries can be reduced, too.\" The issue's request (fewer roundtrips) is an extension of this documented goal; the memory/no-fetch property must be kept.",
+      "round": 18
+    },
+    {
+      "id": "E16",
+      "kind": "code",
+      "role": "specification",
+      "file": "docs/ref/models/querysets.txt",
+      "start_line": 2493,
+      "end_line": 2518,
+      "content": "Performs an SQL delete query on all rows in the :class:`.QuerySet` and\nreturns the number of objects deleted and a dictionary with the number of\ndeletions per object type.\n\nThe ``delete()`` is applied instantly. You cannot call ``delete()`` on a\n:class:`.QuerySet` that has had a slice taken or can otherwise no longer be\nfiltered.\n\nFor example, to delete all the entries in a particular blog::\n\n    >>> b = Blog.objects.get(pk=1)\n\n    # Delete all the entries belonging to this Blog.\n    >>> Entry.objects.filter(blog=b).delete()\n    (4, {'weblog.Entry': 2, 'weblog.Entry_authors': 2})\n\nBy default, Django's :class:`~django.db.models.ForeignKey` emulates the SQL\nconstraint ``ON DELETE CASCADE`` \u2014 in other words, any objects with foreign\nkeys pointing at the objects to be deleted will be deleted along with them.\nFor example::\n\n    >>> blogs = Blog.objects.all()\n\n    # This will delete all Blogs and all of their Entry objects.\n    >>> blogs.delete()\n    (5, {'weblog.Blog': 1, 'weblog.Entry': 2, 'weblog.Entry_authors': 2})",
+      "note": "Documented return contract of delete(): \"returns the number of objects deleted and a dictionary with the number of deletions per object type\", with examples showing cascaded m2m through-table rows counted under their own label (e.g. (4, {'weblog.Entry': 2, 'weblog.Entry_authors': 2})). A combined fast delete must keep these counts identical.",
+      "round": 18
+    },
+    {
+      "id": "E17",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/delete/tests.py",
+      "start_line": 417,
+      "end_line": 445,
+      "content": "    def test_model_delete_returns_num_rows(self):\n        \"\"\"\n        Model.delete() should return the number of deleted rows and a\n        dictionary with the number of deletions for each object type.\n        \"\"\"\n        r = R.objects.create()\n        h1 = HiddenUser.objects.create(r=r)\n        h2 = HiddenUser.objects.create(r=r)\n        HiddenUser.objects.create(r=r)\n        HiddenUserProfile.objects.create(user=h1)\n        HiddenUserProfile.objects.create(user=h2)\n        m1 = M.objects.create()\n        m2 = M.objects.create()\n        MR.objects.create(r=r, m=m1)\n        r.m_set.add(m1)\n        r.m_set.add(m2)\n        r.save()\n        existed_objs = {\n            R._meta.label: R.objects.count(),\n            HiddenUser._meta.label: HiddenUser.objects.count(),\n            A._meta.label: A.objects.count(),\n            MR._meta.label: MR.objects.count(),\n            HiddenUserProfile._meta.label: HiddenUserProfile.objects.count(),\n            M.m2m.through._meta.label: M.m2m.through.objects.count(),\n        }\n        deleted, deleted_objs = r.delete()\n        self.assertEqual(deleted, sum(existed_objs.values()))\n        for k, v in existed_objs.items():\n            self.assertEqual(deleted_objs[k], v)",
+      "note": "test_model_delete_returns_num_rows / test_queryset_delete_returns_num_rows assert that the per-label dict returned by delete() equals the number of rows that existed for each label, including m2m through tables (M.m2m.through) and MR (a through model with two CASCADE FKs). These are the strongest existing tests of the counting contract a combined fast delete must preserve.",
+      "round": 21
+    },
+    {
+      "id": "E18",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/delete/models.py",
+      "start_line": 73,
+      "end_line": 86,
+      "content": "class M(models.Model):\n    m2m = models.ManyToManyField(R, related_name=\"m_set\")\n    m2m_through = models.ManyToManyField(R, through=\"MR\", related_name=\"m_through_set\")\n    m2m_through_null = models.ManyToManyField(R, through=\"MRNull\", related_name=\"m_through_null_set\")\n\n\nclass MR(models.Model):\n    m = models.ForeignKey(M, models.CASCADE)\n    r = models.ForeignKey(R, models.CASCADE)\n\n\nclass MRNull(models.Model):\n    m = models.ForeignKey(M, models.CASCADE)\n    r = models.ForeignKey(R, models.SET_NULL, null=True)",
+      "note": "Existing test models relevant to the fix: MR (through model with two CASCADE FKs, m and r) and MRNull (m CASCADE, r SET_NULL) \u2014 the same shape as the issue's Entry (two CASCADE FKs to one table) and the self-referential m2m through table. A fix must handle a through model whose two FKs point at *different* models too (MR: m->M, r->R), i.e. grouping must be per model, not per target.",
+      "round": 21
+    },
+    {
+      "id": "E19",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/models/query.py",
+      "start_line": 697,
+      "end_line": 723,
+      "content": "    def delete(self):\n        \"\"\"Delete the records in the current QuerySet.\"\"\"\n        assert not self.query.is_sliced, \\\n            \"Cannot use 'limit' or 'offset' with delete.\"\n\n        if self._fields is not None:\n            raise TypeError(\"Cannot call delete() after .values() or .values_list()\")\n\n        del_query = self._chain()\n\n        # The delete is actually 2 queries - one to find related objects,\n        # and one to delete. Make sure that the discovery of related\n        # objects is performed on the same database as the deletion.\n        del_query._for_write = True\n\n        # Disable non-supported fields.\n        del_query.query.select_for_update = False\n        del_query.query.select_related = False\n        del_query.query.clear_ordering(force_empty=True)\n\n        collector = Collector(using=del_query.db)\n        collector.collect(del_query)\n        deleted, _rows_count = collector.delete()\n\n        # Clear the result cache, in case this QuerySet gets reused.\n        self._result_cache = None\n        return deleted, _rows_count",
+      "note": "QuerySet.delete() is a caller of Collector: it builds a Collector, calls collect(del_query) then delete() and returns (deleted, _rows_count) unchanged to the user. Model.delete() (django/db/models/base.py:928-937) does the same. Both rely on Collector.delete()'s return value, so a combining fix must keep the (total, per-label dict) shape.",
+      "round": 21
+    },
+    {
+      "id": "E20",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C39",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/batching_fast_deletes.py"
+      },
+      "content": "bulk_batch_size = 500\nlen(fast_deletes) = 4\nmodels in fast_deletes: Counter({'User': 4})\n  - User | where: (AND: <django.db.models.fields.related_lookups.RelatedIn object at 0x2b38e6af4c50>)\n  - User | where: (AND: <django.db.models.fields.related_lookups.RelatedIn object at 0x2b38e6af4dd8>)\n  - User | where: (AND: <django.db.models.fields.related_lookups.RelatedIn object at 0x2b38e6af4d68>)\n  - User | where: (AND: <django.db.models.fields.related_lookups.RelatedIn object at 0x2b38e6b02128>)",
+      "note": "Real Collector.collect on the tests/delete Avatar/User models with 2000 rows: batching (get_del_batches, bulk_batch_size=500) already produces FOUR fast-delete querysets for the SAME model User. So \"group by model\" alone would also merge across batches and change the query count that test_large_delete documents (1 + batches fetches + one fast delete per batch). A correct fix must distinguish per-relation grouping from per-batch grouping.",
+      "round": 22,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E21",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/contrib/admin/utils.py",
+      "start_line": 214,
+      "end_line": 219,
+      "content": "    def can_fast_delete(self, *args, **kwargs):\n        \"\"\"\n        We always want to load the objects into memory so that we can display\n        them to the user in confirm page.\n        \"\"\"\n        return False",
+      "note": "django.contrib.admin.utils.NestedObjects subclasses Collector and overrides can_fast_delete() to always return False so objects are loaded into memory for the admin delete-confirmation page. A fix must keep this override effective (i.e. no fast deletes at all when can_fast_delete returns False) and must not bypass can_fast_delete when combining.",
+      "round": 25
+    },
+    {
+      "id": "E22",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/models/deletion.py",
+      "start_line": 295,
+      "end_line": 302,
+      "content": "        # Optimize for the case with a single obj and no dependencies\n        if len(self.data) == 1 and len(instances) == 1:\n            instance = list(instances)[0]\n            if self.can_fast_delete(instance):\n                with transaction.mark_for_rollback_on_error():\n                    count = sql.DeleteQuery(model).delete_batch([instance.pk], self.using)\n                setattr(instance, model._meta.pk.attname, None)\n                return count, {model._meta.label: count}",
+      "note": "Collector.delete's separate single-object fast path (len(self.data)==1 and one instance and can_fast_delete) issues its own DELETE via DeleteQuery.delete_batch and returns early, bypassing self.fast_deletes entirely. A combining fix must leave this path intact (it is covered by test_fast_delete_instance_set_pk_none and the 2.2.1 release note about setting pk to None).",
+      "round": 25
+    },
+    {
+      "id": "E23",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/models/sql/subqueries.py",
+      "start_line": 27,
+      "end_line": 42,
+      "content": "    def delete_batch(self, pk_list, using):\n        \"\"\"\n        Set up and execute delete queries for all the objects in pk_list.\n\n        More than one physical query may be executed if there are a\n        lot of values in pk_list.\n        \"\"\"\n        # number of objects deleted\n        num_deleted = 0\n        field = self.get_meta().pk\n        for offset in range(0, len(pk_list), GET_ITERATOR_CHUNK_SIZE):\n            self.where = self.where_class()\n            self.add_q(Q(\n                **{field.attname + '__in': pk_list[offset:offset + GET_ITERATOR_CHUNK_SIZE]}))\n            num_deleted += self.do_query(self.get_meta().db_table, self.where, using=using)\n        return num_deleted",
+      "note": "DeleteQuery.delete_batch chunks pk_list by GET_ITERATOR_CHUNK_SIZE and sums rowcounts; it is the other delete entry point used by Collector.delete for in-memory instances and the single-object fast path. Its \"more than one physical query may be executed\" contract must be preserved.",
+      "round": 25
+    },
+    {
+      "id": "E24",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/contrib/contenttypes/management/commands/remove_stale_contenttypes.py",
+      "start_line": 75,
+      "end_line": 80,
+      "content": "class NoFastDeleteCollector(Collector):\n    def can_fast_delete(self, *args, **kwargs):\n        \"\"\"\n        Always load related objects to display them when showing confirmation.\n        \"\"\"\n        return False",
+      "note": "NoFastDeleteCollector (contenttypes management command) is a second Collector subclass overriding can_fast_delete to return False; tests/contenttypes_tests/test_management.py:28-39 depends on related objects being loaded into collector.data for the confirmation output. Confirms the can_fast_delete override contract that a combining fix must not break.",
+      "round": 25
+    },
+    {
+      "id": "E25",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/models/deletion.py",
+      "start_line": 126,
+      "end_line": 160,
+      "content": "    def can_fast_delete(self, objs, from_field=None):\n        \"\"\"\n        Determine if the objects in the given queryset-like or single object\n        can be fast-deleted. This can be done if there are no cascades, no\n        parents and no signal listeners for the object class.\n\n        The 'from_field' tells where we are coming from - we need this to\n        determine if the objects are in fact to be deleted. Allow also\n        skipping parent -> child -> parent chain preventing fast delete of\n        the child.\n        \"\"\"\n        if from_field and from_field.remote_field.on_delete is not CASCADE:\n            return False\n        if hasattr(objs, '_meta'):\n            model = type(objs)\n        elif hasattr(objs, 'model') and hasattr(objs, '_raw_delete'):\n            model = objs.model\n        else:\n            return False\n        if self._has_signal_listeners(model):\n            return False\n        # The use of from_field comes from the need to avoid cascade back to\n        # parent when parent delete is cascading to child.\n        opts = model._meta\n        return (\n            all(link == from_field for link in opts.concrete_model._meta.parents.values()) and\n            # Foreign keys pointing to this model.\n            all(\n                related.field.remote_field.on_delete is DO_NOTHING\n                for related in get_candidate_relations_to_delete(opts)\n            ) and (\n                # Something like generic foreign key.\n                not any(hasattr(field, 'bulk_related_objects') for field in opts.private_fields)\n            )\n        )",
+      "note": "Collector.can_fast_delete is the gate that decides whether a queryset goes into self.fast_deletes; it returns False for non-CASCADE from_field, for models with signal listeners, for models with CASCADE parents/related FKs, and for generic-relation private fields. Any combining logic must only combine querysets that already passed this gate, and must not change its decisions.",
+      "round": 25
+    },
+    {
+      "id": "E26",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/models/deletion.py",
+      "start_line": 162,
+      "end_line": 172,
+      "content": "    def get_del_batches(self, objs, field):\n        \"\"\"\n        Return the objs in suitably sized batches for the used connection.\n        \"\"\"\n        conn_batch_size = max(\n            connections[self.using].ops.bulk_batch_size([field.name], objs), 1)\n        if len(objs) > conn_batch_size:\n            return [objs[i:i + conn_batch_size]\n                    for i in range(0, len(objs), conn_batch_size)]\n        else:\n            return [objs]",
+      "note": "Collector.get_del_batches splits the parent objects into connection-sized batches before related_objects() is called, so one relation can yield several fast-delete querysets for the same model (confirmed at runtime: 4 querysets for User with 2000 rows). A per-table combining fix must not merge across these batches, or the documented query counts in test_large_delete change.",
+      "round": 25
+    }
+  ]
+}

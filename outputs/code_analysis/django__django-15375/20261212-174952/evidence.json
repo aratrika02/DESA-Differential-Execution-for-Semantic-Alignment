@@ -1,0 +1,233 @@
+{
+  "instance_id": "django__django-15375",
+  "evidence": [
+    {
+      "id": "E1",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/models/aggregates.py",
+      "start_line": 50,
+      "end_line": 68,
+      "content": "    def resolve_expression(self, query=None, allow_joins=True, reuse=None, summarize=False, for_save=False):\n        # Aggregates are not allowed in UPDATE queries, so ignore for_save\n        c = super().resolve_expression(query, allow_joins, reuse, summarize)\n        c.filter = c.filter and c.filter.resolve_expression(query, allow_joins, reuse, summarize)\n        if not summarize:\n            # Call Aggregate.get_source_expressions() to avoid\n            # returning self.filter and including that in this loop.\n            expressions = super(Aggregate, c).get_source_expressions()\n            for index, expr in enumerate(expressions):\n                if expr.contains_aggregate:\n                    before_resolved = self.get_source_expressions()[index]\n                    name = before_resolved.name if hasattr(before_resolved, 'name') else repr(before_resolved)\n                    raise FieldError(\"Cannot compute %s('%s'): '%s' is an aggregate\" % (c.name, name, name))\n        if (default := c.default) is None:\n            return c\n        if hasattr(default, 'resolve_expression'):\n            default = default.resolve_expression(query, allow_joins, reuse, summarize)\n        c.default = None  # Reset the default argument before wrapping.\n        return Coalesce(c, default, output_field=c._output_field_or_none)",
+      "note": "Aggregate.resolve_expression: when a `default` is given, the resolved aggregate `c` is wrapped in Coalesce(c, default) and returned. The returned object is a Coalesce (a Func), NOT an Aggregate: it has no `is_summary` set to the summarize flag of the aggregate itself, and its `contains_aggregate` is True only via its source expression. This is the wrapping that later confuses get_aggregation's is_summary test.",
+      "round": 5
+    },
+    {
+      "id": "E2",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/models/sql/query.py",
+      "start_line": 471,
+      "end_line": 487,
+      "content": "            # Remove any aggregates marked for reduction from the subquery\n            # and move them to the outer AggregateQuery.\n            col_cnt = 0\n            for alias, expression in list(inner_query.annotation_select.items()):\n                annotation_select_mask = inner_query.annotation_select_mask\n                if expression.is_summary:\n                    expression, col_cnt = inner_query.rewrite_cols(expression, col_cnt)\n                    outer_query.annotations[alias] = expression.relabeled_clone(relabels)\n                    del inner_query.annotations[alias]\n                    annotation_select_mask.remove(alias)\n                # Make sure the annotation_select wont use cached results.\n                inner_query.set_annotation_mask(inner_query.annotation_select_mask)\n            if inner_query.select == () and not inner_query.default_cols and not inner_query.annotation_select_mask:\n                # In case of Model.objects[0:3].count(), there would be no\n                # field selected in the inner query, yet we must use a subquery.\n                # So, make sure at least one field is selected.\n                inner_query.select = (self.model._meta.pk.get_col(inner_query.get_initial_alias()),)",
+      "note": "Query.get_aggregation: aggregates marked for reduction are moved from the inner query to the outer AggregateQuery only when `expression.is_summary` is true. A Coalesce-wrapped aggregate (from `default=`) is not is_summary, so it stays in the inner query's annotation_select and is never moved to the outer query; the outer query's select ends up empty -> `SELECT FROM (SELECT ...) subquery`.",
+      "round": 5
+    },
+    {
+      "id": "E3",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C4",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/repro/reproduce.py"
+      },
+      "content": "count: 5\nno default: {'id__sum': 15}\ncoalesce: {'x': 15}\nOperationalError: near \"FROM\": syntax error\nBUG_REPRODUCED",
+      "note": "Running the real reproduction script against the unpatched repo: annotate()+aggregate(Sum('id')) works, the long Coalesce form works, but aggregate(Sum('id', default=0)) raises OperationalError near \"FROM\" \u2014 the reported bug reproduces on SQLite.",
+      "round": 5,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E4",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/models/query.py",
+      "start_line": 398,
+      "end_line": 432,
+      "content": "    def aggregate(self, *args, **kwargs):\n        \"\"\"\n        Return a dictionary containing the calculations (aggregation)\n        over the current queryset.\n\n        If args is present the expression is passed as a kwarg using\n        the Aggregate object's default alias.\n        \"\"\"\n        if self.query.distinct_fields:\n            raise NotImplementedError(\"aggregate() + distinct(fields) not implemented.\")\n        self._validate_values_are_expressions((*args, *kwargs.values()), method_name='aggregate')\n        for arg in args:\n            # The default_alias property raises TypeError if default_alias\n            # can't be set automatically or AttributeError if it isn't an\n            # attribute.\n            try:\n                arg.default_alias\n            except (AttributeError, TypeError):\n                raise TypeError(\"Complex aggregates require an alias\")\n            kwargs[arg.default_alias] = arg\n\n        query = self.query.chain()\n        for (alias, aggregate_expr) in kwargs.items():\n            query.add_annotation(aggregate_expr, alias, is_summary=True)\n            annotation = query.annotations[alias]\n            if not annotation.contains_aggregate:\n                raise TypeError(\"%s is not an aggregate expression\" % alias)\n            for expr in annotation.get_source_expressions():\n                if expr.contains_aggregate and isinstance(expr, Ref) and expr.refs in kwargs:\n                    name = expr.refs\n                    raise exceptions.FieldError(\n                        \"Cannot compute %s('%s'): '%s' is an aggregate\"\n                        % (annotation.name, name, name)\n                    )\n        return query.get_aggregation(self.db, kwargs)",
+      "note": "QuerySet.aggregate is the public entry point: it resolves each aggregate with is_summary=True via query.add_annotation, validates that the resolved annotation still `contains_aggregate`, and then calls query.get_aggregation(self.db, kwargs). It relies on the resolved annotation being recognized as a summary aggregate by get_aggregation.",
+      "round": 5
+    },
+    {
+      "id": "E5",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/aggregation/tests.py",
+      "start_line": 1446,
+      "end_line": 1462,
+      "content": "    def test_aggregation_default_unsupported_by_count(self):\n        msg = 'Count does not allow default.'\n        with self.assertRaisesMessage(TypeError, msg):\n            Count('age', default=0)\n\n    def test_aggregation_default_unset(self):\n        for Aggregate in [Avg, Max, Min, StdDev, Sum, Variance]:\n            with self.subTest(Aggregate):\n                result = Author.objects.filter(age__gt=100).aggregate(\n                    value=Aggregate('age'),\n                )\n                self.assertIsNone(result['value'])\n\n    def test_aggregation_default_zero(self):\n        for Aggregate in [Avg, Max, Min, StdDev, Sum, Variance]:\n            with self.subTest(Aggregate):\n                result = Author.objects.filter(age__gt=100).aggregate(",
+      "note": "Existing tests for the new `default=` feature: Count rejects default; Avg/Max/Min/StdDev/Sum/Variance return the default on an empty result set. These exercise aggregate(default=...) only on a plain queryset (no annotate()), so they do not cover the annotate()+aggregate(default=) path that crashes.",
+      "round": 5
+    },
+    {
+      "id": "E6",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C13",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/inspect_default.py"
+      },
+      "content": "--- Sum(id) no default\n  resolved annotation type: Sum\n  is_summary: True\n  contains_aggregate: True\n  source expressions: ['Col']\n  empty_result_set_value: None\n  outer annotations after move: ['id__sum']\n  inner annotations after move: ['idx']\n  outer SQL: SELECT SUM(\"idx\") FROM (SELECT \"repro_book\".\"id\" AS \"idx\" FROM \"repro_book\") subquery\n  params: ()\n--- Sum(id, default=0)\n  resolved annotation type: Coalesce\n  is_summary: False\n  contains_aggregate: True\n  source expressions: ['Sum', 'Value']\n  empty_result_set_value: 0\n  outer annotations after move: []\n  inner annotations after move: ['idx', 'id__sum']\n  outer SQL: SELECT  FROM (SELECT \"repro_book\".\"id\" AS \"idx\", COALESCE(SUM(\"repro_book\".\"id\"), %s) AS \"id__sum\" FROM \"repro_book\") subquery\n  params: (0,)\n--- Coalesce(Sum(id), 0) long form\n  resolved annotation type: Coalesce\n  is_summary: True\n  contains_aggregate: True\n  source expressions: ['Sum', 'Value']\n  empty_result_set_value: 0\n  outer annotations after move: ['x']\n  inner annotations after move: ['idx']\n  outer SQL: SELECT COALESCE(SUM(\"idx\"), %s) FROM (SELECT \"repro_book\".\"id\" AS \"idx\" FROM \"repro_book\") subquery\n  params: (0,)",
+      "note": "Real code path (Query.add_annotation + the get_aggregation move loop, run against the repo's own classes): with default= the resolved annotation is a Coalesce whose is_summary is False, so it is NOT moved to the outer AggregateQuery; the outer select is empty and the SQL is `SELECT  FROM (...) subquery`. Without default the resolved annotation is a Sum with is_summary True and is moved, giving `SELECT SUM(\"idx\") FROM (...)`. The explicit Coalesce(Sum(...), 0) long form resolves with is_summary True and works. This isolates the difference to is_summary on the Coalesce wrapper produced by Aggregate.resolve_expression.",
+      "round": 10,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E7",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C16",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/variants.py"
+      },
+      "content": "plain aggregate(Sum(default=0)) -> {'pages__sum': 10}\nplain aggregate(Sum(default=0)) empty -> {'pages__sum': 0}\nannotate + aggregate(Sum(default=0)) -> OperationalError: near \"FROM\": syntax error\nannotate + aggregate(Sum) no default -> {'pages__sum': 10}\nannotate + aggregate(Coalesce(Sum,0)) -> {'x': 10}\nslice + aggregate(Sum(default=0)) -> OperationalError: near \"FROM\": syntax error\nslice + aggregate(Sum) no default -> {'pages__sum': 3}\nvalues().annotate(Sum(default=0)) + aggregate(Sum(default=0)) -> OperationalError: near \"FROM\": syntax error\ndistinct + aggregate(Sum(default=0)) -> OperationalError: near \"FROM\": syntax error\nannotate + aggregate(Max(default=0)) -> OperationalError: near \"FROM\": syntax error\nannotate + aggregate(Sum(default=0)) empty inner -> OperationalError: near \"FROM\": syntax error\nannotate + aggregate(Sum(default=0)) non-empty -> OperationalError: near \"FROM\": syntax error",
+      "note": "Real QuerySet.aggregate runs: aggregate(default=) works on a plain queryset (both non-empty and empty result sets), but fails whenever get_aggregation takes the subquery branch \u2014 annotate(), slice(), values().annotate(), distinct() \u2014 for every aggregate class (Sum, Max). The no-default and explicit-Coalesce forms keep working in the same situations, so the bug is specific to the default= wrapping combined with the subquery path.",
+      "round": 10,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E8",
+      "kind": "code",
+      "role": "specification",
+      "file": "docs/ref/models/expressions.txt",
+      "start_line": 390,
+      "end_line": 422,
+      "content": "The ``Aggregate`` API is as follows:\n\n.. class:: Aggregate(*expressions, output_field=None, distinct=False, filter=None, default=None, **extra)\n\n    .. attribute:: template\n\n        A class attribute, as a format string, that describes the SQL that is\n        generated for this aggregate. Defaults to\n        ``'%(function)s(%(distinct)s%(expressions)s)'``.\n\n    .. attribute:: function\n\n        A class attribute describing the aggregate function that will be\n        generated. Specifically, the ``function`` will be interpolated as the\n        ``function`` placeholder within :attr:`template`. Defaults to ``None``.\n\n    .. attribute:: window_compatible\n\n        Defaults to ``True`` since most aggregate functions can be used as the\n        source expression in :class:`~django.db.models.expressions.Window`.\n\n    .. attribute:: allow_distinct\n\n        A class attribute determining whether or not this aggregate function\n        allows passing a ``distinct`` keyword argument. If set to ``False``\n        (default), ``TypeError`` is raised if ``distinct=True`` is passed.\n\n    .. attribute:: empty_result_set_value\n\n        .. versionadded:: 4.0\n\n        Defaults to ``None`` since most aggregate functions result in ``NULL``\n        when applied to an empty result set.",
+      "note": "Documented Aggregate API: `Aggregate(*expressions, output_field=None, distinct=False, filter=None, default=None, **extra)` \u2014 `default` is a public, documented argument, and `empty_result_set_value` defaults to None for aggregates. So aggregate(default=...) is expected to work in all the places aggregate() works, including after annotate().",
+      "round": 10
+    },
+    {
+      "id": "E9",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/aggregation/tests.py",
+      "start_line": 1483,
+      "end_line": 1503,
+      "content": "    def test_aggregation_default_group_by(self):\n        qs = Publisher.objects.values('name').annotate(\n            books=Count('book'),\n            pages=Sum('book__pages', default=0),\n        ).filter(books=0)\n        self.assertSequenceEqual(\n            qs,\n            [{'name': \"Jonno's House of Books\", 'books': 0, 'pages': 0}],\n        )\n\n    def test_aggregation_default_compound_expression(self):\n        # Scale rating to a percentage; default to 50% if no books published.\n        formula = Avg('book__rating', default=2.5) * 20.0\n        queryset = Publisher.objects.annotate(rating=formula).order_by('name')\n        self.assertSequenceEqual(queryset.values('name', 'rating'), [\n            {'name': 'Apress', 'rating': 85.0},\n            {'name': \"Jonno's House of Books\", 'rating': 50.0},\n            {'name': 'Morgan Kaufmann', 'rating': 100.0},\n            {'name': 'Prentice Hall', 'rating': 80.0},\n            {'name': 'Sams', 'rating': 60.0},\n        ])",
+      "note": "Existing tests show default= is expected to work in grouped/annotated contexts: values('name').annotate(pages=Sum('book__pages', default=0)) and a compound expression Avg(..., default=2.5) * 20.0 inside annotate(). These cover annotate-with-default but not aggregate(default=) over an annotated queryset (the crashing path).",
+      "round": 10
+    },
+    {
+      "id": "E10",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/models/sql/query.py",
+      "start_line": 1035,
+      "end_line": 1043,
+      "content": "    def add_annotation(self, annotation, alias, is_summary=False, select=True):\n        \"\"\"Add a single annotation expression to the Query.\"\"\"\n        annotation = annotation.resolve_expression(self, allow_joins=True, reuse=None,\n                                                   summarize=is_summary)\n        if select:\n            self.append_annotation_mask([alias])\n        else:\n            self.set_annotation_mask(set(self.annotation_select).difference({alias}))\n        self.annotations[alias] = annotation",
+      "note": "Query.add_annotation resolves the annotation with summarize=is_summary and stores the RESULT of resolve_expression in self.annotations. Because Aggregate.resolve_expression returns a Coalesce (not the aggregate) when default is set, the stored annotation is a Coalesce whose is_summary is False even though aggregate() passed is_summary=True. This is the mechanism by which the summary flag is lost.",
+      "round": 15
+    },
+    {
+      "id": "E11",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/models/expressions.py",
+      "start_line": 694,
+      "end_line": 699,
+      "content": "    def resolve_expression(self, query=None, allow_joins=True, reuse=None, summarize=False, for_save=False):\n        c = self.copy()\n        c.is_summary = summarize\n        for pos, arg in enumerate(c.source_expressions):\n            c.source_expressions[pos] = arg.resolve_expression(query, allow_joins, reuse, summarize, for_save)\n        return c",
+      "note": "Func.resolve_expression (the base of Aggregate and Coalesce) sets c.is_summary = summarize on the copy it returns. So a Coalesce resolved with summarize=True does get is_summary True (as the long-form Coalesce(Sum(...), 0) case shows); the default= path loses it because Aggregate.resolve_expression builds the Coalesce AFTER super().resolve_expression() has already set is_summary on the inner aggregate, and never propagates the flag to the new Coalesce.",
+      "round": 15
+    },
+    {
+      "id": "E12",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/models/sql/query.py",
+      "start_line": 513,
+      "end_line": 519,
+      "content": "    def get_count(self, using):\n        \"\"\"\n        Perform a COUNT() query using the current filter constraints.\n        \"\"\"\n        obj = self.clone()\n        obj.add_annotation(Count('*'), alias='__count', is_summary=True)\n        return obj.get_aggregation(using, ['__count'])['__count']",
+      "note": "Query.get_count also relies on the is_summary contract: it adds Count('*') with is_summary=True and expects get_aggregation to move it to the outer query. Any change to how is_summary is honoured must keep count()/exists() working.",
+      "round": 15
+    },
+    {
+      "id": "E13",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/models/functions/comparison.py",
+      "start_line": 59,
+      "end_line": 74,
+      "content": "class Coalesce(Func):\n    \"\"\"Return, from left to right, the first non-null expression.\"\"\"\n    function = 'COALESCE'\n\n    def __init__(self, *expressions, **extra):\n        if len(expressions) < 2:\n            raise ValueError('Coalesce must take at least two expressions')\n        super().__init__(*expressions, **extra)\n\n    @property\n    def empty_result_set_value(self):\n        for expression in self.get_source_expressions():\n            result = expression.empty_result_set_value\n            if result is NotImplemented or result is not None:\n                return result\n        return None",
+      "note": "Coalesce.empty_result_set_value returns the first non-None/non-NotImplemented source value, so Coalesce(Sum(...), 0) reports 0 for an empty result set. This is why get_aggregation's elide_empty stays True and the empty-set result is taken from the outer annotation_select \u2014 which is empty in the buggy case, so the returned dict would also be wrong even if the SQL were valid.",
+      "round": 15
+    },
+    {
+      "id": "E14",
+      "kind": "code",
+      "role": "specification",
+      "file": "docs/ref/models/expressions.txt",
+      "start_line": 450,
+      "end_line": 460,
+      "content": "The ``default`` argument takes a value that will be passed along with the\naggregate to :class:`~django.db.models.functions.Coalesce`. This is useful for\nspecifying a value to be returned other than ``None`` when the queryset (or\ngrouping) contains no entries.\n\nThe ``**extra`` kwargs are ``key=value`` pairs that can be interpolated\ninto the ``template`` attribute.\n\n.. versionchanged:: 4.0\n\n    The ``default`` argument was added.",
+      "note": "Documented semantics of `default`: \"takes a value that will be passed along with the aggregate to Coalesce. This is useful for specifying a value to be returned other than None when the queryset (or grouping) contains no entries.\" So the intended result of aggregate(Sum('id', default=0)) is the same as the explicit Coalesce long form \u2014 4560 in the issue, 15 in the repro \u2014 and 0 for an empty set. The docs describe the Coalesce wrapping as an implementation detail, not as something that changes where the aggregate is computed.",
+      "round": 20
+    },
+    {
+      "id": "E15",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/aggregation/tests.py",
+      "start_line": 489,
+      "end_line": 491,
+      "content": "    def test_aggregate_annotation(self):\n        vals = Book.objects.annotate(num_authors=Count(\"authors__id\")).aggregate(Avg(\"num_authors\"))\n        self.assertEqual(vals, {\"num_authors__avg\": Approximate(1.66, places=1)})",
+      "note": "Established behavior that must be kept: test_aggregate_annotation asserts that annotate() followed by aggregate() works (Book.objects.annotate(num_authors=Count('authors__id')).aggregate(Avg('num_authors')) == {'num_authors__avg': 1.66}). This is the exact shape of the crashing query, minus the default= argument.",
+      "round": 23
+    },
+    {
+      "id": "E16",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/aggregation/tests.py",
+      "start_line": 1627,
+      "end_line": 1631,
+      "content": "    def test_aggregation_default_passed_another_aggregate(self):\n        result = Book.objects.aggregate(\n            value=Sum('price', filter=Q(rating__lt=3.0), default=Avg('pages') / 10.0),\n        )\n        self.assertAlmostEqual(result['value'], Decimal('61.72'), places=2)",
+      "note": "test_aggregation_default_passed_another_aggregate: default may itself be an aggregate expression (Avg('pages') / 10.0), so any fix must keep resolving the default expression and must not treat the default's aggregate as a summary aggregate to be moved. Also shows default= is supported together with filter=.",
+      "round": 23
+    },
+    {
+      "id": "E17",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C41",
+      "tool": "trace_execution",
+      "tool_args": {
+        "mode": "function",
+        "script": "/tmp/repro/reproduce.py",
+        "functions": [
+          "get_aggregation",
+          "resolve_expression",
+          "add_annotation"
+        ],
+        "max_events": 400
+      },
+      "content": "  call django/db/models/sql/query.py::Query.add_annotation (self=<Query at 0x2abb64eed130>, annotation=<Sum at 0x2abb64e83580>, alias='id__sum', is_summary=True, select=True) <- django/db/models/query.py::QuerySet.aggregate:421\n    call django/db/models/aggregates.py::Aggregate.resolve_expression (self=<Sum at 0x2abb64e83580>, query=<Query at 0x2abb64eed130>, allow_joins=True, reuse=None, summarize=True, for_save=False) <- django/db/models/sql/query.py::Query.add_annotation:1037\n      call django/db/models/expressions.py::Func.resolve_expression (self=<Sum at 0x2abb64e83580>, query=<Query at 0x2abb64eed130>, allow_joins=True, reuse=None, summarize=True, for_save=False) <- django/db/models/aggregates.py::Aggregate.resolve_expression:52\n        call django/db/models/expressions.py::F.resolve_expression (self=<F at 0x2abb64efe1c0>, query=<Query at 0x2abb64eed130>, allow_joins=True, reuse=None, summarize=True, for_save=False) <- django/db/models/expressions.py::Func.resolve_expression:698\n  call django/db/models/sql/query.py::Query.get_aggregation (self=<Query at 0x2abb64eed130>, using='default', added_aggregate_names={'id__sum': <Sum at 0x2abb64e83580>}) <- django/db/models/query.py::QuerySet.aggregate:432\n  RAISED (may be caught) OperationalError in django/db/models/sql/query.py::Query.get_aggregation:504: 'near \"FROM\": syntax error'",
+      "note": "Runtime trace of the real repro: aggregate() calls add_annotation(Sum, 'id__sum', is_summary=True) -> Aggregate.resolve_expression(summarize=True) -> get_aggregation -> the OperationalError is raised at query.py:504 (compiler.execute_sql(SINGLE)). Confirms the failure happens while executing the outer AggregateQuery built by get_aggregation, not during expression resolution.",
+      "round": 24,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E18",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/models/sql/subqueries.py",
+      "start_line": 155,
+      "end_line": 165,
+      "content": "class AggregateQuery(Query):\n    \"\"\"\n    Take another query as a parameter to the FROM clause and only select the\n    elements in the provided list.\n    \"\"\"\n\n    compiler = 'SQLAggregateCompiler'\n\n    def __init__(self, model, inner_query):\n        self.inner_query = inner_query\n        super().__init__(model)",
+      "note": "AggregateQuery is the outer query get_aggregation builds; it selects only the annotations moved into it (outer_query.annotations). If nothing is moved (the default= case), its select clause is empty, which is exactly the `SELECT  FROM (...) subquery` SQL observed.",
+      "round": 25
+    },
+    {
+      "id": "E19",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/models/sql/query.py",
+      "start_line": 494,
+      "end_line": 511,
+      "content": "        empty_set_result = [\n            expression.empty_result_set_value\n            for expression in outer_query.annotation_select.values()\n        ]\n        elide_empty = not any(result is NotImplemented for result in empty_set_result)\n        outer_query.clear_ordering(force=True)\n        outer_query.clear_limits()\n        outer_query.select_for_update = False\n        outer_query.select_related = False\n        compiler = outer_query.get_compiler(using, elide_empty=elide_empty)\n        result = compiler.execute_sql(SINGLE)\n        if result is None:\n            result = empty_set_result\n\n        converters = compiler.get_converters(outer_query.annotation_select.values())\n        result = next(compiler.apply_converters((result,), converters))\n\n        return dict(zip(outer_query.annotation_select, result))",
+      "note": "Tail of get_aggregation: the result dict is built from outer_query.annotation_select, and empty_set_result is taken from the outer annotations' empty_result_set_value. With the default= bug the outer annotation_select is empty, so even a valid SQL would return {} instead of {'id__sum': ...}; a correct fix must keep the aggregate (and its Coalesce default) in the outer query so both the SQL and the returned dict are right.",
+      "round": 25
+    }
+  ]
+}

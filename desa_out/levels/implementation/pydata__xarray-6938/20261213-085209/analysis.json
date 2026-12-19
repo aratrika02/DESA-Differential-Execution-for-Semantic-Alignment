@@ -1,0 +1,94 @@
+{
+ "report": {
+  "summary": "The patch rewrites the two variable-construction branches inside `Dataset.swap_dims` (xarray/core/dataset.py:3772-3788). Before, each variable was converted with `v.to_index_variable()` / `v.to_base_variable()` (which pass `self._data` straight through with `fastpath=True`) and then had `.dims` reassigned in place; after, a brand-new `IndexVariable` / `Variable` is built from `v._data.copy()` with the constructor's default `fastpath=False`. Observable results (values, dims, coord/data-var classification, indexes, MultiIndex levels) are unchanged in every run performed; what changes is object identity and memory sharing between the returned dataset and the input dataset (the returned variables no longer share their data buffer with the originals, so in-place writes to the result no longer leak into the input), plus which constructor data path is taken (`as_compatible_data` full pipeline instead of the fastpath shortcut). Verified: xarray tests assert_identical-style results match, coordinate/variable types match, and the buggy version leaks in-place writes to the original dataset's data variable while the patched one does not. Source-derived (not exercised by a run): the `fastpath=False` path can re-run `_possibly_convert_objects` for object/datetime/timedelta dtypes, and the old `to_index_variable()` returned `self` for an existing `IndexVariable`, so the old `var.dims = dims` assignment could mutate the input dataset's variable object in place. No signatures, defaults, or new files change.",
+  "changes": [
+   {
+    "where": "xarray/core/dataset.py:3774-3788 (Dataset.swap_dims, both branches of the per-variable loop)",
+    "condition": "Every call to Dataset.swap_dims (and DataArray.swap_dims, which delegates to it) that passes the input validation and iterates self.variables \u2014 i.e. all non-error paths; the branch taken depends on `k in result_dims`.",
+    "before": "The result variable shares the input variable's data object: `var = v.to_index_variable()` / `var = v.to_base_variable()`, and those helpers construct the new Variable with `self._data` and `fastpath=True` (variable.py:539-543, 547-551), so no copy is made. Confirmed by run: np.shares_memory(new, old) == True for variables 'a', 'b', 'x' of the swapped dataset.",
+    "after": "The result variable owns a fresh copy: `IndexVariable(dims, v._data.copy(), v._attrs, v._encoding)` / `Variable(dims, v._data.copy(), v._attrs, v._encoding)`. Confirmed by run: np.shares_memory(new, old) == False for the same variables.",
+    "who_is_affected": "Dataset.swap_dims; DataArray.swap_dims (dataarray.py:2100 `self._to_temp_dataset().swap_dims(dims_dict)`); any user or library code that mutates a swapped dataset's variable values in place, or that relies on swapped results being cheap views.",
+    "evidence_ids": [
+     "C29",
+     "C30",
+     "C3",
+     "C4",
+     "C6"
+    ]
+   },
+   {
+    "where": "xarray/core/dataset.py:3787 (else branch: `var = Variable(dims, v._data.copy(), v._attrs, v._encoding)`)",
+    "condition": "Variables that are NOT one of the new dimension names (`k not in result_dims`) \u2014 i.e. all data variables and all non-dimension coordinates, including the old dimension coordinate that is being demoted (e.g. 'x' after swap_dims({'x':'y'})).",
+    "before": "`var = v.to_base_variable(); var.dims = dims` \u2014 the returned variable wraps the same underlying buffer as the input dataset's variable. Run: after `out.variables['a'].values[0] = 99`, the original dataset showed `[99  7]`.",
+    "after": "The returned variable holds its own copy of the data. Run: after `out.variables['a'].values[0] = 99`, the original dataset still showed `[5 7]`.",
+    "who_is_affected": "Anyone calling Dataset.swap_dims / DataArray.swap_dims on datasets with data variables, and then writing into the result in place (or relying on shared memory for memory-efficiency).",
+    "evidence_ids": [
+     "C29",
+     "C30",
+     "C4"
+    ]
+   },
+   {
+    "where": "xarray/core/dataset.py:3775-3779 (index branch: `var = IndexVariable(dims, v._data.copy(), v._attrs, v._encoding)`; plus the `create_default_index_implicit(var)` call at 3781)",
+    "condition": "Variables that become a new dimension name (`k in result_dims`), e.g. the replacement coordinate 'y' in swap_dims({'x':'y'}) and the MultiIndex level coordinates derived from it.",
+    "before": "`var = v.to_index_variable(); var.dims = dims`. For a plain Variable this built a new IndexVariable wrapping the *same* `_data` (fastpath=True); for a variable that was already an IndexVariable, `IndexVariable.to_index_variable()` returns `self` (variable.py:2882-2884), so `var.dims = dims` assigned into the *input* dataset's variable object and the result reused that same object.",
+    "after": "A new IndexVariable is always constructed from a copy of the data, so the input dataset's variable object is never touched and the result's index variable has its own data buffer.",
+    "who_is_affected": "Dataset.swap_dims callers whose dataset already stores an IndexVariable under a name that is also a target dimension name (e.g. swap_dims({'x':'x'}) or a coordinate that is an IndexVariable along a differently-named dimension); in the plain-Variable case the change is only the data copy.",
+    "evidence_ids": [
+     "C20",
+     "C3",
+     "C5",
+     "C36",
+     "C37"
+    ]
+   },
+   {
+    "where": "xarray/core/dataset.py:3776 and 3787 \u2014 `v._data.copy()` passed to the Variable/IndexVariable constructor without `fastpath=True`",
+    "condition": "All variables of the dataset on every non-error swap_dims call, but with dtype/backend-dependent consequences: numpy object/datetime64/timedelta64 data (dtype.kind in 'OMm'), pandas-backed index data, and duck arrays (dask, cupy, sparse, ExplicitlyIndexed backend adapters).",
+    "before": "Data was handed to `Variable.__init__` with `fastpath=True`, so `as_compatible_data` returned `_maybe_wrap_data(data)` immediately for ndim>0 data (variable.py:207-209): no `np.asarray`, no `_possibly_convert_objects` pandas roundtrip, and no copy.",
+    "after": "Data is first copied via `_data.copy()` and then passed with the default `fastpath=False`, so `as_compatible_data` runs the full pipeline (variable.py:211-250): pandas adapters/dask/cupy arrays still pass through unchanged (lines 214-215, 240-243), but numpy arrays of dtype kind 'O', 'M' or 'm' go through `_possibly_convert_objects` (`pd.Series(...)` roundtrip, lines 248-249, 185-191), which can change dtype (e.g. object -> datetime64, non-nanosecond datetime64 -> ns).",
+    "who_is_affected": "swap_dims calls on datasets holding object/datetime/timedelta-typed variables or lazily-backed arrays; for ordinary numeric/string numpy data the only effect is the extra buffer copy.",
+    "evidence_ids": [
+     "C6",
+     "C9",
+     "C14",
+     "C8"
+    ]
+   },
+   {
+    "where": "xarray/core/dataset.py:3776 and 3787 \u2014 the new `.copy()` call on `_data`",
+    "condition": "Datasets whose variables wrap pandas index data (PandasIndexingAdapter / PandasMultiIndexingAdapter) or lazily indexed backend arrays. `copy()` is defined on the pandas adapters (indexing.py:1494-1503, 1580-1583) with `deep=True` default, which deep-copies the pandas Index (documented as cheap because Index is immutable). No `copy` method for the lazy backend adapters (LazilyIndexedArray, CopyOnWriteArray, MemoryCachedArray, NumpyIndexingAdapter) is defined in xarray/core/indexing.py.",
+    "before": "No `.copy()` call was made on `_data`; the adapter object itself was reused by the new variable.",
+    "after": "`.copy()` is called on `_data` for every variable, so the result holds a distinct adapter object (pandas adapters deep-copy the underlying Index).",
+    "who_is_affected": "swap_dims on datasets with index/dimension coordinates (all typical uses) and on lazily-loaded (netCDF/zarr-backed) datasets; behaviour for the lazy backend adapters is not exercised by the runs performed here.",
+    "evidence_ids": [
+     "C13",
+     "C19",
+     "C27",
+     "C31",
+     "C32"
+    ]
+   },
+   {
+    "where": "xarray/core/dataset.py:3772-3788 (unchanged surrounding logic)",
+    "condition": "All inputs \u2014 including the error paths (`k not in self.dims` and replacement variable not 1D along the old dim) and the kwargs form.",
+    "before": "Validation, `result_dims`, `coord_names`, index reuse from `self._indexes`, `create_default_index_implicit` fallback and `_replace_with_new_dims` return are unchanged; returned datasets were identical in content to the patched version.",
+    "after": "Same signature, same error messages, same returned values/dims/types/indexes: runs printed identical datasets and identical `{name: (type, dims)}` maps for both versions, including the MultiIndex case (variables y, y1, y2 as IndexVariable along 'y', 'x' demoted to Variable) and the original dataset left with unchanged dims/xindexes.",
+    "who_is_affected": "All callers; no observable change in results for the tested cases (Dataset.swap_dims, DataArray.swap_dims, and the tests at xarray/tests/test_dataset.py:2958-2996).",
+    "evidence_ids": [
+     "C1",
+     "C29",
+     "C30",
+     "C36",
+     "C37",
+     "C18"
+    ]
+   }
+  ]
+ },
+ "evidence": [],
+ "ended_by": "report",
+ "rounds": 20,
+ "error": null,
+ "prompt_version": "desa-patch-analysis-v1"
+}

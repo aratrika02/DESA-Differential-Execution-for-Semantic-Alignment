@@ -1,0 +1,275 @@
+{
+  "instance_id": "django__django-14017",
+  "evidence": [
+    {
+      "id": "E1",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/models/query_utils.py",
+      "start_line": 42,
+      "end_line": 65,
+      "content": "    def _combine(self, other, conn):\n        if not isinstance(other, Q):\n            raise TypeError(other)\n\n        # If the other Q() is empty, ignore it and just use `self`.\n        if not other:\n            _, args, kwargs = self.deconstruct()\n            return type(self)(*args, **kwargs)\n        # Or if this Q is empty, ignore it and just use `other`.\n        elif not self:\n            _, args, kwargs = other.deconstruct()\n            return type(other)(*args, **kwargs)\n\n        obj = type(self)()\n        obj.connector = conn\n        obj.add(self, conn)\n        obj.add(other, conn)\n        return obj\n\n    def __or__(self, other):\n        return self._combine(other, self.OR)\n\n    def __and__(self, other):\n        return self._combine(other, self.AND)",
+      "note": "Q._combine raises TypeError(other) for any non-Q operand (line 43-44); Q defines only __or__/__and__ (61-65) and no __rand__/__ror__, so `Q() & Exists(...)` cannot fall back to a reflected handler on Q.",
+      "round": 5
+    },
+    {
+      "id": "E2",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/models/expressions.py",
+      "start_line": 92,
+      "end_line": 116,
+      "content": "    def __and__(self, other):\n        if getattr(self, 'conditional', False) and getattr(other, 'conditional', False):\n            return Q(self) & Q(other)\n        raise NotImplementedError(\n            \"Use .bitand() and .bitor() for bitwise logical operations.\"\n        )\n\n    def bitand(self, other):\n        return self._combine(other, self.BITAND, False)\n\n    def bitleftshift(self, other):\n        return self._combine(other, self.BITLEFTSHIFT, False)\n\n    def bitrightshift(self, other):\n        return self._combine(other, self.BITRIGHTSHIFT, False)\n\n    def bitxor(self, other):\n        return self._combine(other, self.BITXOR, False)\n\n    def __or__(self, other):\n        if getattr(self, 'conditional', False) and getattr(other, 'conditional', False):\n            return Q(self) | Q(other)\n        raise NotImplementedError(\n            \"Use .bitand() and .bitor() for bitwise logical operations.\"\n        )",
+      "note": "Expression.__and__/__or__ already implement the Q-Exists combination for the forward direction: when both operands are conditional they return Q(self) & Q(other) / Q(self) | Q(other). This is why `Exists(...) & Q()` works.",
+      "round": 5
+    },
+    {
+      "id": "E3",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/models/expressions.py",
+      "start_line": 139,
+      "end_line": 147,
+      "content": "    def __rand__(self, other):\n        raise NotImplementedError(\n            \"Use .bitand() and .bitor() for bitwise logical operations.\"\n        )\n\n    def __ror__(self, other):\n        raise NotImplementedError(\n            \"Use .bitand() and .bitor() for bitwise logical operations.\"\n        )",
+      "note": "Expression.__rand__/__ror__ unconditionally raise NotImplementedError (bitwise message) instead of mirroring the conditional Q-combination of __and__/__or__; this is the reflected path taken by `Q() & Exists(...)` after Q.__and__ raises TypeError.",
+      "round": 5
+    },
+    {
+      "id": "E4",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/models/expressions.py",
+      "start_line": 1150,
+      "end_line": 1152,
+      "content": "class Exists(Subquery):\n    template = 'EXISTS(%(subquery)s)'\n    output_field = fields.BooleanField()",
+      "note": "Exists is a Subquery (hence an Expression) with a BooleanField output_field; it is the conditional expression the issue combines with Q().",
+      "round": 5
+    },
+    {
+      "id": "E5",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C13",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/repro/reproduce.py"
+      },
+      "content": "Exists(...) & Q() -> <Q: (AND: <django.db.models.expressions.Exists object at 0x...>, (AND: ))>\nExists(...) | Q() -> <Q: (OR: <django.db.models.expressions.Exists object at 0x...>, (AND: ))>\nQ() & Exists(...) raised TypeError: <django.db.models.expressions.Exists object at 0x...>\nQ() | Exists(...) raised TypeError: <django.db.models.expressions.Exists object at 0x...>\nBUG_REPRODUCED",
+      "note": "Running the real repro script against this checkout: Exists & Q and Exists | Q return Q objects, while Q & Exists and Q | Exists raise TypeError carrying the Exists object. Asymmetry confirmed at runtime.",
+      "round": 10,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E6",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/expressions/tests.py",
+      "start_line": 797,
+      "end_line": 817,
+      "content": "    def test_boolean_expression_combined(self):\n        is_ceo = Company.objects.filter(ceo=OuterRef('pk'))\n        is_poc = Company.objects.filter(point_of_contact=OuterRef('pk'))\n        self.gmbh.point_of_contact = self.max\n        self.gmbh.save()\n        self.assertCountEqual(\n            Employee.objects.filter(Exists(is_ceo) | Exists(is_poc)),\n            [self.example_inc.ceo, self.foobar_ltd.ceo, self.max],\n        )\n        self.assertCountEqual(\n            Employee.objects.filter(Exists(is_ceo) & Exists(is_poc)),\n            [self.max],\n        )\n        self.assertCountEqual(\n            Employee.objects.filter(Exists(is_ceo) & Q(salary__gte=30)),\n            [self.max],\n        )\n        self.assertCountEqual(\n            Employee.objects.filter(Exists(is_poc) | Q(salary__lt=15)),\n            [self.example_inc.ceo, self.max],\n        )",
+      "note": "Existing test test_boolean_expression_combined only covers the working direction (Exists(...) & Q(...), Exists(...) | Q(...)); it never exercises Q(...) & Exists(...) / Q(...) | Exists(...), so the bug is not caught by the suite.",
+      "round": 10
+    },
+    {
+      "id": "E7",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/models/expressions.py",
+      "start_line": 255,
+      "end_line": 257,
+      "content": "    @property\n    def conditional(self):\n        return isinstance(self.output_field, fields.BooleanField)",
+      "note": "BaseExpression.conditional is True exactly when output_field is a BooleanField; Exists has output_field = BooleanField(), so Exists is conditional and is meant to participate in Q-style boolean combination.",
+      "round": 10
+    },
+    {
+      "id": "E8",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/contrib/auth/backends.py",
+      "start_line": 147,
+      "end_line": 153,
+      "content": "        user_q = Exists(Permission.objects.filter(permission_q))\n        if include_superusers:\n            user_q |= Q(is_superuser=True)\n        if is_active is not None:\n            user_q &= Q(is_active=is_active)\n\n        return UserModel._default_manager.filter(user_q)",
+      "note": "Real caller relying on Exists/Q combination: ModelBackend._get_permissions builds user_q = Exists(...) then does user_q |= Q(is_superuser=True) and user_q &= Q(is_active=is_active) and filters with it. Shows the established pattern of combining an Exists with Q objects (in the Exists-on-the-left direction).",
+      "round": 10
+    },
+    {
+      "id": "E9",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C21",
+      "tool": "trace_execution",
+      "tool_args": {
+        "mode": "function",
+        "script": "/tmp/repro/reproduce.py",
+        "files": [
+          "django/db/models/query_utils.py",
+          "django/db/models/expressions.py"
+        ]
+      },
+      "content": "  call django/db/models/query_utils.py::Q.__and__ (self=<Q at 0x2b7378bd4c70>, other=<Exists at 0x2b7378be2790>) <- None\n    call django/db/models/query_utils.py::Q._combine (self=<Q at 0x2b7378bd4c70>, other=<Exists at 0x2b7378be2790>, conn='AND') <- django/db/models/query_utils.py::Q.__and__:65\n  RAISED (may be caught) TypeError in django/db/models/query_utils.py::Q._combine:44: '<django.db.models.expressions.Exists object at 0x2b7378be2790>'\n  RAISED (may be caught) TypeError in django/db/models/query_utils.py::Q.__and__:65: '<django.db.models.expressions.Exists object at 0x2b7378be2790>'",
+      "note": "Trace of the real repro: for `Q() & Exists(...)` the failing path is Q.__and__ -> Q._combine:44 which raises TypeError; the exception escapes Q.__and__ and no reflected handler (Combinable.__rand__) is ever invoked, because Q.__and__ raises TypeError instead of returning NotImplemented. Same for Q.__or__ -> _combine:44.",
+      "round": 12,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E10",
+      "kind": "tool_result",
+      "role": "specification",
+      "result_id": "C21",
+      "tool": "trace_execution",
+      "tool_args": {
+        "mode": "function",
+        "script": "/tmp/repro/reproduce.py",
+        "files": [
+          "django/db/models/query_utils.py",
+          "django/db/models/expressions.py"
+        ]
+      },
+      "content": "  call django/db/models/expressions.py::Combinable.__and__ (self=<Exists at 0x2b7378bcc880>, other=<Q at 0x2b7378bcc340>) <- None\n    call django/db/models/expressions.py::BaseExpression.conditional (self=<Exists at 0x2b7378bcc880>) <- django/db/models/expressions.py::Combinable.__and__:93\n    call django/db/models/query_utils.py::Q.__init__ (self=<Q at 0x2b7378bcc580>, _connector=None, _negated=False, args=(<Exists at 0x2b7378bcc880>,), kwargs={}) <- django/db/models/expressions.py::Combinable.__and__:94\n    call django/db/models/query_utils.py::Q.__init__ (self=<Q at 0x2b7378bbedf0>, _connector=None, _negated=False, args=(<Q at 0x2b7378bcc340>,), kwargs={}) <- django/db/models/expressions.py::Combinable.__and__:94\n    call django/db/models/query_utils.py::Q.__and__ (self=<Q at 0x2b7378bcc580>, other=<Q at 0x2b7378bbedf0>) <- django/db/models/expressions.py::Combinable.__and__:94",
+      "note": "The working direction: Exists.__and__ (Combinable.__and__:93-94) checks `conditional` on both operands and wraps them as Q(self) & Q(other), producing a Q whose children are the Exists and the other Q. This is the established semantics a fix must mirror for the reversed operand order.",
+      "round": 12,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E11",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/expressions/tests.py",
+      "start_line": 1878,
+      "end_line": 1899,
+      "content": "class CombinableTests(SimpleTestCase):\n    bitwise_msg = 'Use .bitand() and .bitor() for bitwise logical operations.'\n\n    def test_negation(self):\n        c = Combinable()\n        self.assertEqual(-c, c * -1)\n\n    def test_and(self):\n        with self.assertRaisesMessage(NotImplementedError, self.bitwise_msg):\n            Combinable() & Combinable()\n\n    def test_or(self):\n        with self.assertRaisesMessage(NotImplementedError, self.bitwise_msg):\n            Combinable() | Combinable()\n\n    def test_reversed_and(self):\n        with self.assertRaisesMessage(NotImplementedError, self.bitwise_msg):\n            object() & Combinable()\n\n    def test_reversed_or(self):\n        with self.assertRaisesMessage(NotImplementedError, self.bitwise_msg):\n            object() | Combinable()",
+      "note": "CombinableTests pins the reflected-operator contract: `object() & Combinable()` and `object() | Combinable()` must still raise NotImplementedError with the bitwise message. A fix must keep this for non-conditional operands (note: this test also encodes the current __rand__/__ror__ behavior that causes the bug).",
+      "round": 14
+    },
+    {
+      "id": "E12",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/queries/test_q.py",
+      "start_line": 30,
+      "end_line": 36,
+      "content": "    def test_combine_not_q_object(self):\n        obj = object()\n        q = Q(x=1)\n        with self.assertRaisesMessage(TypeError, str(obj)):\n            q | obj\n        with self.assertRaisesMessage(TypeError, str(obj)):\n            q & obj",
+      "note": "test_combine_not_q_object pins that combining a Q with a plain non-conditional object must still raise TypeError(str(obj)) for both | and & \u2014 the TypeError contract that must survive a fix.",
+      "round": 14
+    },
+    {
+      "id": "E13",
+      "kind": "code",
+      "role": "specification",
+      "file": "docs/ref/models/expressions.txt",
+      "start_line": 652,
+      "end_line": 660,
+      "content": "Filtering on a ``Subquery()`` or ``Exists()`` expressions\n~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n\n``Subquery()`` that returns a boolean value and ``Exists()`` may be used as a\n``condition`` in :class:`~django.db.models.expressions.When` expressions, or to\ndirectly filter a queryset::\n\n    >>> recent_comments = Comment.objects.filter(...)  # From above\n    >>> Post.objects.filter(Exists(recent_comments))",
+      "note": "Docs state that a boolean Subquery and Exists() may be used as a When() condition or to directly filter a queryset, i.e. they are first-class conditional expressions combinable with Q-style conditions. Supports the expectation that Q & Exists should work like Exists & Q.",
+      "round": 16
+    },
+    {
+      "id": "E14",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/models/query_utils.py",
+      "start_line": 28,
+      "end_line": 31,
+      "content": "class Q(tree.Node):\n    \"\"\"\n    Encapsulate filters as objects that can then be combined logically (using\n    `&` and `|`).",
+      "note": "Q's docstring: \"Encapsulate filters as objects that can then be combined logically (using `&` and `|`).\" \u2014 the documented contract of Q combination that the reversed Exists operand violates.",
+      "round": 16
+    },
+    {
+      "id": "E15",
+      "kind": "tool_result",
+      "role": "specification",
+      "result_id": "C35",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/probe_combos.py"
+      },
+      "content": "Exists & Q(x=1) children: ['Exists', 'Q'] connector: AND\nSQL of filter(Exists & Q(x=1)):\n    SELECT \"auth_user\".\"id\", \"auth_user\".\"password\", \"auth_user\".\"last_login\", \"auth_user\".\"is_superuser\", \"auth_user\".\"username\", \"auth_user\".\"first_name\", \"auth_user\".\"last_name\", \"auth_user\".\"email\", \"auth_user\".\"is_staff\", \"auth_user\".\"is_active\", \"auth_user\".\"date_joined\" FROM \"auth_user\" WHERE (EXISTS(SELECT (1) AS \"a\" FROM \"auth_user\" LIMIT 1) AND \"auth_user\".\"username\" = a)\nSQL of filter(Q(Exists) & Q(x=1)):\n    SELECT \"auth_user\".\"id\", \"auth_user\".\"password\", \"auth_user\".\"last_login\", \"auth_user\".\"is_superuser\", \"auth_user\".\"username\", \"auth_user\".\"first_name\", \"auth_user\".\"last_name\", \"auth_user\".\"email\", \"auth_user\".\"is_staff\", \"auth_user\".\"is_active\", \"auth_user\".\"date_joined\" FROM \"auth_user\" WHERE (EXISTS(SELECT (1) AS \"a\" FROM \"auth_user\" LIMIT 1) AND \"auth_user\".\"username\" = a)\nSQL of filter(Q(x=1) & Q(Exists)):\n    SELECT \"auth_user\".\"id\", \"auth_user\".\"password\", \"auth_user\".\"last_login\", \"auth_user\".\"is_superuser\", \"auth_user\".\"username\", \"auth_user\".\"first_name\", \"auth_user\".\"last_name\", \"auth_user\".\"email\", \"auth_user\".\"is_staff\", \"auth_user\".\"is_active\", \"auth_user\".\"date_joined\" FROM \"auth_user\" WHERE (\"auth_user\".\"username\" = a AND EXISTS(SELECT (1) AS \"a\" FROM \"auth_user\" LIMIT 1))",
+      "note": "Specification of the target behavior: a Q holding an Exists child compiles to valid SQL in either child order (EXISTS(...) AND username = a, and username = a AND EXISTS(...)). So the expected result of Q() & Exists(...) is a Q whose children are the Q and the Exists, usable in filter() \u2014 the same shape Exists & Q already produces.",
+      "round": 20,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E16",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C35",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/probe_combos.py"
+      },
+      "content": "Q() & Exists(...)                          -> TypeError: <django.db.models.expressions.Exists object at 0x...>\nQ(x=1) & Exists(...)                       -> TypeError: <django.db.models.expressions.Exists object at 0x...>\nQ() | Exists(...)                          -> TypeError: <django.db.models.expressions.Exists object at 0x...>\nQ(x=1) | Exists(...)                       -> TypeError: <django.db.models.expressions.Exists object at 0x...>\nExists(...) & Q()                          -> Q: <Q: (AND: <django.db.models.expressions.Exists object at 0x...>, (AND: ))>\nExists(...) & Q(x=1)                       -> Q: <Q: (AND: <django.db.models.expressions.Exists object at 0x...>, (AND: ('username', 'a')))>\nExists(...) | Q(x=1)                       -> Q: <Q: (OR: <django.db.models.expressions.Exists object at 0x...>, (AND: ('username', 'a')))>\nQ() & Value(True)                          -> TypeError: Value(True)\nQ() & Case(When(...))                      -> TypeError: CASE WHEN <Q: (AND: ('username', 'a'))> THEN Value(True), ELSE Value(None)",
+      "note": "Real-code probe: the failure is not limited to an empty Q() \u2014 Q(x=1) & Exists(...) and Q(x=1) | Exists(...) fail identically, and so do Q() & Value(True) and Q() & Case(...) (other conditional expressions). The Exists-on-the-left direction keeps working and returns a Q.",
+      "round": 20,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E17",
+      "kind": "tool_result",
+      "role": "specification",
+      "result_id": "C35",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/probe_combos.py"
+      },
+      "content": "Q() & F(\"username\")                        -> TypeError: F(username)\nQ() & object()                             -> TypeError: <object object at 0x...>\nQ() & ~Exists(...)                         -> TypeError: <django.db.models.expressions.Exists object at 0x...>",
+      "note": "Non-conditional operands (F, plain object) still raise TypeError from Q._combine \u2014 the contract pinned by tests/queries/test_q.py::test_combine_not_q_object that a fix must keep. Also shows ~Exists(...) (an Exists copy) fails the same way.",
+      "round": 20,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E18",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/contrib/postgres/search.py",
+      "start_line": 144,
+      "end_line": 157,
+      "content": "    # On Combinable, these are not implemented to reduce confusion with Q. In\n    # this case we are actually (ab)using them to do logical combination so\n    # it's consistent with other usage in Django.\n    def __or__(self, other):\n        return self._combine(other, self.BITOR, False)\n\n    def __ror__(self, other):\n        return self._combine(other, self.BITOR, True)\n\n    def __and__(self, other):\n        return self._combine(other, self.BITAND, False)\n\n    def __rand__(self, other):\n        return self._combine(other, self.BITAND, True)",
+      "note": "Established in-repo pattern for reflected operators: SearchQueryCombinable implements __rand__/__ror__ delegating to _combine(..., reversed=True), with the comment that on Combinable these are \"not implemented to reduce confusion with Q\" and here they are (ab)used for logical combination. Shows the codebase's convention for making & / | commutative.",
+      "round": 22
+    },
+    {
+      "id": "E19",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/models/expressions.py",
+      "start_line": 49,
+      "end_line": 51,
+      "content": "    # Bitwise operators - note that these are generated by .bitand()\n    # and .bitor(), the '&' and '|' are reserved for boolean operator\n    # usage.",
+      "note": "Combinable comment: bitwise operators are generated by .bitand()/.bitor(), while '&' and '|' are reserved for boolean operator usage \u2014 i.e. & / | on expressions are meant to be boolean combination, not bitwise.",
+      "round": 22
+    },
+    {
+      "id": "E20",
+      "kind": "code",
+      "role": "specification",
+      "file": "docs/ref/models/querysets.txt",
+      "start_line": 3672,
+      "end_line": 3679,
+      "content": ".. class:: Q\n\nA ``Q()`` object represents an SQL condition that can be used in\ndatabase-related operations. It's similar to how an\n:class:`F() <django.db.models.F>` object represents the value of a model field\nor annotation. They make it possible to define and reuse conditions, and\ncombine them using operators such as ``|`` (``OR``) and ``&`` (``AND``). See\n:ref:`complex-lookups-with-q`.",
+      "note": "Docs for Q(): \"They make it possible to define and reuse conditions, and combine them using operators such as | (OR) and & (AND).\" \u2014 the documented combination contract that Q() & Exists(...) violates.",
+      "round": 25
+    },
+    {
+      "id": "E21",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/models/query_utils.py",
+      "start_line": 33,
+      "end_line": 37,
+      "content": "    # Connection types\n    AND = 'AND'\n    OR = 'OR'\n    default = AND\n    conditional = True",
+      "note": "Q declares `conditional = True`, so Q is itself a conditional (boolean) expression; combined with Exists (also conditional via BooleanField output_field) both operands satisfy the `conditional` check that Combinable.__and__/__or__ use in the working direction.",
+      "round": 25
+    },
+    {
+      "id": "E22",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/models/expressions.py",
+      "start_line": 58,
+      "end_line": 65,
+      "content": "    def _combine(self, other, connector, reversed):\n        if not hasattr(other, 'resolve_expression'):\n            # everything must be resolvable to an expression\n            other = Value(other)\n\n        if reversed:\n            return CombinedExpression(other, connector, self)\n        return CombinedExpression(self, connector, other)",
+      "note": "Combinable._combine(other, connector, reversed) already supports a `reversed` flag that builds CombinedExpression(other, connector, self) \u2014 the machinery a reflected boolean handler would need; note this is the arithmetic/bitwise combiner, not the Q one.",
+      "round": 25
+    }
+  ]
+}

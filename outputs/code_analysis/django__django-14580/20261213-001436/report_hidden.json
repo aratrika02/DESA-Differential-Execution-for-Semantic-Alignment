@@ -1,0 +1,56 @@
+{
+  "instance_id": "django__django-14580",
+  "report": {
+    "observed": "The bug reproduces on the real code path. Running /tmp/repro/reproduce.py (real `makemigrations app` on the issue's models.py) generates a migration containing `import app.models` and `from django.db import migrations` but no models import, while the CreateModel operation is written as `bases=(app.models.MyMixin, models.Model),`; exec'ing the generated file raises `NameError: name 'models' is not defined` (E5/C17).\n\nDirect calls of the real serializer/writer confirm the mechanism:\n- `MigrationWriter.serialize(models.Model)` -> `('models.Model', set())` and `serializer_factory(models.Model).serialize()` -> `('models.Model', set())`: the string names `models` but the import set is empty (E8/C20).\n- A round trip using only the returned imports (`import __main__` + `(__main__.MyMixin, models.Model)`) raises `NameError: name 'models' is not defined` (E8/C20).\n- `CreateModel(\"MyModel\", [], bases=(MyMixin, models.Model)).deconstruct()` returns `{'name': ..., 'fields': [], 'bases': (<class MyMixin>, <class django.db.models.base.Model>)}`, whereas `bases=(models.Model,)` yields no `bases` kwarg at all (E8/C20, E3).\n- Real `MigrationWriter.as_string()` on a CreateModel with `bases=(MyMixin, models.Model)` emits `bases=(__main__.MyMixin, models.Model)` with only `from django.db import migrations`, and exec fails with NameError; with `bases=(models.Model,)` the output execs fine; an AddField with a FK gets `from django.db import migrations, models` because the field serializer supplies that import (E15/C40).\n\nCode path: `serializer_factory` dispatches any class object to `TypeSerializer` (E14). `TypeSerializer.serialize` has a special case `(models.Model, \"models.Model\", [])` that returns the literal string with an EMPTY import set (E1), while its generic branch returns `\"module.qualname\"` plus `{\"import module\"}` (E20). The literal `models` name is only valid inside serializer.py, which imports `from django.db import models` (E21). `MigrationWriter.as_string` only adds `from django.db import models` when some serializer already contributed that exact string, otherwise it adds only `from django.db import migrations` (E2, E18). `CreateModel.deconstruct` emits `bases` only when `bases != (models.Model,)` (E3), and `bases` is not in `serialization_expand_args` (E4), so the tuple is serialized element-wise through TupleSerializer -> TypeSerializer.\n\nSpecification evidence: `ModelState.from_model` flattens abstract bases and keeps non-model bases such as a plain mixin, so `MyModel(MyMixin, MyBaseModel)` legitimately yields bases containing both the mixin and `models.Model` (E9); `ModelState.__init__` defaults bases to `(models.Model,)` (E10); the autodetector passes `model_state.bases` straight into CreateModel (E11). Docs state `bases` may contain class objects and `\"appname.ModelName\"` strings and defaults to `models.Model` (E12). Related code `DeconstructableSerializer._serialize_path` maps `django.db.models.X` to `models.X` AND adds `{\"from django.db import models\"}` (E13) \u2014 the pattern the special case violates. Existing tests: `test_simple_migration` builds CreateModel with `bases=(models.Model,)` and asserts the output execs (E6), but passes only because DateTimeField defaults pull in the models import; `safe_exec`/`serialize_round_trip` encode the contract that a serialized value plus its imports must exec (E7); `test_serialize_builtin_types` asserts exact (string, imports) pairs (E19); `test_references_model_mixin` constructs `CreateModel(..., bases=(Mixin, models.Model))` with a module-level plain `class Mixin: pass` (E16, E17) but only exercises `references_model`, not serialization.\n\nNo test in the repository asserts the serialization of `models.Model` itself (search for `serialize(models.Model)` and `models.Model` in test_writer.py found only CreateModel constructions, C22/C34).",
+    "hypotheses": [
+      {
+        "statement": "The missing import is caused by TypeSerializer's models.Model special case returning the string \"models.Model\" with an empty import set, so MigrationWriter never learns that `models` must be imported.",
+        "supporting": [
+          "E1",
+          "E2",
+          "E8",
+          "E15",
+          "E20",
+          "E21",
+          "E18"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The bug only surfaces when CreateModel's `bases` is actually emitted, i.e. when bases differ from (models.Model,) \u2014 e.g. a plain mixin alongside models.Model; in ordinary migrations the models import arrives from field serialization and masks the defect.",
+        "supporting": [
+          "E3",
+          "E4",
+          "E8",
+          "E15",
+          "E13"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "A correct fix must make the serialized form of models.Model self-consistent: whatever string is emitted must be accompanied by the import that makes it resolvable (either \"models.Model\" + {\"from django.db import models\"}, or a fully-qualified form), while keeping the existing convention that values needing no import return an empty set.",
+        "supporting": [
+          "E1",
+          "E13",
+          "E19",
+          "E7",
+          "E12"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The existing test suite does not cover this case: test_simple_migration's bases=(models.Model,) is masked by field imports, and test_references_model_mixin never serializes.",
+        "supporting": [
+          "E6",
+          "E16",
+          "E19",
+          "E22"
+        ],
+        "contradicting": []
+      }
+    ],
+    "unclear": "Not verified: whether any other code path (e.g. squashing, RunPython, or a class-valued field default) can also reach the models.Model special case and produce the same missing import \u2014 only the bases path was exercised. Also not checked: whether the `type(None)` special case (also empty imports) is safe in all contexts, and whether the fix should change the emitted string (e.g. to a fully qualified path) or only add the import, which affects whether existing generated migrations and the exact-output assertions in test_writer.py would need updating. The repository's own tests and docs were not found to contain the bug, but test_simple_migration's passing status is misleading (it masks the defect).",
+    "inconclusive": false
+  },
+  "note": "agent's own conclusions; not for the spec writer"
+}

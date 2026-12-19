@@ -1,0 +1,69 @@
+{
+  "instance_id": "django__django-10973",
+  "report": {
+    "observed": "FACTS (all verified against the unpatched checkout at /testbed):\n\n1. The code path. `django/db/backends/postgresql/client.py::DatabaseClient.runshell_db` (E1, lines 37-68) builds `args = ['psql', '-U', user, '-h', host, '-p', port, dbname]` (E3, lines 20-35), then, if a password is present, creates a `NamedTemporaryFile`, writes a `host:port:dbname:user:password` line into it using `_escape_pgpass` (E2), sets the global `os.environ['PGPASSFILE']` to that file, and finally launches psql with `subprocess.check_call(args)` \u2014 with no `env` argument (E1). There is no `subprocess.run` call and no `PGPASSWORD` anywhere in the repository (C27: `search_code PGPASSWORD` -> no matches; C14: the only `subprocess.run` in the repo is in tests/postgres_tests/test_integration.py, unrelated).\n\n2. Runtime confirmation of the report. Running the real `runshell_db` with `subprocess.run`/`subprocess.check_call` mocked (E4, C9): `subprocess.run calls: []`, one `check_call` call with `(['psql','-U','someuser','-h','somehost','-p','444','dbname'],)` and empty kwargs, and `PGPASSFILE` present in `os.environ` during the call. BUG_REPRODUCED.\n\n3. Side effects on the process environment (E18, C34). With a pre-existing user `PGPASSFILE=/home/user/.pgpass`, the real `runshell_db` overwrites it with the temp file during the call, passes `kwargs: {}` (so `PGPASSWORD during call: None`), and afterwards leaves `PGPASSFILE = None` \u2014 the user's original value is deleted, not restored (lines 65-68 only `del` it). The temp file is removed.\n\n4. Locale fragility (E12, C26; E13). This environment has an ASCII locale (`ANSI_X3.4-1968`, fs encoding `ascii`), so writing a non-ASCII password into the NamedTemporaryFile raises `UnicodeEncodeError`, which lines 55-58 silently swallow (\"let the user input the password manually\"). This is the concrete \"reliability\" gap the issue cites.\n\n5. Existing test suite state (E9, E24, C20). `python tests/runtests.py dbshell` on the unpatched checkout: 5 of 6 postgres tests pass; `test_accent` FAILS with `AssertionError: ... (['psql','-U','r\\xf4le','-h','somehost','-p','444','dbname'], None) != (..., 'somehost:444:dbname:r\\xf4le:s\\xe9same')` \u2014 the argv matches but the pgpass content is None. So the non-ASCII password never reaches psql today.\n\n6. Test-helper coupling (E5, E19, C38). `tests/dbshell/test_postgresql.py::_run_it` mocks `subprocess.call` (not `check_call`) and reads the password back from `os.environ['PGPASSFILE']`. This works only because `subprocess.check_call` delegates to `subprocess.call` (E20, C36); `subprocess.run` does not go through `call`, so the helper would stop intercepting the launch if the implementation switched to `subprocess.run`.\n\n7. Error propagation (E21, C40). Real, unmocked: a psql that exits non-zero raises `subprocess.CalledProcessError` (returncode 1); a missing executable raises `OSError`/`FileNotFoundError`. `django/core/management/commands/dbshell.py` catches only `OSError` and converts it to `CommandError` (E8, E22), so `CalledProcessError` propagates to the user.\n\n8. Documented/established contract. `docs/ref/django-admin.txt` (E10) says dbshell runs the engine's client with the connection parameters from USER/PASSWORD settings, and for PostgreSQL runs `psql` from PATH. `docs/releases/1.9.txt` (E15) records that PostgreSQL dbshell connects using the password from settings instead of manual entry. `get_connection_params` (E11) supplies `database` (default 'postgres') plus `user`/`password`/`host`/`port` only when set. `setup.py` requires Python >= 3.6 (E16), so `subprocess.run` is available. Sibling backends (mysql E17, sqlite3, oracle) all use `subprocess.check_call(args)` with no env. SIGINT is set to SIG_IGN around the launch and restored in `finally` (E26), asserted by `test_sigint_handler` (E7).",
+    "hypotheses": [
+      {
+        "statement": "The reported problem is real and located exactly where the localization suggested: runshell_db delivers the password only through a temporary .pgpass file plus a global os.environ['PGPASSFILE'] mutation, and launches psql with subprocess.check_call(args) with no env, so no PGPASSWORD can be passed.",
+        "supporting": [
+          "E1",
+          "E2",
+          "E3",
+          "E4",
+          "E18",
+          "E25"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The .pgpass approach is unreliable in two concrete ways: (a) it silently drops the password when the process locale cannot encode it (UnicodeEncodeError swallowed), and (b) it clobbers and then deletes a user's pre-existing PGPASSFILE instead of restoring it. Both would be avoided by passing PGPASSWORD in a subprocess.run(env=...) call.",
+        "supporting": [
+          "E12",
+          "E13",
+          "E18",
+          "E24",
+          "E9"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "A correct fix must keep: the exact psql argv construction (E3, asserted by E6), SIGINT set to SIG_IGN during the launch and restored afterwards (E26, E7), non-zero exit raising CalledProcessError and a missing binary raising OSError so dbshell's OSError->CommandError handling still works (E21, E22, E20), and the documented promise that the password from settings reaches psql (E10, E15).",
+        "supporting": [
+          "E3",
+          "E6",
+          "E7",
+          "E20",
+          "E21",
+          "E22",
+          "E26",
+          "E10",
+          "E15"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The existing tests encode the buggy .pgpass contract and will need updating: _run_it mocks subprocess.call and reads os.environ['PGPASSFILE'], which would no longer intercept a subprocess.run-based launch, and the pgpass-content assertions (test_basic/test_column/test_escape_characters/test_accent) assert the mechanism the issue wants removed.",
+        "supporting": [
+          "E5",
+          "E6",
+          "E19",
+          "E23"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "test_accent's failure is a pre-existing defect of the current implementation in this ASCII-locale environment, not a consequence of the issue; it nonetheless documents the intended behavior that non-ASCII credentials must reach psql.",
+        "supporting": [
+          "E9",
+          "E12",
+          "E24",
+          "E23"
+        ],
+        "contradicting": []
+      }
+    ],
+    "unclear": "Not verified: (1) whether a fix should keep the .pgpass fallback for cases where PGPASSWORD is unsuitable (e.g. psql versions/behaviors, or the UnicodeEncodeError path) \u2014 the issue only says PGPASSWORD \"simplifies the code and makes it more reliable\", so whether _escape_pgpass and the temp-file branch should be deleted entirely or retained as a fallback is a design decision not settled by the evidence. (2) Whether the fix should pass `env={**os.environ, 'PGPASSWORD': passwd}` (preserving the rest of the environment) or a bare env dict \u2014 the issue does not say, and no existing code in the repo shows the convention for this module (autoreload.py uses `{**os.environ, ...}`, E/C22, but that is a different module). (3) Whether `check=True` vs. explicit returncode handling is expected; only that CalledProcessError must still be raised. (4) I could not run the postgres tests under pytest (pytest is not installed, C16) and the dbshell suite was run via tests/runtests.py instead; the test_accent failure is environment-locale dependent, so on a UTF-8 machine that test would presumably pass and the locale argument would not be observable there.",
+    "inconclusive": false
+  },
+  "note": "agent's own conclusions; not for the spec writer"
+}

@@ -1,0 +1,49 @@
+{
+  "instance_id": "django__django-12663",
+  "report": {
+    "observed": "Reproduced with real Django code on sqlite (repro adapted only to drop the invalid `run_syncdb=True` for 'auth'): the issue's queryset `A.objects.annotate(owner_user=Subquery(B...annotate(owner_user=Subquery(C.objects.values('owner'))).values('owner_user'))).filter(owner_user=SimpleLazyObject(lambda: User...))` raises TypeError in IntegerField.get_prep_value (E4, E6, E10).\n\nCall path (from the trace in E4): QuerySet.filter -> Query.add_q -> _add_q -> Query.build_filter; Query.solve_lookup_type (E8) sees 'owner_user' as an annotation and returns it as reffed_expression, so build_filter takes the `if reffed_expression:` branch (E3) and calls build_lookup(lookups, reffed_expression, value); Query.build_lookup calls `lookup_class(lhs, rhs)` (E6/C20) -> Lookup.__init__ -> Lookup.get_prep_lookup (E1), which passes the RHS to lhs.output_field.get_prep_value() because the SimpleLazyObject has no resolve_expression. Field.get_prep_value only unwraps django.utils.functional.Promise (E2); the LHS output_field here is the FK target AutoField auth.User.id (E7, E9), whose get_prep_value calls int(value) (E10) -> TypeError \"Field 'id' expected a number but got <SimpleLazyObject: ...>\".\n\nRelated facts observed by running the code (E6, E7): (a) filtering the same annotation with a *plain* User instance also fails (\"Field 'id' expected a number but got <User: u1>\"), so the wrapper is not the only factor \u2014 the annotation's AutoField output_field never normalizes a model instance to its pk; (b) filtering the same annotation with an int pk works and produces valid SQL; (c) filtering a real ForeignKey column with a SimpleLazyObject(User) works (`C.objects.filter(owner=lazy_user)`) via RelatedLookupMixin/get_normalized_value (E5, E11), because LazyObject proxies __class__ so isinstance(value, Model) is True; (d) filtering a plain int column (`owner_id`) with a SimpleLazyObject wrapping an int fails with a different error (\"'int' object is not iterable\"), and (e) a simple (non-nested) Subquery annotation filtered with a User or lazy User also fails identically.\n\nCode facts: SimpleLazyObject/LazyObject (django/utils/functional.py:245-, :356-) is not a Promise subclass; it proxies __class__, __eq__, __str__, __int__ is not defined. Existing tests only cover `lazy()` promises in Field.get_prep_value (E12); no test covers SimpleLazyObject in lookups. The referenced commit 35431298226165986ad07e91f9d3aca721ff38ec (\"Moved subquery expression resolving to Query\") made Query a BaseExpression with an output_field and is the change the issue blames for the regression; it touched query.py/expressions.py/where.py, not lookups.py.",
+    "hypotheses": [
+      {
+        "statement": "The failure is in the non-related lookup preparation path: when a filter target is an annotation/expression whose output_field is a plain (Auto)IntegerField (the FK's target field), Lookup.get_prep_lookup delegates straight to that field's get_prep_value, which has no notion of model instances (lazy or not) and calls int(), so a SimpleLazyObject-wrapped model cannot be converted to a pk.",
+        "supporting": [
+          "E1",
+          "E2",
+          "E3",
+          "E4",
+          "E7",
+          "E8",
+          "E9",
+          "E10"
+        ],
+        "contradicting": [
+          "E6"
+        ]
+      },
+      {
+        "statement": "The behavior a fix must restore is the same normalization already used for real relational lookups: a model-like RHS (including a SimpleLazyObject wrapping a model) becomes the related column value(s) via get_normalized_value (isinstance(value, Model) -> source attname / value.pk), then goes through the target field's get_prep_value.",
+        "supporting": [
+          "E5",
+          "E11",
+          "E6"
+        ],
+        "contradicting": [
+          "E6"
+        ]
+      },
+      {
+        "statement": "The wrapper is not strictly necessary to trigger the crash: a plain User instance against the same FK-typed annotation also raises. So a fix limited to unwrapping lazy objects on the RHS would not make the issue's scenario work; the normalization must consider that the LHS output_field's model (the FK target model) may accept a model instance. Conversely, any fix must not break int/str coercion of lazy() promises and plain values.",
+        "supporting": [
+          "E6",
+          "E7",
+          "E12",
+          "E2"
+        ],
+        "contradicting": [
+          "E13"
+        ]
+      }
+    ],
+    "unclear": "I could not inspect the pre-fix version of Subquery/expressions.py (git show attempts failed on Python 3.6 subprocess kwargs before the last script ran), so the precise prior mechanism that made the issue's example work before 35431298 is unverified; the report's claim that it was a regression is taken from the issue, not confirmed by diff. Also unverified: whether a fix is expected to make `filter(owner_id=SimpleLazyObject(lambda: pk))` (E7 case 2, \"'int' object is not iterable\") work, and whether the scope of the required behavior extends beyond nested subqueries to plain expression annotations (both fail identically). No docstring/documentation statement of the expected behavior for lazy values in lookups was found; only tests for lazy() promises exist (E12)."
+  },
+  "note": "agent's own conclusions; not for the spec writer"
+}

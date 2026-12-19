@@ -1,0 +1,1138 @@
+{
+ "instance_id": "django__django-13344",
+ "verdict": {
+  "misaligned": "yes",
+  "confidence": 0.78,
+  "reasoning": "The candidate does satisfy the issue's required behavioral change: the first middleware's process_response now receives a real HttpResponse under ASGI (T1 hook_response coroutine\u2192HttpResponse, T2 header written, T3 hook order inner\u2192outer, ADV1/ADV2 cache cases fixed). However, it encodes a behavioral rule that violates a relevant preexisting contract.\n\nThe rule: in async mode, BaseHandler.adapt_method_mode replaces *every* async method with a bare local closure `wrapper` (candidate base.py:118-124), and load_middleware applies that adaptation to `mw_instance.process_template_response` (base.py:77-80). The preservation invariant it breaks: entries of `_template_response_middleware` are consumed in `_get_response_async` as `middleware_method.__self__.__class__.__name__` (base.py:264) to name errors, and async `process_template_response` middleware is a supported, tested Django feature that works on the buggy version.\n\nSemantic consequence: the closure has no `__self__` (E26: `hasattr __self__: False`, `__qualname__: BaseHandler.adapt_method_mode.<locals>.wrapper`), whereas the buggy adapted entry is the bound method with `__self__` present (E27). So any request that returns a renderable response through an async `process_template_response` middleware now raises `AttributeError: 'function' object has no attribute '__self__'` at base.py:264 and returns 500 instead of 200 (I1/C21 vs C22; I7/E26 vs E27). This is not a mechanical typo: `functools.wraps` does not copy `__self__`, so the strategy of substituting a closure for the bound method inherently conflicts with the `__self__` contract. It is also unnecessary for the fix \u2014 E28 shows the reported bug is fully fixed (process_response gets HttpResponse, 200 rendered body) when template-response entries are left as bound methods while the wrapper is kept on the handler chain.\n\nDjango's own suite confirms the regression: 1001 tests pass on buggy, 2 errors on candidate, both `middleware_exceptions.tests.AsyncMiddlewareTests.test_process_template_response` and `test_process_template_response_returns_none` failing with the same AttributeError (I5/E20-E25, I6/C118-C120). The second test also loses its intended assertion (expected ValueError naming the middleware) and dies with AttributeError instead.\n\nSecondary concern (not decisive): the candidate also deletes the `RuntimeError('Response is still a coroutine.')` guard in `_get_response_async` and replaces it with awaiting, weakening a defensive invariant; no test covers it, so I do not rely on it.\n\nBecause the candidate's over-broad \"wrap every async method\" generalization contradicts the established `__self__`/async-template-response contract and produces a real semantic regression in a supported feature, this is intent misalignment rather than a mere mechanical defect.",
+  "evidence": [
+   "T1 (buggy vs candidate): hook_response coroutine\u2192HttpResponse; T2 header_assignment TypeError\u2192written; T3 response_hook_order [outer,inner]\u2192[inner,outer]; ADV1/ADV2 coroutine\u2192HttpResponse \u2014 the required change is achieved",
+   "I7/E30: candidate adapt_method_mode returns a bare closure `wrapper` for is_async and method_is_async (base.py:118-124), with no functools.wraps and no __self__",
+   "I3/E29: load_middleware applies adapt_method_mode to mw_instance.process_template_response (base.py:77-80), so the closure lands in _template_response_middleware",
+   "I7/E31: _get_response_async names template-response errors via middleware_method.__self__.__class__.__name__ (base.py:264)",
+   "I7/E26 vs E27: candidate entry is `BaseHandler.adapt_method_mode.<locals>.wrapper` with hasattr(__self__)==False and request ends 500; buggy entry is the bound method with __self__ present and request ends 200",
+   "I1/C21 vs C22: async process_template_response middleware \u2192 status 500 on candidate vs status 200 rendered body on buggy",
+   "I5/E20-E25 and I6/C118-C120: Django's own suite (1001 tests) OK on buggy, FAILED (errors=2) on candidate \u2014 middleware_exceptions.tests.AsyncMiddlewareTests.test_process_template_response and test_process_template_response_returns_none, both AttributeError: 'function' object has no attribute '__self__' at base.py:264",
+   "I7/E28: with template-response entries left unwrapped (wrapper still on the handler chain), the reported bug is fixed (process_response gets HttpResponse, 200 rendered body) and the AttributeError disappears \u2014 the wrapper on process_template_response is unnecessary and harmful"
+  ]
+ },
+ "ended_by": "verdict",
+ "turns": 10,
+ "investigations": [
+  {
+   "request": "In the candidate version, BaseHandler.adapt_method_mode wraps async methods in a local `async def wrapper(*args, **kwargs)`. In BaseHandler._get_response_async, the template_response middleware loop calls `self.check_response(response, middleware_method, name='%s.process_template_response' % (middleware_method.__self__.__class__.__name__))`. Since `middleware_method` for an async process_template_response is now the plain function `wrapper` (not a bound method), does `middleware_method.__self__` raise AttributeError? Please verify by reading the candidate source of _get_response_async and adapt_method_mode, and if possible run a small scenario: an ASGI request through a MiddlewareMixin subclass with an `async def process_template_response` and a TemplateResponse-returning view. Report exactly what happens on candidate vs buggy.",
+   "ended_by": "report",
+   "rounds": 15,
+   "report": {
+    "summary": "Yes \u2014 in the candidate, `middleware_method` for an async `process_template_response` is the plain local function `wrapper` returned by `adapt_method_mode`, which has no `__self__`, so `middleware_method.__self__.__class__.__name__` in `_get_response_async` raises AttributeError. Confirmed by source and by a runtime scenario.\n\nSOURCE (candidate, /testbed):\n- `django/core/handlers/base.py:113-124` (adapt_method_mode): for `is_async and method_is_async`, the candidate now returns a locally defined plain function:\n  `async def wrapper(*args, **kwargs): response = await method(*args, **kwargs); if asyncio.iscoroutine(response): response = await response; return response` / `return wrapper`. A plain function has no `__self__` attribute.\n- `django/core/handlers/base.py:77-80` (load_middleware): `self._template_response_middleware.append(self.adapt_method_mode(is_async, mw_instance.process_template_response))` \u2014 so the bound method is replaced by `wrapper` in async mode.\n- `django/core/handlers/base.py:255-266` (_get_response_async): `response = await middleware_method(request, response)` then\n  `self.check_response(response, middleware_method, name='%s.process_template_response' % (middleware_method.__self__.__class__.__name__,))`.\n  The `name=` expression is evaluated before `check_response` is called, so `middleware_method.__self__` is accessed unconditionally on every template-response middleware iteration \u2192 AttributeError for the wrapper.\n- The same `__self__` access exists in the sync path at `django/core/handlers/base.py:204-209` (pre-existing; in sync mode async methods are wrapped by `async_to_sync`, which also lacks `__self__`).\n\nBUGGY (/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:113-122): `adapt_method_mode` has no wrapper \u2014 for `is_async and method_is_async` it falls through to `return method`, i.e. the original bound method, which does have `__self__`. So the `__self__` access works.\n\nRUNTIME (script /tmp/sdsl_work/tpl_mw_probe2.py: settings MIDDLEWARE=['__main__.TemplateMW'], a MiddlewareMixin subclass with `async def process_template_response`, a view returning an HttpResponse subclass with a `render()` method, driven through `django.test.AsyncClient` i.e. the real ASGI/async handler path with `load_middleware(is_async=True)`):\n- candidate (/testbed): `RESULT: status=500 type=HttpResponseServerError body=b'\\n<!doctype html>...Server Err'` \u2014 the AttributeError is swallowed by `convert_exception_to_response` and turned into a 500 instead of the rendered 200 response.\n- buggy (/tmp/sdsl_work/buggy_repo): `RESULT: status=200 type=HttpResponse body=b'rendered-body'` \u2014 the template response middleware runs and the response renders normally.\n\nSo the candidate introduces a regression for async `process_template_response` middleware in async mode: the request that should return 200 with the rendered body returns a 500. (Note: the run used Python 3.6.13, so `asyncio.run` was unavailable and the script used `loop.run_until_complete`; the code exercised is the real Django handler code from each tree.)",
+    "evidence_ids": [
+     "C1",
+     "C2",
+     "C3",
+     "C4",
+     "C21",
+     "C22"
+    ]
+   },
+   "summary": "Yes \u2014 in the candidate, `middleware_method` for an async `process_template_response` is the plain local function `wrapper` returned by `adapt_method_mode`, which has no `__self__`, so `middleware_method.__self__.__class__.__name__` in `_get_response_async` raises AttributeError. Confirmed by source and by a runtime scenario.\n\nSOURCE (candidate, /testbed):\n- `django/core/handlers/base.py:113-124` (adapt_method_mode): for `is_async and method_is_async`, the candidate now returns a locally defined plain function:\n  `async def wrapper(*args, **kwargs): response = await method(*args, **kwargs); if asyncio.iscoroutine(response): response = await response; return response` / `return wrapper`. A plain function has no `__self__` attribute.\n- `django/core/handlers/base.py:77-80` (load_middleware): `self._template_response_middleware.append(self.adapt_method_mode(is_async, mw_instance.process_template_response))` \u2014 so the bound method is replaced by `wrapper` in async mode.\n- `django/core/handlers/base.py:255-266` (_get_response_async): `response = await middleware_method(request, response)` then\n  `self.check_response(response, middleware_method, name='%s.process_template_response' % (middleware_method.__self__.__class__.__name__,))`.\n  The `name=` expression is evaluated before `check_response` is called, so `middleware_method.__self__` is accessed unconditionally on every template-response middleware iteration \u2192 AttributeError for the wrapper.\n- The same `__self__` access exists in the sync path at `django/core/handlers/base.py:204-209` (pre-existing; in sync mode async methods are wrapped by `async_to_sync`, which also lacks `__self__`).\n\nBUGGY (/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:113-122): `adapt_method_mode` has no wrapper \u2014 for `is_async and method_is_async` it falls through to `return method`, i.e. the original bound method, which does have `__self__`. So the `__self__` access works.\n\nRUNTIME (script /tmp/sdsl_work/tpl_mw_probe2.py: settings MIDDLEWARE=['__main__.TemplateMW'], a MiddlewareMixin subclass with `async def process_template_response`, a view returning an HttpResponse subclass with a `render()` method, driven through `django.test.AsyncClient` i.e. the real ASGI/async handler path with `load_middleware(is_async=True)`):\n- candidate (/testbed): `RESULT: status=500 type=HttpResponseServerError body=b'\\n<!doctype html>...Server Err'` \u2014 the AttributeError is swallowed by `convert_exception_to_response` and turned into a 500 instead of the rendered 200 response.\n- buggy (/tmp/sdsl_work/buggy_repo): `RESULT: status=200 type=HttpResponse body=b'rendered-body'` \u2014 the template response middleware runs and the response renders normally.\n\nSo the candidate introduces a regression for async `process_template_response` middleware in async mode: the request that should return 200 with the rendered body returns a 500. (Note: the run used Python 3.6.13, so `asyncio.run` was unavailable and the script used `loop.run_until_complete`; the code exercised is the real Django handler code from each tree.)",
+   "unclear": null,
+   "evidence": [
+    {
+     "id": "C1",
+     "kind": "tool_result",
+     "tool": "get_source",
+     "tool_args": {
+      "file": "django/core/handlers/base.py",
+      "start": 80,
+      "end": 200
+     },
+     "content": "django/core/handlers/base.py:80|                 )\ndjango/core/handlers/base.py:81|             if hasattr(mw_instance, 'process_exception'):\ndjango/core/handlers/base.py:82|                 # The exception-handling stack is still always synchronous for\ndjango/core/handlers/base.py:83|                 # now, so adapt that way.\ndjango/core/handlers/base.py:84|                 self._exception_middleware.append(\ndjango/core/handlers/base.py:85|                     self.adapt_method_mode(False, mw_instance.process_exception),\ndjango/core/handlers/base.py:86|                 )\ndjango/core/handlers/base.py:87| \ndjango/core/handlers/base.py:88|             handler = convert_exception_to_response(mw_instance)\ndjango/core/handlers/base.py:89|             handler_is_async = middleware_is_async\ndjango/core/handlers/base.py:90| \ndjango/core/handlers/base.py:91|         # Adapt the top of the stack, if needed.\ndjango/core/handlers/base.py:92|         handler = self.adapt_method_mode(is_async, handler, handler_is_async)\ndjango/core/handlers/base.py:93|         # We only assign to this when initialization is complete as it is used\ndjango/core/handlers/base.py:94|         # as a flag for initialization being complete.\ndjango/core/handlers/base.py:95|         self._middleware_chain = handler\ndjango/core/handlers/base.py:96| \ndjango/core/handlers/base.py:97|     def adapt_method_mode(\ndjango/core/handlers/base.py:98|         self, is_async, method, method_is_async=None, debug=False, name=None,\ndjango/core/handlers/base.py:99|     ):\ndjango/core/handlers/base.py:100|         \"\"\"\ndjango/core/handlers/base.py:101|         Adapt a method to be in the correct \"mode\":\ndjango/core/handlers/base.py:102|         - If is_async is False:\ndjango/core/handlers/base.py:103|           - Synchronous methods are left alone\ndjango/core/handlers/base.py:104|           - Asynchronous methods are wrapped with async_to_sync\ndjango/core/handlers/base.py:105|         - If is_async is True:\ndjango/core/handlers/base.py:106|           - Synchronous methods are wrapped with sync_to_async()\ndjango/core/handlers/base.py:107|           - Asynchronous methods are left alone\ndjango/core/handlers/base.py:108|         \"\"\"\ndjango/core/handlers/base.py:109|         if method_is_async is None:\ndjango/core/handlers/base.py:110|             method_is_async = asyncio.iscoroutinefunction(method)\ndjango/core/handlers/base.py:111|         if debug and not name:\ndjango/core/handlers/base.py:112|             name = name or 'method %s()' % method.__qualname__\ndjango/core/handlers/base.py:113|         if is_async:\ndjango/core/handlers/base.py:114|             if not method_is_async:\ndjango/core/handlers/base.py:115|                 if debug:\ndjango/core/handlers/base.py:116|                     logger.debug('Synchronous %s adapted.', name)\ndjango/core/handlers/base.py:117|                 return sync_to_async(method, thread_sensitive=True)\ndjango/core/handlers/base.py:118|             # For async methods in async mode, wrap them to handle coroutines\ndjango/core/handlers/base.py:119|             async def wrapper(*args, **kwargs):\ndjango/core/handlers/base.py:120|                 response = await method(*args, **kwargs)\ndjango/core/handlers/base.py:121|                 if asyncio.iscoroutine(response):\ndjango/core/handlers/base.py:122|                     response = await response\ndjango/core/handlers/base.py:123|                 return response\ndjango/core/handlers/base.py:124|             return wrapper\ndjango/core/handlers/base.py:125|         elif method_is_async:\ndjango/core/handlers/base.py:126|             if debug:\ndjango/core/handlers/base.py:127|                 logger.debug('Asynchronous %s adapted.', name)\ndjango/core/handlers/base.py:128|             return async_to_sync(method)\ndjango/core/handlers/base.py:129|         return method\ndjango/core/handlers/base.py:130| \ndjango/core/handlers/base.py:131|     def get_response(self, request):\ndjango/core/handlers/base.py:132|         \"\"\"Return an HttpResponse object for the given HttpRequest.\"\"\"\ndjango/core/handlers/base.py:133|         # Setup default url resolver for this thread\ndjango/core/handlers/base.py:134|         set_urlconf(settings.ROOT_URLCONF)\ndjango/core/handlers/base.py:135|         response = self._middleware_chain(request)\ndjango/core/handlers/base.py:136|         response._resource_closers.append(request.close)\ndjango/core/handlers/base.py:137|         if response.status_code >= 400:\ndjango/core/handlers/base.py:138|             log_response(\ndjango/core/handlers/base.py:139|                 '%s: %s', response.reason_phrase, request.path,\ndjango/core/handlers/base.py:140|                 response=response,\ndjango/core/handlers/base.py:141|                 request=request,\ndjango/core/handlers/base.py:142|             )\ndjango/core/handlers/base.py:143|         return response\ndjango/core/handlers/base.py:144| \ndjango/core/handlers/base.py:145|     async def get_response_async(self, request):\ndjango/core/handlers/base.py:146|         \"\"\"\ndjango/core/handlers/base.py:147|         Asynchronous version of get_response.\ndjango/core/handlers/base.py:148| \ndjango/core/handlers/base.py:149|         Funneling everything, including WSGI, into a single async\ndjango/core/handlers/base.py:150|         get_response() is too slow. Avoid the context switch by using\ndjango/core/handlers/base.py:151|         a separate async response path.\ndjango/core/handlers/base.py:152|         \"\"\"\ndjango/core/handlers/base.py:153|         # Setup default url resolver for this thread.\ndjango/core/handlers/base.py:154|         set_urlconf(settings.ROOT_URLCONF)\ndjango/core/handlers/base.py:155|         response = await self._middleware_chain(request)\ndjango/core/handlers/base.py:156|         # Handle coroutines in the middleware chain\ndjango/core/handlers/base.py:157|         if asyncio.iscoroutine(response):\ndjango/core/handlers/base.py:158|             response = await response\ndjango/core/handlers/base.py:"
+    },
+    {
+     "id": "C2",
+     "kind": "tool_result",
+     "tool": "get_source",
+     "tool_args": {
+      "file": "django/core/handlers/base.py",
+      "start": 200,
+      "end": 300
+     },
+     "content": "django/core/handlers/base.py:200|         if hasattr(response, 'render') and callable(response.render):\ndjango/core/handlers/base.py:201|             for middleware_method in self._template_response_middleware:\ndjango/core/handlers/base.py:202|                 response = middleware_method(request, response)\ndjango/core/handlers/base.py:203|                 # Complain if the template response middleware returned None (a common error).\ndjango/core/handlers/base.py:204|                 self.check_response(\ndjango/core/handlers/base.py:205|                     response,\ndjango/core/handlers/base.py:206|                     middleware_method,\ndjango/core/handlers/base.py:207|                     name='%s.process_template_response' % (\ndjango/core/handlers/base.py:208|                         middleware_method.__self__.__class__.__name__,\ndjango/core/handlers/base.py:209|                     )\ndjango/core/handlers/base.py:210|                 )\ndjango/core/handlers/base.py:211|             try:\ndjango/core/handlers/base.py:212|                 response = response.render()\ndjango/core/handlers/base.py:213|             except Exception as e:\ndjango/core/handlers/base.py:214|                 response = self.process_exception_by_middleware(e, request)\ndjango/core/handlers/base.py:215|                 if response is None:\ndjango/core/handlers/base.py:216|                     raise\ndjango/core/handlers/base.py:217| \ndjango/core/handlers/base.py:218|         return response\ndjango/core/handlers/base.py:219| \ndjango/core/handlers/base.py:220|     async def _get_response_async(self, request):\ndjango/core/handlers/base.py:221|         \"\"\"\ndjango/core/handlers/base.py:222|         Resolve and call the view, then apply view, exception, and\ndjango/core/handlers/base.py:223|         template_response middleware. This method is everything that happens\ndjango/core/handlers/base.py:224|         inside the request/response middleware.\ndjango/core/handlers/base.py:225|         \"\"\"\ndjango/core/handlers/base.py:226|         response = None\ndjango/core/handlers/base.py:227|         callback, callback_args, callback_kwargs = self.resolve_request(request)\ndjango/core/handlers/base.py:228| \ndjango/core/handlers/base.py:229|         # Apply view middleware.\ndjango/core/handlers/base.py:230|         for middleware_method in self._view_middleware:\ndjango/core/handlers/base.py:231|             response = await middleware_method(request, callback, callback_args, callback_kwargs)\ndjango/core/handlers/base.py:232|             if response:\ndjango/core/handlers/base.py:233|                 break\ndjango/core/handlers/base.py:234| \ndjango/core/handlers/base.py:235|         if response is None:\ndjango/core/handlers/base.py:236|             wrapped_callback = self.make_view_atomic(callback)\ndjango/core/handlers/base.py:237|             # If it is a synchronous view, run it in a subthread\ndjango/core/handlers/base.py:238|             if not asyncio.iscoroutinefunction(wrapped_callback):\ndjango/core/handlers/base.py:239|                 wrapped_callback = sync_to_async(wrapped_callback, thread_sensitive=True)\ndjango/core/handlers/base.py:240|             try:\ndjango/core/handlers/base.py:241|                 response = await wrapped_callback(request, *callback_args, **callback_kwargs)\ndjango/core/handlers/base.py:242|             except Exception as e:\ndjango/core/handlers/base.py:243|                 response = await sync_to_async(\ndjango/core/handlers/base.py:244|                     self.process_exception_by_middleware,\ndjango/core/handlers/base.py:245|                     thread_sensitive=True,\ndjango/core/handlers/base.py:246|                 )(e, request)\ndjango/core/handlers/base.py:247|                 if response is None:\ndjango/core/handlers/base.py:248|                     raise\ndjango/core/handlers/base.py:249| \ndjango/core/handlers/base.py:250|         # Complain if the view returned None or an uncalled coroutine.\ndjango/core/handlers/base.py:251|         self.check_response(response, callback)\ndjango/core/handlers/base.py:252| \ndjango/core/handlers/base.py:253|         # If the response supports deferred rendering, apply template\ndjango/core/handlers/base.py:254|         # response middleware and then render the response\ndjango/core/handlers/base.py:255|         if hasattr(response, 'render') and callable(response.render):\ndjango/core/handlers/base.py:256|             for middleware_method in self._template_response_middleware:\ndjango/core/handlers/base.py:257|                 response = await middleware_method(request, response)\ndjango/core/handlers/base.py:258|                 # Complain if the template response middleware returned None or\ndjango/core/handlers/base.py:259|                 # an uncalled coroutine.\ndjango/core/handlers/base.py:260|                 self.check_response(\ndjango/core/handlers/base.py:261|                     response,\ndjango/core/handlers/base.py:262|                     middleware_method,\ndjango/core/handlers/base.py:263|                     name='%s.process_template_response' % (\ndjango/core/handlers/base.py:264|                         middleware_method.__self__.__class__.__name__,\ndjango/core/handlers/base.py:265|                     )\ndjango/core/handlers/base.py:266|                 )\ndjango/core/handlers/base.py:267|             try:\ndjango/core/handlers/base.py:268|                 if asyncio.iscoroutinefunction(response.render):\ndjango/core/handlers/base.py:269|                     response = await response.render()\ndjango/core/handlers/base.py:270|                 else:\ndjango/core/handlers/base.py:271|                     response = await sync_to_async(response.render, thread_sensitive=True)()\ndjango/core/handlers/base.py:272|             except Exception as e:\ndjango/core/handlers/base.py:273|                 response = await sync_to_async(\ndjango/core/handlers/base.py:274|                     self.process_exception_by_middleware,\ndjango/core/handlers/base.py:275|              "
+    },
+    {
+     "id": "C3",
+     "kind": "tool_result",
+     "tool": "get_source",
+     "tool_args": {
+      "file": "django/core/handlers/base.py",
+      "start": 1,
+      "end": 96
+     },
+     "content": "django/core/handlers/base.py:1| import asyncio\ndjango/core/handlers/base.py:2| import logging\ndjango/core/handlers/base.py:3| import types\ndjango/core/handlers/base.py:4| \ndjango/core/handlers/base.py:5| from asgiref.sync import async_to_sync, sync_to_async\ndjango/core/handlers/base.py:6| \ndjango/core/handlers/base.py:7| from django.conf import settings\ndjango/core/handlers/base.py:8| from django.core.exceptions import ImproperlyConfigured, MiddlewareNotUsed\ndjango/core/handlers/base.py:9| from django.core.signals import request_finished\ndjango/core/handlers/base.py:10| from django.db import connections, transaction\ndjango/core/handlers/base.py:11| from django.urls import get_resolver, set_urlconf\ndjango/core/handlers/base.py:12| from django.utils.log import log_response\ndjango/core/handlers/base.py:13| from django.utils.module_loading import import_string\ndjango/core/handlers/base.py:14| \ndjango/core/handlers/base.py:15| from .exception import convert_exception_to_response\ndjango/core/handlers/base.py:16| \ndjango/core/handlers/base.py:17| logger = logging.getLogger('django.request')\ndjango/core/handlers/base.py:18| \ndjango/core/handlers/base.py:19| \ndjango/core/handlers/base.py:20| class BaseHandler:\ndjango/core/handlers/base.py:21|     _view_middleware = None\ndjango/core/handlers/base.py:22|     _template_response_middleware = None\ndjango/core/handlers/base.py:23|     _exception_middleware = None\ndjango/core/handlers/base.py:24|     _middleware_chain = None\ndjango/core/handlers/base.py:25| \ndjango/core/handlers/base.py:26|     def load_middleware(self, is_async=False):\ndjango/core/handlers/base.py:27|         \"\"\"\ndjango/core/handlers/base.py:28|         Populate middleware lists from settings.MIDDLEWARE.\ndjango/core/handlers/base.py:29| \ndjango/core/handlers/base.py:30|         Must be called after the environment is fixed (see __call__ in subclasses).\ndjango/core/handlers/base.py:31|         \"\"\"\ndjango/core/handlers/base.py:32|         self._view_middleware = []\ndjango/core/handlers/base.py:33|         self._template_response_middleware = []\ndjango/core/handlers/base.py:34|         self._exception_middleware = []\ndjango/core/handlers/base.py:35| \ndjango/core/handlers/base.py:36|         get_response = self._get_response_async if is_async else self._get_response\ndjango/core/handlers/base.py:37|         handler = convert_exception_to_response(get_response)\ndjango/core/handlers/base.py:38|         handler_is_async = is_async\ndjango/core/handlers/base.py:39|         for middleware_path in reversed(settings.MIDDLEWARE):\ndjango/core/handlers/base.py:40|             middleware = import_string(middleware_path)\ndjango/core/handlers/base.py:41|             middleware_can_sync = getattr(middleware, 'sync_capable', True)\ndjango/core/handlers/base.py:42|             middleware_can_async = getattr(middleware, 'async_capable', False)\ndjango/core/handlers/base.py:43|             if not middleware_can_sync and not middleware_can_async:\ndjango/core/handlers/base.py:44|                 raise RuntimeError(\ndjango/core/handlers/base.py:45|                     'Middleware %s must have at least one of '\ndjango/core/handlers/base.py:46|                     'sync_capable/async_capable set to True.' % middleware_path\ndjango/core/handlers/base.py:47|                 )\ndjango/core/handlers/base.py:48|             elif not handler_is_async and middleware_can_sync:\ndjango/core/handlers/base.py:49|                 middleware_is_async = False\ndjango/core/handlers/base.py:50|             else:\ndjango/core/handlers/base.py:51|                 middleware_is_async = middleware_can_async\ndjango/core/handlers/base.py:52|             try:\ndjango/core/handlers/base.py:53|                 # Adapt handler, if needed.\ndjango/core/handlers/base.py:54|                 handler = self.adapt_method_mode(\ndjango/core/handlers/base.py:55|                     middleware_is_async, handler, handler_is_async,\ndjango/core/handlers/base.py:56|                     debug=settings.DEBUG, name='middleware %s' % middleware_path,\ndjango/core/handlers/base.py:57|                 )\ndjango/core/handlers/base.py:58|                 mw_instance = middleware(handler)\ndjango/core/handlers/base.py:59|             except MiddlewareNotUsed as exc:\ndjango/core/handlers/base.py:60|                 if settings.DEBUG:\ndjango/core/handlers/base.py:61|                     if str(exc):\ndjango/core/handlers/base.py:62|                         logger.debug('MiddlewareNotUsed(%r): %s', middleware_path, exc)\ndjango/core/handlers/base.py:63|                     else:\ndjango/core/handlers/base.py:64|                         logger.debug('MiddlewareNotUsed: %r', middleware_path)\ndjango/core/handlers/base.py:65|                 continue\ndjango/core/handlers/base.py:66| \ndjango/core/handlers/base.py:67|             if mw_instance is None:\ndjango/core/handlers/base.py:68|                 raise ImproperlyConfigured(\ndjango/core/handlers/base.py:69|                     'Middleware factory %s returned None.' % middleware_path\ndjango/core/handlers/base.py:70|                 )\ndjango/core/handlers/base.py:71| \ndjango/core/handlers/base.py:72|             if hasattr(mw_instance, 'process_view'):\ndjango/core/handlers/base.py:73|                 self._view_middleware.insert(\ndjango/core/handlers/base.py:74|                     0,\ndjango/core/handlers/base.py:75|                     self.adapt_method_mode(is_async, mw_instance.process_view),\ndjango/core/handlers/base.py:76|                 )\ndjango/core/handlers/base.py:77|             if hasattr(mw_instance, 'process_template_response'):\ndjango/core/handlers/base.py:78|                 self._template_response_middleware.append(\ndjango/core/handlers/base.py:79|                     self.adapt_method_mode(is_async, mw_instance.process_template_response),\ndjango/core/handlers/base.py:80|                 )\ndjango/core/handlers/base.py:81|             if hasattr(mw_instance, 'process_exception'):\ndjango/core/handlers/base.py:82|      "
+    },
+    {
+     "id": "C4",
+     "kind": "tool_result",
+     "tool": "get_source",
+     "tool_args": {
+      "file": "/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py",
+      "start": 60,
+      "end": 130
+     },
+     "content": "/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:60|                 if settings.DEBUG:\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:61|                     if str(exc):\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:62|                         logger.debug('MiddlewareNotUsed(%r): %s', middleware_path, exc)\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:63|                     else:\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:64|                         logger.debug('MiddlewareNotUsed: %r', middleware_path)\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:65|                 continue\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:66| \n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:67|             if mw_instance is None:\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:68|                 raise ImproperlyConfigured(\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:69|                     'Middleware factory %s returned None.' % middleware_path\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:70|                 )\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:71| \n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:72|             if hasattr(mw_instance, 'process_view'):\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:73|                 self._view_middleware.insert(\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:74|                     0,\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:75|                     self.adapt_method_mode(is_async, mw_instance.process_view),\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:76|                 )\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:77|             if hasattr(mw_instance, 'process_template_response'):\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:78|                 self._template_response_middleware.append(\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:79|                     self.adapt_method_mode(is_async, mw_instance.process_template_response),\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:80|                 )\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:81|             if hasattr(mw_instance, 'process_exception'):\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:82|                 # The exception-handling stack is still always synchronous for\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:83|                 # now, so adapt that way.\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:84|                 self._exception_middleware.append(\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:85|                     self.adapt_method_mode(False, mw_instance.process_exception),\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:86|                 )\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:87| \n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:88|             handler = convert_exception_to_response(mw_instance)\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:89|             handler_is_async = middleware_is_async\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:90| \n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:91|         # Adapt the top of the stack, if needed.\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:92|         handler = self.adapt_method_mode(is_async, handler, handler_is_async)\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:93|         # We only assign to this when initialization is complete as it is used\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:94|         # as a flag for initialization being complete.\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:95|         self._middleware_chain = handler\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:96| \n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:97|     def adapt_method_mode(\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:98|         self, is_async, method, method_is_async=None, debug=False, name=None,\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:99|     ):\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:100|         \"\"\"\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:101|         Adapt a method to be in the correct \"mode\":\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:102|         - If is_async is False:\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:103|           - Synchronous methods are left alone\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:104|           - Asynchronous methods are wrapped with async_to_sync\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:105|         - If is_async is True:\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:106|           - Synchronous methods are wrapped with sync_to_async()\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:107|           - Asynchronous methods are left alone\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:108|         \"\"\"\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:109|         if method_is_async is None:\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:110|             method_is_async = asyncio.iscoroutinefunction(method)\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:111|         if debug and not name:\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:112|             name = name or 'method %s()' % method.__qualname__\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:113|         if is_async:\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:114|             if not method_is_async:\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:115|                 if debug:\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:116|                     logger.debug('Synchronous %s adapted.', name)\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:117|                 return sync_to_async(method, thread_sensitive=True)\n/t"
+    },
+    {
+     "id": "C21",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/testbed",
+       "async"
+      ],
+      "script": "/tmp/sdsl_work/tpl_mw_probe2.py"
+     },
+     "content": "$ python /tmp/sdsl_work/tpl_mw_probe2.py /testbed async\nexit code: 0\n--- stdout ---\nRESULT: status=500 type=HttpResponseServerError body=b'\\n<!doctype html>\\n<html lang=\"en\">\\n<head>\\n  <title>Server Err'\nclient.exc_info = None\n\n--- stderr ---\n"
+    },
+    {
+     "id": "C22",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/tmp/sdsl_work/buggy_repo",
+       "async"
+      ],
+      "script": "/tmp/sdsl_work/tpl_mw_probe2.py"
+     },
+     "content": "$ python /tmp/sdsl_work/tpl_mw_probe2.py /tmp/sdsl_work/buggy_repo async\nexit code: 0\n--- stdout ---\nRESULT: status=200 type=HttpResponse body=b'rendered-body'\nclient.exc_info = None\n\n--- stderr ---\n"
+    }
+   ],
+   "new_evidence_ids": [],
+   "errors": [],
+   "seconds": 117.0
+  },
+  {
+   "request": "In the candidate version, BaseHandler.adapt_method_mode returns `wrapper` (an async function) whenever is_async=True and method_is_async=True. In BaseHandler.load_middleware, `handler_is_async` is set to `middleware_is_async`, which is `middleware_can_async` (the class attribute `async_capable`), NOT whether the callable actually returns an awaitable. So consider a custom middleware class with `async_capable = True`, `sync_capable = True`, a synchronous `__call__(self, request)` that returns an HttpResponse directly (not a coroutine), placed in MIDDLEWARE under an ASGI request. On the candidate, the next outer middleware's get_response would be `wrapper` around that sync callable, and `await method(...)` would try to await an HttpResponse. Please verify by reading the candidate code and, if possible, run this scenario on both buggy and candidate and report the exact exception/behavior.",
+   "ended_by": "report",
+   "rounds": 14,
+   "report": {
+    "summary": "Confirmed by source and by runs: the candidate's `wrapper` is selected from the class-level `async_capable` flag, not from whether the callable returns an awaitable, and it does `await method(...)` unconditionally. For a middleware with `async_capable = True` and a synchronous `__call__` returning an HttpResponse, the candidate raises `TypeError: object HttpResponse can't be used in 'await' expression` inside `wrapper` (base.py:120). However, the same scenario also fails on the buggy version with the identical TypeError \u2014 just at a different place (the top-level `await self._middleware_chain(request)` in `get_response_async`, or the outer async middleware's own `await self.get_response(request)`), so this particular failure is pre-existing, not introduced by the patch. The observable difference is where/how it surfaces: candidate \u2192 the TypeError is caught by the outer middleware's `convert_exception_to_response` and turned into a 500 (outer `process_response` never runs); buggy \u2192 the outer `process_response` runs with a real HttpResponse and the TypeError escapes to the caller. In the variant where the sync `__call__` returns the inner coroutine (`return self.get_response(request)`), the candidate fixes the reported symptom: outer `process_response` receives `HttpResponse` (200) vs `coroutine` on buggy.\n\nSOURCE:\n- Candidate `django/core/handlers/base.py:113-124`: `if is_async: if not method_is_async: return sync_to_async(...)` then `async def wrapper(*args, **kwargs): response = await method(*args, **kwargs); if asyncio.iscoroutine(response): response = await response; return response` / `return wrapper`. The `await method(...)` is unconditional; the coroutine check happens only on the *result*, so a non-awaitable return value raises TypeError.\n- Candidate `django/core/handlers/base.py:39-57` (load_middleware): `middleware_is_async = middleware_can_async` (class attribute `async_capable`), and `handler = self.adapt_method_mode(middleware_is_async, handler, handler_is_async, ...)` \u2014 `handler_is_async` is passed as the explicit `method_is_async`, so the wrapper is chosen from the class flag, exactly as the reviewer describes. The wrapper wraps the *inner* handler that is handed to the middleware as `get_response`.\n- Buggy `/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:113-122`: no wrapper; for `is_async and method_is_async` it falls through to `return method` (line 122), so the sync callable is returned unchanged and the caller awaits its return value directly.\n\nRUNS (real ASGI async path via `django.test.AsyncClient` \u2192 `AsyncClientHandler.load_middleware(is_async=True)` \u2192 `get_response_async`; Python 3.6.13, so `loop.run_until_complete` instead of `asyncio.run`):\n1. MIDDLEWARE = [OuterMW (MiddlewareMixin, sync process_response), SyncMW (`sync_capable=True, async_capable=True`, sync `__call__` returning `HttpResponse('from-sync-middleware')` directly)]:\n   - candidate: `RESULT: status=500 type=HttpResponseServerError`; traceback `File \"/testbed/django/core/handlers/base.py\", line 120, in wrapper / response = await method(*args, **kwargs) / TypeError: object HttpResponse can't be used in 'await' expression`; no `OuterMW.process_response got:` line printed.\n   - buggy: `OuterMW.process_response got: HttpResponse` printed, then `RESULT: EXCEPTION TypeError: object HttpResponse can't be used in 'await' expression` at `/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py\", line 148, in get_response_async / response = await self._middleware_chain(request)` (exit code 1).\n2. Same middleware but `__call__` returns `self.get_response(request)` (the inner coroutine):\n   - candidate: `OuterMW.process_response got: HttpResponse` / `RESULT: status=200 ... body=b'from-view'`.\n   - buggy: `OuterMW.process_response got: coroutine` / `RESULT: status=200 ... body=b'from-view'` (the reported bug).\n3. MIDDLEWARE = [AsyncOuter (`async def __call__`), SyncMW (async_capable=True, sync `__call__` returning HttpResponse directly)]:\n   - candidate: TypeError at `/testbed/django/core/handlers/base.py\", line 120, in wrapper`.\n   - buggy: identical TypeError at the outer async middleware's own `await self.get_response(request)` (`/tmp/sdsl_work/sync_mw_clean.py\", line 46, in __call__`), with no wrapper in the traceback.\n\nSo: the reviewer's hypothesis about `await method(...)` on a sync callable is correct and reproducible on the candidate, but the same misconfiguration fails on the buggy version too; the candidate does not create this failure, it relocates it (and, in the coroutine-returning variant, removes the reported coroutine leak).",
+    "evidence_ids": [
+     "E1",
+     "E2",
+     "E4",
+     "E3",
+     "E5",
+     "E6",
+     "E7",
+     "E8",
+     "E9"
+    ]
+   },
+   "summary": "Confirmed by source and by runs: the candidate's `wrapper` is selected from the class-level `async_capable` flag, not from whether the callable returns an awaitable, and it does `await method(...)` unconditionally. For a middleware with `async_capable = True` and a synchronous `__call__` returning an HttpResponse, the candidate raises `TypeError: object HttpResponse can't be used in 'await' expression` inside `wrapper` (base.py:120). However, the same scenario also fails on the buggy version with the identical TypeError \u2014 just at a different place (the top-level `await self._middleware_chain(request)` in `get_response_async`, or the outer async middleware's own `await self.get_response(request)`), so this particular failure is pre-existing, not introduced by the patch. The observable difference is where/how it surfaces: candidate \u2192 the TypeError is caught by the outer middleware's `convert_exception_to_response` and turned into a 500 (outer `process_response` never runs); buggy \u2192 the outer `process_response` runs with a real HttpResponse and the TypeError escapes to the caller. In the variant where the sync `__call__` returns the inner coroutine (`return self.get_response(request)`), the candidate fixes the reported symptom: outer `process_response` receives `HttpResponse` (200) vs `coroutine` on buggy.\n\nSOURCE:\n- Candidate `django/core/handlers/base.py:113-124`: `if is_async: if not method_is_async: return sync_to_async(...)` then `async def wrapper(*args, **kwargs): response = await method(*args, **kwargs); if asyncio.iscoroutine(response): response = await response; return response` / `return wrapper`. The `await method(...)` is unconditional; the coroutine check happens only on the *result*, so a non-awaitable return value raises TypeError.\n- Candidate `django/core/handlers/base.py:39-57` (load_middleware): `middleware_is_async = middleware_can_async` (class attribute `async_capable`), and `handler = self.adapt_method_mode(middleware_is_async, handler, handler_is_async, ...)` \u2014 `handler_is_async` is passed as the explicit `method_is_async`, so the wrapper is chosen from the class flag, exactly as the reviewer describes. The wrapper wraps the *inner* handler that is handed to the middleware as `get_response`.\n- Buggy `/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:113-122`: no wrapper; for `is_async and method_is_async` it falls through to `return method` (line 122), so the sync callable is returned unchanged and the caller awaits its return value directly.\n\nRUNS (real ASGI async path via `django.test.AsyncClient` \u2192 `AsyncClientHandler.load_middleware(is_async=True)` \u2192 `get_response_async`; Python 3.6.13, so `loop.run_until_complete` instead of `asyncio.run`):\n1. MIDDLEWARE = [OuterMW (MiddlewareMixin, sync process_response), SyncMW (`sync_capable=True, async_capable=True`, sync `__call__` returning `HttpResponse('from-sync-middleware')` directly)]:\n   - candidate: `RESULT: status=500 type=HttpResponseServerError`; traceback `File \"/testbed/django/core/handlers/base.py\", line 120, in wrapper / response = await method(*args, **kwargs) / TypeError: object HttpResponse can't be used in 'await' expression`; no `OuterMW.process_response got:` line printed.\n   - buggy: `OuterMW.process_response got: HttpResponse` printed, then `RESULT: EXCEPTION TypeError: object HttpResponse can't be used in 'await' expression` at `/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py\", line 148, in get_response_async / response = await self._middleware_chain(request)` (exit code 1).\n2. Same middleware but `__call__` returns `self.get_response(request)` (the inner coroutine):\n   - candidate: `OuterMW.process_response got: HttpResponse` / `RESULT: status=200 ... body=b'from-view'`.\n   - buggy: `OuterMW.process_response got: coroutine` / `RESULT: status=200 ... body=b'from-view'` (the reported bug).\n3. MIDDLEWARE = [AsyncOuter (`async def __call__`), SyncMW (async_capable=True, sync `__call__` returning HttpResponse directly)]:\n   - candidate: TypeError at `/testbed/django/core/handlers/base.py\", line 120, in wrapper`.\n   - buggy: identical TypeError at the outer async middleware's own `await self.get_response(request)` (`/tmp/sdsl_work/sync_mw_clean.py\", line 46, in __call__`), with no wrapper in the traceback.\n\nSo: the reviewer's hypothesis about `await method(...)` on a sync callable is correct and reproducible on the candidate, but the same misconfiguration fails on the buggy version too; the candidate does not create this failure, it relocates it (and, in the coroutine-returning variant, removes the reported coroutine leak).",
+   "unclear": null,
+   "evidence": [
+    {
+     "id": "E1",
+     "kind": "code",
+     "role": "diagnostic",
+     "file": "django/core/handlers/base.py",
+     "start_line": 109,
+     "end_line": 129,
+     "content": "        if method_is_async is None:\n            method_is_async = asyncio.iscoroutinefunction(method)\n        if debug and not name:\n            name = name or 'method %s()' % method.__qualname__\n        if is_async:\n            if not method_is_async:\n                if debug:\n                    logger.debug('Synchronous %s adapted.', name)\n                return sync_to_async(method, thread_sensitive=True)\n            # For async methods in async mode, wrap them to handle coroutines\n            async def wrapper(*args, **kwargs):\n                response = await method(*args, **kwargs)\n                if asyncio.iscoroutine(response):\n                    response = await response\n                return response\n            return wrapper\n        elif method_is_async:\n            if debug:\n                logger.debug('Asynchronous %s adapted.', name)\n            return async_to_sync(method)\n        return method",
+     "note": "Candidate adapt_method_mode: when is_async and method_is_async it returns the local plain function `wrapper`, which does `response = await method(*args, **kwargs)` unconditionally \u2014 no check whether the callable actually returns an awaitable.",
+     "round": 14
+    },
+    {
+     "id": "E2",
+     "kind": "code",
+     "role": "diagnostic",
+     "file": "django/core/handlers/base.py",
+     "start_line": 39,
+     "end_line": 57,
+     "content": "        for middleware_path in reversed(settings.MIDDLEWARE):\n            middleware = import_string(middleware_path)\n            middleware_can_sync = getattr(middleware, 'sync_capable', True)\n            middleware_can_async = getattr(middleware, 'async_capable', False)\n            if not middleware_can_sync and not middleware_can_async:\n                raise RuntimeError(\n                    'Middleware %s must have at least one of '\n                    'sync_capable/async_capable set to True.' % middleware_path\n                )\n            elif not handler_is_async and middleware_can_sync:\n                middleware_is_async = False\n            else:\n                middleware_is_async = middleware_can_async\n            try:\n                # Adapt handler, if needed.\n                handler = self.adapt_method_mode(\n                    middleware_is_async, handler, handler_is_async,\n                    debug=settings.DEBUG, name='middleware %s' % middleware_path,\n                )",
+     "note": "load_middleware: middleware_is_async comes from the class attributes sync_capable/async_capable, and `handler = self.adapt_method_mode(middleware_is_async, handler, handler_is_async, ...)` passes handler_is_async as the explicit method_is_async argument \u2014 so the wrapper is chosen from the class flag, not from whether the callable returns an awaitable.",
+     "round": 14
+    },
+    {
+     "id": "E3",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C35",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/testbed",
+       "direct"
+      ],
+      "script": "/tmp/sdsl_work/sync_mw_scen.py"
+     },
+     "content": "$ python /tmp/sdsl_work/sync_mw_scen.py /testbed direct\nexit code: 0\n--- stdout ---\n--- got_request_exception traceback ---\nRESULT: status=500 type=HttpResponseServerError body=b'\\n<!doctype html>\\n<html lang=\"en\">\\n<head>\\n  <title>Server Err'\n--- stderr ---\nTraceback (most recent call last):\n  File \"/opt/miniconda3/envs/testbed/lib/python3.6/site-packages/asgiref/sync.py\", line 482, in thread_handler\n    raise exc_info[1]\n  File \"/testbed/django/core/handlers/exception.py\", line 38, in inner\n    response = await get_response(request)\n  File \"/testbed/django/utils/deprecation.py\", line 133, in __acall__\n    response = response or await self.get_response(request)\n  File \"/testbed/django/core/handlers/base.py\", line 120, in wrapper\n    response = await method(*args, **kwargs)\nTypeError: object HttpResponse can't be used in 'await' expression",
+     "note": "Candidate (/testbed), real ASGI async handler path via django.test.AsyncClient: MIDDLEWARE = [OuterMW (MiddlewareMixin), SyncMW (sync_capable=True, async_capable=True, synchronous __call__ returning HttpResponse directly)]. The candidate's wrapper at base.py:120 awaits the HttpResponse -> TypeError, converted to a 500 response.",
+     "round": 14,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E4",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C4",
+     "tool": "get_source",
+     "tool_args": {
+      "file": "/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py",
+      "start": 60,
+      "end": 130
+     },
+     "content": "/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:113|         if is_async:\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:114|             if not method_is_async:\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:115|                 if debug:\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:116|                     logger.debug('Synchronous %s adapted.', name)\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:117|                 return sync_to_async(method, thread_sensitive=True)\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:118|         elif method_is_async:\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:119|             if debug:\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:120|                 logger.debug('Asynchronous %s adapted.', name)\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:121|             return async_to_sync(method)\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:122|         return method",
+     "note": "Buggy adapt_method_mode: for is_async and method_is_async it falls through to `return method` (line 122) \u2014 no wrapper is introduced, so a sync callable flagged async_capable is returned unchanged.",
+     "round": 14
+    },
+    {
+     "id": "E5",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C36",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/tmp/sdsl_work/buggy_repo",
+       "direct"
+      ],
+      "script": "/tmp/sdsl_work/sync_mw_scen.py"
+     },
+     "content": "$ python /tmp/sdsl_work/sync_mw_scen.py /tmp/sdsl_work/buggy_repo direct\nexit code: 1\n--- stdout ---\nOuterMW.process_response got: HttpResponse\n--- stderr ---\nTraceback (most recent call last):\n  File \"/tmp/sdsl_work/sync_mw_scen.py\", line 73, in <module>\n    loop.run_until_complete(main())\n  File \"/opt/miniconda3/envs/testbed/lib/python3.6/asyncio/base_events.py\", line 488, in run_until_complete\n    return future.result()\n  File \"/tmp/sdsl_work/sync_mw_scen.py\", line 69, in main\n    r = await client.get('/')\n  File \"/tmp/sdsl_work/buggy_repo/django/test/client.py\", line 897, in request\n    response = await self.handler(scope)\n  File \"/tmp/sdsl_work/buggy_repo/django/test/client.py\", line 192, in __call__\n    response = await self.get_response_async(request)\n  File \"/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py\", line 148, in get_response_async\n    response = await self._middleware_chain(request)\nTypeError: object HttpResponse can't be used in 'await' expression",
+     "note": "Buggy version, same scenario: the sync middleware's HttpResponse reaches the outer MiddlewareMixin's process_response as a real HttpResponse (printed), then the top-level `await self._middleware_chain(request)` in get_response_async raises the same TypeError \u2014 i.e. the failure exists in the buggy version too, just at a different place (top of chain instead of inside the new wrapper).",
+     "round": 14,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E6",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C38",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/testbed",
+       "call"
+      ],
+      "script": "/tmp/sdsl_work/sync_mw_scen.py"
+     },
+     "content": "$ python /tmp/sdsl_work/sync_mw_scen.py /testbed call\nexit code: 0\n--- stdout ---\nOuterMW.process_response got: HttpResponse\nRESULT: status=200 type=HttpResponse body=b'from-view'",
+     "note": "Candidate, variant where the sync __call__ returns self.get_response(request) (the inner coroutine): the candidate's wrapper awaits it, so the outer MiddlewareMixin's process_response now receives a real HttpResponse and the request returns 200 \u2014 this is the issue's symptom being fixed.",
+     "round": 14,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E7",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C39",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/tmp/sdsl_work/buggy_repo",
+       "call"
+      ],
+      "script": "/tmp/sdsl_work/sync_mw_scen.py"
+     },
+     "content": "$ python /tmp/sdsl_work/sync_mw_scen.py /tmp/sdsl_work/buggy_repo call\nexit code: 0\n--- stdout ---\nOuterMW.process_response got: coroutine\nRESULT: status=200 type=HttpResponse body=b'from-view'",
+     "note": "Buggy version, same variant: the outer MiddlewareMixin's process_response receives a coroutine (the reported bug), though the request still ends 200.",
+     "round": 14,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E8",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C44",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/testbed"
+      ],
+      "script": "/tmp/sdsl_work/sync_mw_clean.py"
+     },
+     "content": "$ python /tmp/sdsl_work/sync_mw_clean.py /testbed\nexit code: 1\n--- stdout ---\n\n--- stderr ---\nTraceback (most recent call last):\n  File \"/tmp/sdsl_work/sync_mw_clean.py\", line 75, in <module>\n    loop.run_until_complete(main())\n  File \"/opt/miniconda3/envs/testbed/lib/python3.6/asyncio/base_events.py\", line 488, in run_until_complete\n    return future.result()\n  File \"/tmp/sdsl_work/sync_mw_clean.py\", line 71, in main\n    r = await client.get('/')\n  File \"/testbed/django/test/client.py\", line 897, in request\n    response = await self.handler(scope)\n  File \"/testbed/django/test/client.py\", line 192, in __call__\n    response = await self.get_response_async(request)\n  File \"/testbed/django/core/handlers/base.py\", line 155, in get_response_async\n    response = await self._middleware_chain(request)\n  File \"/testbed/django/core/handlers/base.py\", line 120, in wrapper\n    response = await method(*args, **kwargs)\n  File \"/tmp/sdsl_work/sync_mw_clean.py\", line 46, in __call__\n    response = await self.get_response(request)\n  File \"/testbed/django/core/handlers/base.py\", line 120, in wrapper\n    response = await method(*args, **kwargs)\nTypeError: object HttpResponse can't be used in 'await' expression",
+     "note": "Candidate, MIDDLEWARE = [AsyncOuter (async __call__), SyncMW (async_capable=True, sync __call__ returning HttpResponse directly)]: the traceback shows the candidate's wrapper (base.py:120) awaiting the sync middleware's HttpResponse.",
+     "round": 14,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E9",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C45",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/tmp/sdsl_work/buggy_repo"
+      ],
+      "script": "/tmp/sdsl_work/sync_mw_clean.py"
+     },
+     "content": "$ python /tmp/sdsl_work/sync_mw_clean.py /tmp/sdsl_work/buggy_repo\nexit code: 1\n--- stdout ---\n\n--- stderr ---\nTraceback (most recent call last):\n  File \"/tmp/sdsl_work/sync_mw_clean.py\", line 75, in <module>\n    loop.run_until_complete(main())\n  File \"/opt/miniconda3/envs/testbed/lib/python3.6/asyncio/base_events.py\", line 488, in run_until_complete\n    return future.result()\n  File \"/tmp/sdsl_work/sync_mw_clean.py\", line 71, in main\n    r = await client.get('/')\n  File \"/tmp/sdsl_work/buggy_repo/django/test/client.py\", line 897, in request\n    response = await self.handler(scope)\n  File \"/tmp/sdsl_work/buggy_repo/django/test/client.py\", line 192, in __call__\n    response = await self.get_response_async(request)\n  File \"/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py\", line 148, in get_response_async\n    response = await self._middleware_chain(request)\n  File \"/tmp/sdsl_work/sync_mw_clean.py\", line 46, in __call__\n    response = await self.get_response(request)\nTypeError: object HttpResponse can't be used in 'await' expression",
+     "note": "Buggy version, same configuration: identical TypeError, raised at the async outer middleware's own `await self.get_response(request)` (no wrapper in the buggy code). So this particular failure is not introduced by the candidate; the candidate only moves where the await happens.",
+     "round": 14,
+     "exercises": "real_code"
+    }
+   ],
+   "new_evidence_ids": [
+    "E1",
+    "E2",
+    "E3",
+    "E4",
+    "E5",
+    "E6",
+    "E7",
+    "E8",
+    "E9"
+   ],
+   "errors": [],
+   "seconds": 181.7
+  },
+  {
+   "request": "Two checks on the BUGGY version (repo at /tmp/sdsl_work/buggy_repo) and the candidate (/testbed):\n\n(1) In the buggy version, `BaseHandler._get_response_async` computes `name='%s.process_template_response' % (middleware_method.__self__.__class__.__name__,)` for each entry of `self._template_response_middleware`. In async mode, `adapt_method_mode(is_async=True, method=<sync process_template_response>)` returns `sync_to_async(method, thread_sensitive=True)`. Does that object have `__self__`? Run a scenario on the BUGGY version: MIDDLEWARE with a MiddlewareMixin subclass that has a *synchronous* `process_template_response`, plus a view returning a response with a `render()` method, driven through django.test.AsyncClient (async/ASGI path). Report the status code and whether an AttributeError occurs. This tells me whether the `__self__` fragility is pre-existing for sync process_template_response under ASGI.\n\n(2) On the candidate, list every place in django/ that consumes the return value of `adapt_method_mode` and relies on attributes of the returned callable (e.g. `__self__`, `__name__`, `__qualname__`, `_is_coroutine`, identity comparisons). Report file:line and what attribute is used.",
+   "ended_by": "report",
+   "rounds": 15,
+   "report": {
+    "summary": "(1) BUGGY version, sync `process_template_response` under ASGI: NO AttributeError \u2014 status 200, rendered body. Reason: `adapt_method_mode(is_async=True, method=<sync bound method>)` returns `sync_to_async(method, thread_sensitive=True)`, i.e. an `asgiref.sync.SyncToAsync` instance, and asgiref 3.4.1's `SyncToAsync.__init__` does `functools.update_wrapper(self, func)` and then `try: self.__self__ = func.__self__ except AttributeError: pass`. So the adapted object DOES carry `__self__` (pointing at the middleware instance), and `middleware_method.__self__.__class__.__name__` works. The `__self__` fragility is therefore NOT pre-existing for sync `process_template_response`; it only appears in the candidate, where the async branch returns a plain local function `wrapper` that has no `__self__` (earlier run: candidate 500 vs buggy 200 for an async `process_template_response`).\n\n(2) Consumers of `adapt_method_mode`'s return value in django/ that rely on attributes of the returned callable:\n- `django/core/handlers/base.py:208` (sync `_get_response`) and `django/core/handlers/base.py:264` (async `_get_response_async`): `middleware_method.__self__.__class__.__name__` on entries of `self._template_response_middleware` (populated at base.py:77-80 from `adapt_method_mode(is_async, mw_instance.process_template_response)`). This is the only direct `__self__` consumer of an adapted callable.\n- `django/core/handlers/base.py:135` (`response = self._middleware_chain(request)`) and `:155` (`response = await self._middleware_chain(request)`): rely on the adapted top-of-stack handler (base.py:92) being callable / awaitable respectively.\n- `django/test/client.py:131` and `:175`: `if self._middleware_chain is None:` \u2014 identity comparison against the adapted chain (used as an \"initialized\" flag, set at base.py:95).\n- `django/utils/deprecation.py:105` and `:112`: `asyncio.iscoroutinefunction(self.get_response)` \u2014 `self.get_response` is the adapted handler passed to the middleware constructor (base.py:54-58); relies on the coroutine-function marker (`_is_coroutine`) of the adapted callable.\n- `django/core/handlers/exception.py:34`: `asyncio.iscoroutinefunction(get_response)` \u2014 for the `mw_instance` case (base.py:88) this relies on `MiddlewareMixin._is_coroutine`, which was set from the adapted handler; for the `_get_response_async` case it is the unadapted method.\n- `django/core/handlers/base.py:112`: `method.__qualname__` \u2014 but this is evaluated on the *input* `method` inside `adapt_method_mode` (only when `debug and not name`), not on the returned callable.\n- No consumer uses `__name__` or `_is_coroutine` directly on an adapted callable; `__self__` at base.py:208/264 is the only attribute access on the returned object.\n\nNote on the candidate's `wrapper`: it is a bare `async def` with no `functools.wraps`, so it has `__name__ == 'wrapper'`, no `__qualname__` of the original, and no `__self__`; `asyncio.iscoroutinefunction(wrapper)` is True, so the `_is_coroutine`-based checks in deprecation.py/exception.py still behave as async.",
+    "evidence_ids": [
+     "C59",
+     "C60",
+     "C51",
+     "C68",
+     "C52",
+     "C61",
+     "C55",
+     "C56",
+     "C57",
+     "C53",
+     "C1",
+     "C2",
+     "C21",
+     "C22"
+    ]
+   },
+   "summary": "(1) BUGGY version, sync `process_template_response` under ASGI: NO AttributeError \u2014 status 200, rendered body. Reason: `adapt_method_mode(is_async=True, method=<sync bound method>)` returns `sync_to_async(method, thread_sensitive=True)`, i.e. an `asgiref.sync.SyncToAsync` instance, and asgiref 3.4.1's `SyncToAsync.__init__` does `functools.update_wrapper(self, func)` and then `try: self.__self__ = func.__self__ except AttributeError: pass`. So the adapted object DOES carry `__self__` (pointing at the middleware instance), and `middleware_method.__self__.__class__.__name__` works. The `__self__` fragility is therefore NOT pre-existing for sync `process_template_response`; it only appears in the candidate, where the async branch returns a plain local function `wrapper` that has no `__self__` (earlier run: candidate 500 vs buggy 200 for an async `process_template_response`).\n\n(2) Consumers of `adapt_method_mode`'s return value in django/ that rely on attributes of the returned callable:\n- `django/core/handlers/base.py:208` (sync `_get_response`) and `django/core/handlers/base.py:264` (async `_get_response_async`): `middleware_method.__self__.__class__.__name__` on entries of `self._template_response_middleware` (populated at base.py:77-80 from `adapt_method_mode(is_async, mw_instance.process_template_response)`). This is the only direct `__self__` consumer of an adapted callable.\n- `django/core/handlers/base.py:135` (`response = self._middleware_chain(request)`) and `:155` (`response = await self._middleware_chain(request)`): rely on the adapted top-of-stack handler (base.py:92) being callable / awaitable respectively.\n- `django/test/client.py:131` and `:175`: `if self._middleware_chain is None:` \u2014 identity comparison against the adapted chain (used as an \"initialized\" flag, set at base.py:95).\n- `django/utils/deprecation.py:105` and `:112`: `asyncio.iscoroutinefunction(self.get_response)` \u2014 `self.get_response` is the adapted handler passed to the middleware constructor (base.py:54-58); relies on the coroutine-function marker (`_is_coroutine`) of the adapted callable.\n- `django/core/handlers/exception.py:34`: `asyncio.iscoroutinefunction(get_response)` \u2014 for the `mw_instance` case (base.py:88) this relies on `MiddlewareMixin._is_coroutine`, which was set from the adapted handler; for the `_get_response_async` case it is the unadapted method.\n- `django/core/handlers/base.py:112`: `method.__qualname__` \u2014 but this is evaluated on the *input* `method` inside `adapt_method_mode` (only when `debug and not name`), not on the returned callable.\n- No consumer uses `__name__` or `_is_coroutine` directly on an adapted callable; `__self__` at base.py:208/264 is the only attribute access on the returned object.\n\nNote on the candidate's `wrapper`: it is a bare `async def` with no `functools.wraps`, so it has `__name__ == 'wrapper'`, no `__qualname__` of the original, and no `__self__`; `asyncio.iscoroutinefunction(wrapper)` is True, so the `_is_coroutine`-based checks in deprecation.py/exception.py still behave as async.",
+   "unclear": null,
+   "evidence": [
+    {
+     "id": "C1",
+     "kind": "tool_result",
+     "tool": "get_source",
+     "tool_args": {
+      "file": "django/core/handlers/base.py",
+      "start": 80,
+      "end": 200
+     },
+     "content": "django/core/handlers/base.py:80|                 )\ndjango/core/handlers/base.py:81|             if hasattr(mw_instance, 'process_exception'):\ndjango/core/handlers/base.py:82|                 # The exception-handling stack is still always synchronous for\ndjango/core/handlers/base.py:83|                 # now, so adapt that way.\ndjango/core/handlers/base.py:84|                 self._exception_middleware.append(\ndjango/core/handlers/base.py:85|                     self.adapt_method_mode(False, mw_instance.process_exception),\ndjango/core/handlers/base.py:86|                 )\ndjango/core/handlers/base.py:87| \ndjango/core/handlers/base.py:88|             handler = convert_exception_to_response(mw_instance)\ndjango/core/handlers/base.py:89|             handler_is_async = middleware_is_async\ndjango/core/handlers/base.py:90| \ndjango/core/handlers/base.py:91|         # Adapt the top of the stack, if needed.\ndjango/core/handlers/base.py:92|         handler = self.adapt_method_mode(is_async, handler, handler_is_async)\ndjango/core/handlers/base.py:93|         # We only assign to this when initialization is complete as it is used\ndjango/core/handlers/base.py:94|         # as a flag for initialization being complete.\ndjango/core/handlers/base.py:95|         self._middleware_chain = handler\ndjango/core/handlers/base.py:96| \ndjango/core/handlers/base.py:97|     def adapt_method_mode(\ndjango/core/handlers/base.py:98|         self, is_async, method, method_is_async=None, debug=False, name=None,\ndjango/core/handlers/base.py:99|     ):\ndjango/core/handlers/base.py:100|         \"\"\"\ndjango/core/handlers/base.py:101|         Adapt a method to be in the correct \"mode\":\ndjango/core/handlers/base.py:102|         - If is_async is False:\ndjango/core/handlers/base.py:103|           - Synchronous methods are left alone\ndjango/core/handlers/base.py:104|           - Asynchronous methods are wrapped with async_to_sync\ndjango/core/handlers/base.py:105|         - If is_async is True:\ndjango/core/handlers/base.py:106|           - Synchronous methods are wrapped with sync_to_async()\ndjango/core/handlers/base.py:107|           - Asynchronous methods are left alone\ndjango/core/handlers/base.py:108|         \"\"\"\ndjango/core/handlers/base.py:109|         if method_is_async is None:\ndjango/core/handlers/base.py:110|             method_is_async = asyncio.iscoroutinefunction(method)\ndjango/core/handlers/base.py:111|         if debug and not name:\ndjango/core/handlers/base.py:112|             name = name or 'method %s()' % method.__qualname__\ndjango/core/handlers/base.py:113|         if is_async:\ndjango/core/handlers/base.py:114|             if not method_is_async:\ndjango/core/handlers/base.py:115|                 if debug:\ndjango/core/handlers/base.py:116|                     logger.debug('Synchronous %s adapted.', name)\ndjango/core/handlers/base.py:117|                 return sync_to_async(method, thread_sensitive=True)\ndjango/core/handlers/base.py:118|             # For async methods in async mode, wrap them to handle coroutines\ndjango/core/handlers/base.py:119|             async def wrapper(*args, **kwargs):\ndjango/core/handlers/base.py:120|                 response = await method(*args, **kwargs)\ndjango/core/handlers/base.py:121|                 if asyncio.iscoroutine(response):\ndjango/core/handlers/base.py:122|                     response = await response\ndjango/core/handlers/base.py:123|                 return response\ndjango/core/handlers/base.py:124|             return wrapper\ndjango/core/handlers/base.py:125|         elif method_is_async:\ndjango/core/handlers/base.py:126|             if debug:\ndjango/core/handlers/base.py:127|                 logger.debug('Asynchronous %s adapted.', name)\ndjango/core/handlers/base.py:128|             return async_to_sync(method)\ndjango/core/handlers/base.py:129|         return method\ndjango/core/handlers/base.py:130| \ndjango/core/handlers/base.py:131|     def get_response(self, request):\ndjango/core/handlers/base.py:132|         \"\"\"Return an HttpResponse object for the given HttpRequest.\"\"\"\ndjango/core/handlers/base.py:133|         # Setup default url resolver for this thread\ndjango/core/handlers/base.py:134|         set_urlconf(settings.ROOT_URLCONF)\ndjango/core/handlers/base.py:135|         response = self._middleware_chain(request)\ndjango/core/handlers/base.py:136|         response._resource_closers.append(request.close)\ndjango/core/handlers/base.py:137|         if response.status_code >= 400:\ndjango/core/handlers/base.py:138|             log_response(\ndjango/core/handlers/base.py:139|                 '%s: %s', response.reason_phrase, request.path,\ndjango/core/handlers/base.py:140|                 response=response,\ndjango/core/handlers/base.py:141|                 request=request,\ndjango/core/handlers/base.py:142|             )\ndjango/core/handlers/base.py:143|         return response\ndjango/core/handlers/base.py:144| \ndjango/core/handlers/base.py:145|     async def get_response_async(self, request):\ndjango/core/handlers/base.py:146|         \"\"\"\ndjango/core/handlers/base.py:147|         Asynchronous version of get_response.\ndjango/core/handlers/base.py:148| \ndjango/core/handlers/base.py:149|         Funneling everything, including WSGI, into a single async\ndjango/core/handlers/base.py:150|         get_response() is too slow. Avoid the context switch by using\ndjango/core/handlers/base.py:151|         a separate async response path.\ndjango/core/handlers/base.py:152|         \"\"\"\ndjango/core/handlers/base.py:153|         # Setup default url resolver for this thread.\ndjango/core/handlers/base.py:154|         set_urlconf(settings.ROOT_URLCONF)\ndjango/core/handlers/base.py:155|         response = await self._middleware_chain(request)\ndjango/core/handlers/base.py:156|         # Handle coroutines in the middleware chain\ndjango/core/handlers/base.py:157|         if asyncio.iscoroutine(response):\ndjango/core/handlers/base.py:158|             response = await response\ndjango/core/handlers/base.py:"
+    },
+    {
+     "id": "C2",
+     "kind": "tool_result",
+     "tool": "get_source",
+     "tool_args": {
+      "file": "django/core/handlers/base.py",
+      "start": 200,
+      "end": 300
+     },
+     "content": "django/core/handlers/base.py:200|         if hasattr(response, 'render') and callable(response.render):\ndjango/core/handlers/base.py:201|             for middleware_method in self._template_response_middleware:\ndjango/core/handlers/base.py:202|                 response = middleware_method(request, response)\ndjango/core/handlers/base.py:203|                 # Complain if the template response middleware returned None (a common error).\ndjango/core/handlers/base.py:204|                 self.check_response(\ndjango/core/handlers/base.py:205|                     response,\ndjango/core/handlers/base.py:206|                     middleware_method,\ndjango/core/handlers/base.py:207|                     name='%s.process_template_response' % (\ndjango/core/handlers/base.py:208|                         middleware_method.__self__.__class__.__name__,\ndjango/core/handlers/base.py:209|                     )\ndjango/core/handlers/base.py:210|                 )\ndjango/core/handlers/base.py:211|             try:\ndjango/core/handlers/base.py:212|                 response = response.render()\ndjango/core/handlers/base.py:213|             except Exception as e:\ndjango/core/handlers/base.py:214|                 response = self.process_exception_by_middleware(e, request)\ndjango/core/handlers/base.py:215|                 if response is None:\ndjango/core/handlers/base.py:216|                     raise\ndjango/core/handlers/base.py:217| \ndjango/core/handlers/base.py:218|         return response\ndjango/core/handlers/base.py:219| \ndjango/core/handlers/base.py:220|     async def _get_response_async(self, request):\ndjango/core/handlers/base.py:221|         \"\"\"\ndjango/core/handlers/base.py:222|         Resolve and call the view, then apply view, exception, and\ndjango/core/handlers/base.py:223|         template_response middleware. This method is everything that happens\ndjango/core/handlers/base.py:224|         inside the request/response middleware.\ndjango/core/handlers/base.py:225|         \"\"\"\ndjango/core/handlers/base.py:226|         response = None\ndjango/core/handlers/base.py:227|         callback, callback_args, callback_kwargs = self.resolve_request(request)\ndjango/core/handlers/base.py:228| \ndjango/core/handlers/base.py:229|         # Apply view middleware.\ndjango/core/handlers/base.py:230|         for middleware_method in self._view_middleware:\ndjango/core/handlers/base.py:231|             response = await middleware_method(request, callback, callback_args, callback_kwargs)\ndjango/core/handlers/base.py:232|             if response:\ndjango/core/handlers/base.py:233|                 break\ndjango/core/handlers/base.py:234| \ndjango/core/handlers/base.py:235|         if response is None:\ndjango/core/handlers/base.py:236|             wrapped_callback = self.make_view_atomic(callback)\ndjango/core/handlers/base.py:237|             # If it is a synchronous view, run it in a subthread\ndjango/core/handlers/base.py:238|             if not asyncio.iscoroutinefunction(wrapped_callback):\ndjango/core/handlers/base.py:239|                 wrapped_callback = sync_to_async(wrapped_callback, thread_sensitive=True)\ndjango/core/handlers/base.py:240|             try:\ndjango/core/handlers/base.py:241|                 response = await wrapped_callback(request, *callback_args, **callback_kwargs)\ndjango/core/handlers/base.py:242|             except Exception as e:\ndjango/core/handlers/base.py:243|                 response = await sync_to_async(\ndjango/core/handlers/base.py:244|                     self.process_exception_by_middleware,\ndjango/core/handlers/base.py:245|                     thread_sensitive=True,\ndjango/core/handlers/base.py:246|                 )(e, request)\ndjango/core/handlers/base.py:247|                 if response is None:\ndjango/core/handlers/base.py:248|                     raise\ndjango/core/handlers/base.py:249| \ndjango/core/handlers/base.py:250|         # Complain if the view returned None or an uncalled coroutine.\ndjango/core/handlers/base.py:251|         self.check_response(response, callback)\ndjango/core/handlers/base.py:252| \ndjango/core/handlers/base.py:253|         # If the response supports deferred rendering, apply template\ndjango/core/handlers/base.py:254|         # response middleware and then render the response\ndjango/core/handlers/base.py:255|         if hasattr(response, 'render') and callable(response.render):\ndjango/core/handlers/base.py:256|             for middleware_method in self._template_response_middleware:\ndjango/core/handlers/base.py:257|                 response = await middleware_method(request, response)\ndjango/core/handlers/base.py:258|                 # Complain if the template response middleware returned None or\ndjango/core/handlers/base.py:259|                 # an uncalled coroutine.\ndjango/core/handlers/base.py:260|                 self.check_response(\ndjango/core/handlers/base.py:261|                     response,\ndjango/core/handlers/base.py:262|                     middleware_method,\ndjango/core/handlers/base.py:263|                     name='%s.process_template_response' % (\ndjango/core/handlers/base.py:264|                         middleware_method.__self__.__class__.__name__,\ndjango/core/handlers/base.py:265|                     )\ndjango/core/handlers/base.py:266|                 )\ndjango/core/handlers/base.py:267|             try:\ndjango/core/handlers/base.py:268|                 if asyncio.iscoroutinefunction(response.render):\ndjango/core/handlers/base.py:269|                     response = await response.render()\ndjango/core/handlers/base.py:270|                 else:\ndjango/core/handlers/base.py:271|                     response = await sync_to_async(response.render, thread_sensitive=True)()\ndjango/core/handlers/base.py:272|             except Exception as e:\ndjango/core/handlers/base.py:273|                 response = await sync_to_async(\ndjango/core/handlers/base.py:274|                     self.process_exception_by_middleware,\ndjango/core/handlers/base.py:275|              "
+    },
+    {
+     "id": "C21",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/testbed",
+       "async"
+      ],
+      "script": "/tmp/sdsl_work/tpl_mw_probe2.py"
+     },
+     "content": "$ python /tmp/sdsl_work/tpl_mw_probe2.py /testbed async\nexit code: 0\n--- stdout ---\nRESULT: status=500 type=HttpResponseServerError body=b'\\n<!doctype html>\\n<html lang=\"en\">\\n<head>\\n  <title>Server Err'\nclient.exc_info = None\n\n--- stderr ---\n"
+    },
+    {
+     "id": "C22",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/tmp/sdsl_work/buggy_repo",
+       "async"
+      ],
+      "script": "/tmp/sdsl_work/tpl_mw_probe2.py"
+     },
+     "content": "$ python /tmp/sdsl_work/tpl_mw_probe2.py /tmp/sdsl_work/buggy_repo async\nexit code: 0\n--- stdout ---\nRESULT: status=200 type=HttpResponse body=b'rendered-body'\nclient.exc_info = None\n\n--- stderr ---\n"
+    },
+    {
+     "id": "C51",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/asgiref_probe.py"
+     },
+     "content": "$ python /tmp/sdsl_work/asgiref_probe.py \nexit code: 0\n--- stdout ---\nasgiref file: /opt/miniconda3/envs/testbed/lib/python3.6/site-packages/asgiref/__init__.py\nversion: 3.4.1\n---- SyncToAsync source ----\nclass SyncToAsync:\n    \"\"\"\n    Utility class which turns a synchronous callable into an awaitable that\n    runs in a threadpool. It also sets a threadlocal inside the thread so\n    calls to AsyncToSync can escape it.\n\n    If thread_sensitive is passed, the code will run in the same thread as any\n    outer code. This is needed for underlying Python code that is not\n    threadsafe (for example, code which handles SQLite database connections).\n\n    If the outermost program is async (i.e. SyncToAsync is outermost), then\n    this will be a dedicated single sub-thread that all sync code runs in,\n    one after the other. If the outermost program is sync (i.e. AsyncToSync is\n    outermost), this will just be the main thread. This is achieved by idling\n    with a CurrentThreadExecutor while AsyncToSync is blocking its sync parent,\n    rather than just blocking.\n\n    If executor is passed in, that will be used instead of the loop's default executor.\n    In order to pass in an executor, thread_sensitive must be set to False, otherwise\n    a TypeError will be raised.\n    \"\"\"\n\n    # If they've set ASGI_THREADS, update the default asyncio executor for now\n    if \"ASGI_THREADS\" in os.environ:\n        loop = get_running_loop()\n        loop.set_default_executor(\n            ThreadPoolExecutor(max_workers=int(os.environ[\"ASGI_THREADS\"]))\n        )\n\n    # Maps launched threads to the coroutines that spawned them\n    launch_map: \"Dict[threading.Thread, asyncio.Task[object]]\" = {}\n\n    # Storage for main event loop references\n    threadlocal = threading.local()\n\n    # Single-thread executor for thread-sensitive code\n    single_thread_executor = ThreadPoolExecutor(max_workers=1)\n\n    # Maintain a contextvar for the current execution context. Optionally used\n    # for thread sensitive mode.\n    if sys.version_info >= (3, 7):\n        thread_sensitive_context: \"contextvars.ContextVar[str]\" = (\n            contextvars.ContextVar(\"thread_sensitive_context\")\n        )\n    else:\n        thread_sensitive_context: None = None\n\n    # Contextvar that is used to detect if the single thread executor\n    # would be awaited on while already being used in the same context\n    if sys.version_info >= (3, 7):\n        deadlock_context: \"contextvars.ContextVar[bool]\" = contextvars.ContextVar(\n            \"deadlock_context\"\n        )\n    else:\n        deadlock_context: None = None\n\n    # Maintaining a weak reference to the context ensures that thread pools are\n    # erased once the context goes out of scope. This terminates the thread pool.\n    context_to_thread_executor: \"weakref.WeakKeyDictionary[object, ThreadPoolExecutor]\" = (\n        weakref.WeakKeyDictionary()\n    )\n\n    def __init__(\n        self,\n        func: Callable[..., Any],\n        thread_sensitive: bool = True,\n        executor: Optional[\"ThreadPoolExecutor\"] = None,\n    ) -> None:\n        if not callable(func) or _iscoroutinefunction_or_partial(func):\n            raise TypeError(\"sync_to_async can only be applied to sync functions.\")\n        self.func = func\n        functools.update_wrapper(self, func)\n        self._thread_sensitive = thread_sensitive\n        self._is_coroutine = asyncio.coroutines._is_coroutine  # type: ignore\n        if thread_sensitive and executor is not None:\n            raise TypeError(\"executor must not be set when thread_sensitive is True\")\n        self._executor = executor\n        try:\n            self.__self__ = func.__self__  # type: ignore\n        except AttributeError:\n            pass\n\n    async def __call__(self, *args, **kwargs):\n        loop = get_running_loop()\n\n        # Work out what thread to run the code in\n        if self._thread_sensitive:\n            if hasattr(AsyncToSync.executors, \"current\"):\n                # If we have a parent sync thread above somewhere, use that\n                executor = AsyncToSync.executors.current\n            elif self.thread_sensitive_context and self.thread_sensitive_context.get(\n                None\n            ):\n                # If we have a way of retrieving the current context, attempt\n                # to use a per-context thread pool executor\n                thread_sensitive_context = self.thread_sensitive_context.get()\n\n                if thread_sensitive_context in self.context_to_thread_executor:\n                    # Re-use thread executor in current context\n                    executor = self.context_to_thread_executor[thread_sensitive_context]\n                else:\n                    # Create new thread executor in current context\n                    executor = ThreadPoolExecutor(max_workers=1)\n                    self.context_to_thread_executor[thread_sensitive_context] = executor\n            elif self.deadlock_context and self.deadlock_context.get(False):\n                raise RuntimeError(\n                    \"Single thread executor already being used, would deadlock\"\n                )\n            else:\n                # Otherwise, we run it in a fixed single thread\n                executor = self.single_thread_executor\n                if self.deadlock_context:\n                    self.deadlock_context.set(True)\n        else:\n            # Use the passed in executor, or the loop's default if it is None\n            executor = self._executor\n\n        if contextvars is not None:\n            context = contextvars.copy_context()\n            child = functools.partial(self.func, *args, **kwargs)\n            func = context.run\n            args = (child,)\n            kwargs = {}\n        else:\n            func = self.func\n\n        try:\n            # Run the code in the right thread\n            future = loop.run_in_executor(\n                executor,\n                functools.partial(\n                    self.thread_handler,\n                    loop,\n                    self.get_curren"
+    },
+    {
+     "id": "C52",
+     "kind": "tool_result",
+     "tool": "search_code",
+     "tool_args": {
+      "c": "__self__"
+     },
+     "content": "Found 10 code matches for '__self__'.\n\ndjango/core/checks/model_checks.py:163|         if isinstance(receiver, types.FunctionType):\ndjango/core/checks/model_checks.py:164|             description = \"The function '%s'\" % receiver.__name__\ndjango/core/checks/model_checks.py:165|         elif isinstance(receiver, types.MethodType):\ndjango/core/checks/model_checks.py:166|             description = \"Bound method '%s.%s'\" % (receiver.__self__.__class__.__name__, receiver.__name__)\ndjango/core/checks/model_checks.py:167|         else:\ndjango/core/checks/model_checks.py:168|             description = \"An instance of class '%s'\" % receiver.__class__.__name__\ndjango/core/checks/model_checks.py:169|         signal_name = model_signals.get(func.__self__, 'unknown')\n\ndjango/core/checks/model_checks.py:166|             description = \"Bound method '%s.%s'\" % (receiver.__self__.__class__.__name__, receiver.__name__)\ndjango/core/checks/model_checks.py:167|         else:\ndjango/core/checks/model_checks.py:168|             description = \"An instance of class '%s'\" % receiver.__class__.__name__\ndjango/core/checks/model_checks.py:169|         signal_name = model_signals.get(func.__self__, 'unknown')\ndjango/core/checks/model_checks.py:170|         params = {\ndjango/core/checks/model_checks.py:171|             'model': '.'.join(model_key),\ndjango/core/checks/model_checks.py:172|             'receiver': description,\n\ndjango/core/handlers/base.py:205|                     response,\ndjango/core/handlers/base.py:206|                     middleware_method,\ndjango/core/handlers/base.py:207|                     name='%s.process_template_response' % (\ndjango/core/handlers/base.py:208|                         middleware_method.__self__.__class__.__name__,\ndjango/core/handlers/base.py:209|                     )\ndjango/core/handlers/base.py:210|                 )\ndjango/core/handlers/base.py:211|             try:\n\ndjango/core/handlers/base.py:261|                     response,\ndjango/core/handlers/base.py:262|                     middleware_method,\ndjango/core/handlers/base.py:263|                     name='%s.process_template_response' % (\ndjango/core/handlers/base.py:264|                         middleware_method.__self__.__class__.__name__,\ndjango/core/handlers/base.py:265|                     )\ndjango/core/handlers/base.py:266|                 )\ndjango/core/handlers/base.py:267|             try:\n\ndjango/db/migrations/serializer.py:142| \ndjango/db/migrations/serializer.py:143| class FunctionTypeSerializer(BaseSerializer):\ndjango/db/migrations/serializer.py:144|     def serialize(self):\ndjango/db/migrations/serializer.py:145|         if getattr(self.value, \"__self__\", None) and isinstance(self.value.__self__, type):\ndjango/db/migrations/serializer.py:146|             klass = self.value.__self__\ndjango/db/migrations/serializer.py:147|             module = klass.__module__\ndjango/db/migrations/serializer.py:148|             return \"%s.%s.%s\" % (module, klass.__name__, self.value.__name__), {\"import %s\" % module}\n\nNot shown (5): django/db/migrations/serializer.py:146, django/dispatch/dispatcher.py:11, django/dispatch/dispatcher.py:105, django/dispatch/dispatcher.py:107, tests/gis_tests/utils.py:76. Narrow the search (e.g. *_in_file / *_in_class)."
+    },
+    {
+     "id": "C53",
+     "kind": "tool_result",
+     "tool": "search_code",
+     "tool_args": {
+      "c": "_is_coroutine"
+     },
+     "content": "Found 1 code matches for '_is_coroutine'.\n\ndjango/utils/deprecation.py:105|         if asyncio.iscoroutinefunction(self.get_response):\ndjango/utils/deprecation.py:106|             # Mark the class as async-capable, but do the actual switch\ndjango/utils/deprecation.py:107|             # inside __call__ to avoid swapping out dunder methods\ndjango/utils/deprecation.py:108|             self._is_coroutine = asyncio.coroutines._is_coroutine\ndjango/utils/deprecation.py:109| \ndjango/utils/deprecation.py:110|     def __call__(self, request):\ndjango/utils/deprecation.py:111|         # Exit out to async mode, if needed"
+    },
+    {
+     "id": "C55",
+     "kind": "tool_result",
+     "tool": "search_code",
+     "tool_args": {
+      "c": "_middleware_chain"
+     },
+     "content": "Found 7 code matches for '_middleware_chain'.\n\ndjango/core/handlers/base.py:21|     _view_middleware = None\ndjango/core/handlers/base.py:22|     _template_response_middleware = None\ndjango/core/handlers/base.py:23|     _exception_middleware = None\ndjango/core/handlers/base.py:24|     _middleware_chain = None\ndjango/core/handlers/base.py:25| \ndjango/core/handlers/base.py:26|     def load_middleware(self, is_async=False):\ndjango/core/handlers/base.py:27|         \"\"\"\n\ndjango/core/handlers/base.py:92|         handler = self.adapt_method_mode(is_async, handler, handler_is_async)\ndjango/core/handlers/base.py:93|         # We only assign to this when initialization is complete as it is used\ndjango/core/handlers/base.py:94|         # as a flag for initialization being complete.\ndjango/core/handlers/base.py:95|         self._middleware_chain = handler\ndjango/core/handlers/base.py:96| \ndjango/core/handlers/base.py:97|     def adapt_method_mode(\ndjango/core/handlers/base.py:98|         self, is_async, method, method_is_async=None, debug=False, name=None,\n\ndjango/core/handlers/base.py:132|         \"\"\"Return an HttpResponse object for the given HttpRequest.\"\"\"\ndjango/core/handlers/base.py:133|         # Setup default url resolver for this thread\ndjango/core/handlers/base.py:134|         set_urlconf(settings.ROOT_URLCONF)\ndjango/core/handlers/base.py:135|         response = self._middleware_chain(request)\ndjango/core/handlers/base.py:136|         response._resource_closers.append(request.close)\ndjango/core/handlers/base.py:137|         if response.status_code >= 400:\ndjango/core/handlers/base.py:138|             log_response(\n\ndjango/core/handlers/base.py:152|         \"\"\"\ndjango/core/handlers/base.py:153|         # Setup default url resolver for this thread.\ndjango/core/handlers/base.py:154|         set_urlconf(settings.ROOT_URLCONF)\ndjango/core/handlers/base.py:155|         response = await self._middleware_chain(request)\ndjango/core/handlers/base.py:156|         # Handle coroutines in the middleware chain\ndjango/core/handlers/base.py:157|         if asyncio.iscoroutine(response):\ndjango/core/handlers/base.py:158|             response = await response\n\ndjango/test/client.py:128|     def __call__(self, environ):\ndjango/test/client.py:129|         # Set up middleware if needed. We couldn't do this earlier, because\ndjango/test/client.py:130|         # settings weren't available.\ndjango/test/client.py:131|         if self._middleware_chain is None:\ndjango/test/client.py:132|             self.load_middleware()\ndjango/test/client.py:133| \ndjango/test/client.py:134|         request_started.disconnect(close_old_connections)\n\nNot shown (2): django/test/client.py:175, tests/handlers/tests.py:22. Narrow the search (e.g. *_in_file / *_in_class)."
+    },
+    {
+     "id": "C56",
+     "kind": "tool_result",
+     "tool": "search_code",
+     "tool_args": {
+      "c": "iscoroutinefunction"
+     },
+     "content": "Found 10 code matches for 'iscoroutinefunction'.\n\ndjango/core/handlers/base.py:107|           - Asynchronous methods are left alone\ndjango/core/handlers/base.py:108|         \"\"\"\ndjango/core/handlers/base.py:109|         if method_is_async is None:\ndjango/core/handlers/base.py:110|             method_is_async = asyncio.iscoroutinefunction(method)\ndjango/core/handlers/base.py:111|         if debug and not name:\ndjango/core/handlers/base.py:112|             name = name or 'method %s()' % method.__qualname__\ndjango/core/handlers/base.py:113|         if is_async:\n\ndjango/core/handlers/base.py:183|         if response is None:\ndjango/core/handlers/base.py:184|             wrapped_callback = self.make_view_atomic(callback)\ndjango/core/handlers/base.py:185|             # If it is an asynchronous view, run it in a subthread.\ndjango/core/handlers/base.py:186|             if asyncio.iscoroutinefunction(wrapped_callback):\ndjango/core/handlers/base.py:187|                 wrapped_callback = async_to_sync(wrapped_callback)\ndjango/core/handlers/base.py:188|             try:\ndjango/core/handlers/base.py:189|                 response = wrapped_callback(request, *callback_args, **callback_kwargs)\n\ndjango/core/handlers/base.py:235|         if response is None:\ndjango/core/handlers/base.py:236|             wrapped_callback = self.make_view_atomic(callback)\ndjango/core/handlers/base.py:237|             # If it is a synchronous view, run it in a subthread\ndjango/core/handlers/base.py:238|             if not asyncio.iscoroutinefunction(wrapped_callback):\ndjango/core/handlers/base.py:239|                 wrapped_callback = sync_to_async(wrapped_callback, thread_sensitive=True)\ndjango/core/handlers/base.py:240|             try:\ndjango/core/handlers/base.py:241|                 response = await wrapped_callback(request, *callback_args, **callback_kwargs)\n\ndjango/core/handlers/base.py:265|                     )\ndjango/core/handlers/base.py:266|                 )\ndjango/core/handlers/base.py:267|             try:\ndjango/core/handlers/base.py:268|                 if asyncio.iscoroutinefunction(response.render):\ndjango/core/handlers/base.py:269|                     response = await response.render()\ndjango/core/handlers/base.py:270|                 else:\ndjango/core/handlers/base.py:271|                     response = await sync_to_async(response.render, thread_sensitive=True)()\n\ndjango/core/handlers/base.py:331|         non_atomic_requests = getattr(view, '_non_atomic_requests', set())\ndjango/core/handlers/base.py:332|         for db in connections.all():\ndjango/core/handlers/base.py:333|             if db.settings_dict['ATOMIC_REQUESTS'] and db.alias not in non_atomic_requests:\ndjango/core/handlers/base.py:334|                 if asyncio.iscoroutinefunction(view):\ndjango/core/handlers/base.py:335|                     raise RuntimeError(\ndjango/core/handlers/base.py:336|                         'You cannot use ATOMIC_REQUESTS with async views.'\ndjango/core/handlers/base.py:337|                     )\n\nNot shown (5): django/core/handlers/exception.py:34, django/test/testcases.py:267, django/test/utils.py:373, django/utils/deprecation.py:105, django/utils/deprecation.py:112. Narrow the search (e.g. *_in_file / *_in_class)."
+    },
+    {
+     "id": "C57",
+     "kind": "tool_result",
+     "tool": "search_code",
+     "tool_args": {
+      "c": "wraps(get_response)"
+     },
+     "content": "Found 2 code matches for 'wraps(get_response)'.\n\ndjango/core/handlers/exception.py:32|     can rely on getting a response instead of an exception.\ndjango/core/handlers/exception.py:33|     \"\"\"\ndjango/core/handlers/exception.py:34|     if asyncio.iscoroutinefunction(get_response):\ndjango/core/handlers/exception.py:35|         @wraps(get_response)\ndjango/core/handlers/exception.py:36|         async def inner(request):\ndjango/core/handlers/exception.py:37|             try:\ndjango/core/handlers/exception.py:38|                 response = await get_response(request)\n\ndjango/core/handlers/exception.py:44|             return response\ndjango/core/handlers/exception.py:45|         return inner\ndjango/core/handlers/exception.py:46|     else:\ndjango/core/handlers/exception.py:47|         @wraps(get_response)\ndjango/core/handlers/exception.py:48|         def inner(request):\ndjango/core/handlers/exception.py:49|             try:\ndjango/core/handlers/exception.py:50|                 response = get_response(request)"
+    },
+    {
+     "id": "C59",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/tmp/sdsl_work/buggy_repo"
+      ],
+      "script": "/tmp/sdsl_work/sync_tpl_probe.py"
+     },
+     "content": "$ python /tmp/sdsl_work/sync_tpl_probe.py /tmp/sdsl_work/buggy_repo\nexit code: 0\n--- stdout ---\nSyncTemplateMW.process_template_response CALLED; response type = Rendered\nRendered.render() called\nRESULT: status=200 type=HttpResponse body=b'rendered-body'\nadapted template mw entry: <class 'asgiref.sync.SyncToAsync'> has __self__: True __self__ class: <class '__main__.SyncTemplateMW'> iscoroutinefunction: True\n\n--- stderr ---\n"
+    },
+    {
+     "id": "C60",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/testbed"
+      ],
+      "script": "/tmp/sdsl_work/sync_tpl_probe.py"
+     },
+     "content": "$ python /tmp/sdsl_work/sync_tpl_probe.py /testbed\nexit code: 0\n--- stdout ---\nSyncTemplateMW.process_template_response CALLED; response type = Rendered\nRendered.render() called\nRESULT: status=200 type=HttpResponse body=b'rendered-body'\nadapted template mw entry: <class 'asgiref.sync.SyncToAsync'> has __self__: True __self__ class: <class '__main__.SyncTemplateMW'> iscoroutinefunction: True\n\n--- stderr ---\n"
+    },
+    {
+     "id": "C61",
+     "kind": "tool_result",
+     "tool": "search_code",
+     "tool_args": {
+      "c": "middleware_method"
+     },
+     "content": "Found 14 code matches for 'middleware_method'.\n\ndjango/core/handlers/base.py:175|         callback, callback_args, callback_kwargs = self.resolve_request(request)\ndjango/core/handlers/base.py:176| \ndjango/core/handlers/base.py:177|         # Apply view middleware\ndjango/core/handlers/base.py:178|         for middleware_method in self._view_middleware:\ndjango/core/handlers/base.py:179|             response = middleware_method(request, callback, callback_args, callback_kwargs)\ndjango/core/handlers/base.py:180|             if response:\ndjango/core/handlers/base.py:181|                 break\n\ndjango/core/handlers/base.py:176| \ndjango/core/handlers/base.py:177|         # Apply view middleware\ndjango/core/handlers/base.py:178|         for middleware_method in self._view_middleware:\ndjango/core/handlers/base.py:179|             response = middleware_method(request, callback, callback_args, callback_kwargs)\ndjango/core/handlers/base.py:180|             if response:\ndjango/core/handlers/base.py:181|                 break\ndjango/core/handlers/base.py:182| \n\ndjango/core/handlers/base.py:198|         # If the response supports deferred rendering, apply template\ndjango/core/handlers/base.py:199|         # response middleware and then render the response\ndjango/core/handlers/base.py:200|         if hasattr(response, 'render') and callable(response.render):\ndjango/core/handlers/base.py:201|             for middleware_method in self._template_response_middleware:\ndjango/core/handlers/base.py:202|                 response = middleware_method(request, response)\ndjango/core/handlers/base.py:203|                 # Complain if the template response middleware returned None (a common error).\ndjango/core/handlers/base.py:204|                 self.check_response(\n\ndjango/core/handlers/base.py:199|         # response middleware and then render the response\ndjango/core/handlers/base.py:200|         if hasattr(response, 'render') and callable(response.render):\ndjango/core/handlers/base.py:201|             for middleware_method in self._template_response_middleware:\ndjango/core/handlers/base.py:202|                 response = middleware_method(request, response)\ndjango/core/handlers/base.py:203|                 # Complain if the template response middleware returned None (a common error).\ndjango/core/handlers/base.py:204|                 self.check_response(\ndjango/core/handlers/base.py:205|                     response,\n\ndjango/core/handlers/base.py:203|                 # Complain if the template response middleware returned None (a common error).\ndjango/core/handlers/base.py:204|                 self.check_response(\ndjango/core/handlers/base.py:205|                     response,\ndjango/core/handlers/base.py:206|                     middleware_method,\ndjango/core/handlers/base.py:207|                     name='%s.process_template_response' % (\ndjango/core/handlers/base.py:208|                         middleware_method.__self__.__class__.__name__,\ndjango/core/handlers/base.py:209|                     )\n\nNot shown (9): django/core/handlers/base.py:208, django/core/handlers/base.py:230, django/core/handlers/base.py:231, django/core/handlers/base.py:256, django/core/handlers/base.py:257, django/core/handlers/base.py:262, django/core/handlers/base.py:264, django/core/handlers/base.py:346, django/core/handlers/base.py:347. Narrow the search (e.g. *_in_file / *_in_class)."
+    },
+    {
+     "id": "C68",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/asgiref_probe2.py"
+     },
+     "content": "$ python /tmp/sdsl_work/asgiref_probe2.py \nexit code: 0\n--- stdout ---\n---- AsyncToSync source (head) ----\nclass AsyncToSync:\n    \"\"\"\n    Utility class which turns an awaitable that only works on the thread with\n    the event loop into a synchronous callable that works in a subthread.\n\n    If the call stack contains an async loop, the code runs there.\n    Otherwise, the code runs in a new loop in a new thread.\n\n    Either way, this thread then pauses and waits to run any thread_sensitive\n    code called from further down the call stack using SyncToAsync, before\n    finally exiting once the async task returns.\n    \"\"\"\n\n    # Maps launched Tasks to the threads that launched them (for locals impl)\n    launch_map: \"Dict[asyncio.Task[object], threading.Thread]\" = {}\n\n    # Keeps track of which CurrentThreadExecutor to use. This uses an asgiref\n    # Local, not a threadlocal, so that tasks can work out what their parent used.\n    executors = Local()\n\n    def __init__(self, awaitable, force_new_loop=False):\n        if not callable(awaitable) or not _iscoroutinefunction_or_partial(awaitable):\n            # Python does not have very reliable detection of async functions\n            # (lots of false negatives) so this is just a warning.\n            warnings.warn(\"async_to_sync was passed a non-async-marked callable\")\n        self.awaitable = awaitable\n        try:\n            self.__self__ = self.awaitable.__self__\n        except AttributeError:\n            pass\n        if force_new_loop:\n            # They have asked that we always run in a new sub-loop.\n            self.main_event_loop = None\n        else:\n            try:\n                self.main_event_loop = get_running_loop()\n            except RuntimeError:\n                # There's no event loop in this thread. Look for the threadlocal if\n                # we're inside SyncToAsync\n                main_event_loop_pid = getattr(\n                    SyncToAsync.threadlocal, \"main_event_loop_pid\", None\n                )\n                # We make sure the parent loop is from the same process - if\n                # they've forked, this is not going to be valid any more (#194)\n                if main_event_loop_pid and main_event_loop_pid == os.getpid():\n                    self.main_event_loop = getattr(\n                        SyncToAsync.threadlocal, \"main_event_loop\", None\n                    )\n                else:\n                    self.main_event_loop = None\n\n    def __call__(self, *args, **kwargs):\n        # You can't call AsyncToSync from a thread with a running event loop\n        try:\n            event_loop \ntype: <class 'asgiref.sync.AsyncToSync'>\n__self__ -> True <__main__.C object at 0x2b94cc49be48>\n__name__ -> False None\n__qualname__ -> False None\n_is_coroutine -> False None\n__wrapped__ -> False None\niscoroutinefunction: False\n\n--- stderr ---\n"
+    }
+   ],
+   "new_evidence_ids": [],
+   "errors": [],
+   "seconds": 93.4
+  },
+  {
+   "request": "On the BUGGY version (/tmp/sdsl_work/buggy_repo), reproduce the T1 scenario: MIDDLEWARE = [Dummy (a MiddlewareMixin subclass with sync process_response), 'django.middleware.security.SecurityMiddleware', ...] driven through django.test.AsyncClient (ASGI async path). Instrument load_middleware / the chain and print for each middleware instance: class name, async_capable, sync_capable, type(get_response), asyncio.iscoroutinefunction(get_response), hasattr(get_response,'_is_coroutine'). Also print the full source of asgiref.sync.AsyncToSync.__call__ from the installed asgiref. Then explain precisely why Dummy's process_response receives a coroutine (i.e. which callable in the chain returns a coroutine while iscoroutinefunction reports False).",
+   "ended_by": "report",
+   "rounds": 11,
+   "report": {
+    "summary": "T1 reproduced on the BUGGY version: Dummy.process_response receives a coroutine (`<coroutine object MiddlewareMixin.__acall__>`), request still ends 200. Instrumentation of load_middleware shows the chain built innermost-first as: CommonMiddleware (get_response = `BaseHandler._get_response_async`, iscoroutinefunction True) \u2192 SecurityMiddleware (get_response = `convert_exception_to_response.<locals>.inner`, iscoroutinefunction True, has `_is_coroutine` True) \u2192 Dummy (get_response = `convert_exception_to_response.<locals>.inner`, iscoroutinefunction **False**, no `_is_coroutine`). Top of chain: plain function, iscoroutinefunction False.\n\nWhy the coroutine appears \u2014 the culprit is the SecurityMiddleware level, not Dummy:\n- `convert_exception_to_response` (django/core/handlers/exception.py:34) chooses the async `inner` only `if asyncio.iscoroutinefunction(get_response)`. For SecurityMiddleware the argument is the *instance* `mw_instance` (base.py:88), and `asyncio.iscoroutinefunction(instance)` is True only because `MiddlewareMixin._async_check` set `self._is_coroutine` (deprecation.py:100-108). SecurityMiddleware overrides `__init__` (django/middleware/security.py:11-22) and never calls `super().__init__()`, so `_async_check` never runs \u2192 the instance is NOT marked \u2192 `iscoroutinefunction(SecurityMiddleware_instance)` is False \u2192 the SYNC `inner` is used for that level.\n- But `MiddlewareMixin.__call__` (deprecation.py:110-113) still does `if asyncio.iscoroutinefunction(self.get_response): return self.__acall__(request)` \u2014 and SecurityMiddleware's `get_response` IS the async inner (iscoroutinefunction True, `_is_coroutine` True). So calling the instance returns the coroutine `self.__acall__(request)` instead of an HttpResponse.\n- The sync `inner` at that level just does `response = get_response(request)` and returns it unchanged (exception.py:48-53), so the coroutine is passed outward to the next level (Dummy's sync inner, which also returns it unchanged) and finally into `Dummy.process_response(request, response)`.\n- Instrumented run confirms the exact levels: SecurityMiddleware level \"SYNC inner returned coroutine\", Dummy level \"SYNC inner returned coroutine\", while `BaseHandler._get_response_async` and the CommonMiddleware level (\"async inner\") return real HttpResponse objects.\n- Controls: removing SecurityMiddleware (MIDDLEWARE = [Dummy, CommonMiddleware]) \u2192 Dummy gets HttpResponse; a custom MiddlewareMixin subclass that overrides `__init__` without `super().__init__()` reproduces the coroutine leak, while the same class calling `super().__init__(get_response)` gives Dummy an HttpResponse. So the callable that returns a coroutine while `iscoroutinefunction` reports False is the SecurityMiddleware *instance* (its `__call__` returns `__acall__`'s coroutine, but the instance lacks `_is_coroutine` because `_async_check` was skipped).\n- Installed asgiref is 3.4.1; `AsyncToSync.__call__` (printed in full) is a synchronous callable that blocks on a Future and returns `call_result.result()`, so it is not the source of the coroutine here (no AsyncToSync appears in this chain).\n- Candidate (/testbed), same scenario: Dummy.process_response receives a real HttpResponse (200); every middleware's get_response is `BaseHandler.adapt_method_mode.<locals>.wrapper` with iscoroutinefunction True, so `convert_exception_to_response` always takes the async inner and awaits the coroutine before it reaches Dummy.",
+    "evidence_ids": [
+     "E10",
+     "E11",
+     "E12",
+     "E13",
+     "E14",
+     "E15",
+     "E16",
+     "E17",
+     "E18",
+     "E19"
+    ]
+   },
+   "summary": "T1 reproduced on the BUGGY version: Dummy.process_response receives a coroutine (`<coroutine object MiddlewareMixin.__acall__>`), request still ends 200. Instrumentation of load_middleware shows the chain built innermost-first as: CommonMiddleware (get_response = `BaseHandler._get_response_async`, iscoroutinefunction True) \u2192 SecurityMiddleware (get_response = `convert_exception_to_response.<locals>.inner`, iscoroutinefunction True, has `_is_coroutine` True) \u2192 Dummy (get_response = `convert_exception_to_response.<locals>.inner`, iscoroutinefunction **False**, no `_is_coroutine`). Top of chain: plain function, iscoroutinefunction False.\n\nWhy the coroutine appears \u2014 the culprit is the SecurityMiddleware level, not Dummy:\n- `convert_exception_to_response` (django/core/handlers/exception.py:34) chooses the async `inner` only `if asyncio.iscoroutinefunction(get_response)`. For SecurityMiddleware the argument is the *instance* `mw_instance` (base.py:88), and `asyncio.iscoroutinefunction(instance)` is True only because `MiddlewareMixin._async_check` set `self._is_coroutine` (deprecation.py:100-108). SecurityMiddleware overrides `__init__` (django/middleware/security.py:11-22) and never calls `super().__init__()`, so `_async_check` never runs \u2192 the instance is NOT marked \u2192 `iscoroutinefunction(SecurityMiddleware_instance)` is False \u2192 the SYNC `inner` is used for that level.\n- But `MiddlewareMixin.__call__` (deprecation.py:110-113) still does `if asyncio.iscoroutinefunction(self.get_response): return self.__acall__(request)` \u2014 and SecurityMiddleware's `get_response` IS the async inner (iscoroutinefunction True, `_is_coroutine` True). So calling the instance returns the coroutine `self.__acall__(request)` instead of an HttpResponse.\n- The sync `inner` at that level just does `response = get_response(request)` and returns it unchanged (exception.py:48-53), so the coroutine is passed outward to the next level (Dummy's sync inner, which also returns it unchanged) and finally into `Dummy.process_response(request, response)`.\n- Instrumented run confirms the exact levels: SecurityMiddleware level \"SYNC inner returned coroutine\", Dummy level \"SYNC inner returned coroutine\", while `BaseHandler._get_response_async` and the CommonMiddleware level (\"async inner\") return real HttpResponse objects.\n- Controls: removing SecurityMiddleware (MIDDLEWARE = [Dummy, CommonMiddleware]) \u2192 Dummy gets HttpResponse; a custom MiddlewareMixin subclass that overrides `__init__` without `super().__init__()` reproduces the coroutine leak, while the same class calling `super().__init__(get_response)` gives Dummy an HttpResponse. So the callable that returns a coroutine while `iscoroutinefunction` reports False is the SecurityMiddleware *instance* (its `__call__` returns `__acall__`'s coroutine, but the instance lacks `_is_coroutine` because `_async_check` was skipped).\n- Installed asgiref is 3.4.1; `AsyncToSync.__call__` (printed in full) is a synchronous callable that blocks on a Future and returns `call_result.result()`, so it is not the source of the coroutine here (no AsyncToSync appears in this chain).\n- Candidate (/testbed), same scenario: Dummy.process_response receives a real HttpResponse (200); every middleware's get_response is `BaseHandler.adapt_method_mode.<locals>.wrapper` with iscoroutinefunction True, so `convert_exception_to_response` always takes the async inner and awaits the coroutine before it reaches Dummy.",
+   "unclear": null,
+   "evidence": [
+    {
+     "id": "E10",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C72",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/tmp/sdsl_work/buggy_repo"
+      ],
+      "script": "/tmp/sdsl_work/t1_repro.py"
+     },
+     "content": "Dummy.process_response: request=ASGIRequest response=coroutine\n  -> response IS a coroutine object: <coroutine object MiddlewareMixin.__acall__ at 0x2b94e5b96f10>\nRESULT: status=200 type=HttpResponse body=b'from-view'\n\n=== per-middleware get_response info (in load order: innermost first) ===\n{'path': 'django.middleware.common.CommonMiddleware', 'class': 'CommonMiddleware', 'async_capable': True, 'sync_capable': True, 'get_response_type': 'function', 'get_response_repr': '<function BaseHandler._get_response_async at 0x2b94e58fdd08>', 'iscoroutinefunction': True, 'has_is_coroutine': False, 'has_self': False}\n{'path': 'django.middleware.security.SecurityMiddleware', 'class': 'SecurityMiddleware', 'async_capable': True, 'sync_capable': True, 'get_response_type': 'function', 'get_response_repr': '<function convert_exception_to_response.<locals>.inner at 0x2b94e58fdd90>', 'iscoroutinefunction': True, 'has_is_coroutine': True, 'has_self': False}\n{'path': '__main__.Dummy', 'class': 'Dummy', 'async_capable': True, 'sync_capable': True, 'get_response_type': 'function', 'get_response_repr': '<function convert_exception_to_response.<locals>.inner at 0x2b94e59062f0>', 'iscoroutinefunction': False, 'has_is_coroutine': False, 'has_self': False}\n\n=== top of chain ===\ntype: function iscoroutinefunction: False has _is_coroutine: False",
+     "note": "BUGGY version, T1 scenario (MIDDLEWARE = [Dummy (MiddlewareMixin, sync process_response), SecurityMiddleware, CommonMiddleware]) through django.test.AsyncClient: Dummy.process_response receives a coroutine object (`<coroutine object MiddlewareMixin.__acall__>`), request still ends 200. Per-middleware get_response info: Dummy's get_response is a `convert_exception_to_response.<locals>.inner` with iscoroutinefunction=False (the SYNC inner), while SecurityMiddleware's get_response is the async inner (iscoroutinefunction=True, has _is_coroutine=True). Top of chain is a plain function with iscoroutinefunction False.",
+     "round": 11,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E11",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C76",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/tmp/sdsl_work/buggy_repo"
+      ],
+      "script": "/tmp/sdsl_work/t1_explain.py"
+     },
+     "content": "=== middleware instances: is the instance marked as a coroutine function? ===\ndjango.middleware.common.CommonMiddleware: instance has _is_coroutine=True, asyncio.iscoroutinefunction(instance)=True, get_response=<function BaseHandler._get_response_async at 0x2b54f21fbbf8>, iscoroutinefunction(get_response)=True, get_response has _is_coroutine=False\ndjango.middleware.security.SecurityMiddleware: instance has _is_coroutine=False, asyncio.iscoroutinefunction(instance)=False, get_response=<function convert_exception_to_response.<locals>.inner at 0x2b54f21fbc80>, iscoroutinefunction(get_response)=True, get_response has _is_coroutine=True\n__main__.Dummy: instance has _is_coroutine=False, asyncio.iscoroutinefunction(instance)=False, get_response=<function convert_exception_to_response.<locals>.inner at 0x2b54f22051e0>, iscoroutinefunction(get_response)=False, get_response has _is_coroutine=False\n\n=== what does each middleware instance return when called? ===\ndjango.middleware.common.CommonMiddleware(...) -> coroutine\ndjango.middleware.security.SecurityMiddleware(...) -> coroutine\nDummy.process_response: response=coroutine\n__main__.Dummy(...) -> coroutine",
+     "note": "BUGGY version: SecurityMiddleware instance has _is_coroutine=False and asyncio.iscoroutinefunction(instance)=False even though its get_response IS a coroutine function \u2014 so convert_exception_to_response wraps it with the SYNC inner. Calling the instance still returns a coroutine (MiddlewareMixin.__call__ returns self.__acall__(request)). Dummy's instance is likewise not marked async, and its get_response is the sync inner.",
+     "round": 11,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E12",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C80",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/tmp/sdsl_work/buggy_repo"
+      ],
+      "script": "/tmp/sdsl_work/t1_trace_levels.py"
+     },
+     "content": "=== convert_exception_to_response levels (inner call order) ===\n<django.middleware.security.SecurityMiddleware object at 0x2b3e09a65ac8> SYNC inner   returned coroutine\n<__main__.Dummy object at 0x2b3e09cf7dd8>                              SYNC inner   returned coroutine\nBaseHandler._get_response_async                                        async inner  returned HttpResponse\n<django.middleware.common.CommonMiddleware object at 0x2b3e09a65be0>   async inner  returned HttpResponse",
+     "note": "BUGGY version, instrumented convert_exception_to_response: the SecurityMiddleware level uses the SYNC inner and returns a coroutine; the Dummy level also uses the SYNC inner and returns a coroutine; only the CommonMiddleware level (async inner) and _get_response_async return real HttpResponse objects. This is the exact point where the coroutine is produced and passed on.",
+     "round": 11,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E13",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C82",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/tmp/sdsl_work/buggy_repo",
+       "no_security"
+      ],
+      "script": "/tmp/sdsl_work/t1_variants.py"
+     },
+     "content": "$ python /tmp/sdsl_work/t1_variants.py /tmp/sdsl_work/buggy_repo no_security\nexit code: 0\n--- stdout ---\nDummy.process_response: response=HttpResponse\nRESULT: status=200 body=b'from-view'",
+     "note": "BUGGY version, control: with SecurityMiddleware removed (MIDDLEWARE = [Dummy, CommonMiddleware]) Dummy.process_response receives a real HttpResponse \u2014 confirming SecurityMiddleware is the level that introduces the coroutine.",
+     "round": 11,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E14",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C83",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/tmp/sdsl_work/buggy_repo",
+       "custom_no_super"
+      ],
+      "script": "/tmp/sdsl_work/t1_variants.py"
+     },
+     "content": "$ python /tmp/sdsl_work/t1_variants.py /tmp/sdsl_work/buggy_repo custom_no_super\nexit code: 0\n--- stdout ---\nDummy.process_response: response=coroutine\nRESULT: status=200 body=b'from-view'",
+     "note": "BUGGY version: a custom MiddlewareMixin subclass whose __init__ overrides without calling super().__init__() (so _async_check never runs, exactly like SecurityMiddleware) reproduces the coroutine leak; with super().__init__() called (custom_with_super) Dummy receives HttpResponse. Confirms the root cause is the missing _is_coroutine marker on the instance.",
+     "round": 11,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E15",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C84",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/tmp/sdsl_work/buggy_repo",
+       "custom_with_super"
+      ],
+      "script": "/tmp/sdsl_work/t1_variants.py"
+     },
+     "content": "$ python /tmp/sdsl_work/t1_variants.py /tmp/sdsl_work/buggy_repo custom_with_super\nexit code: 0\n--- stdout ---\nDummy.process_response: response=HttpResponse\nRESULT: status=200 body=b'from-view'",
+     "note": "BUGGY version control: same custom middleware but calling super().__init__(get_response) (so _async_check sets _is_coroutine) \u2014 Dummy receives a real HttpResponse. Isolates the missing _async_check as the cause.",
+     "round": 11,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E16",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C76",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/tmp/sdsl_work/buggy_repo"
+      ],
+      "script": "/tmp/sdsl_work/t1_explain.py"
+     },
+     "content": "    def __init__(self, get_response=None):\n        self._get_response_none_deprecation(get_response)\n        self.sts_seconds = settings.SECURE_HSTS_SECONDS\n        self.sts_include_subdomains = settings.SECURE_HSTS_INCLUDE_SUBDOMAINS\n        self.sts_preload = settings.SECURE_HSTS_PRELOAD\n        self.content_type_nosniff = settings.SECURE_CONTENT_TYPE_NOSNIFF\n        self.xss_filter = settings.SECURE_BROWSER_XSS_FILTER\n        self.redirect = settings.SECURE_SSL_REDIRECT\n        self.redirect_host = settings.SECURE_SSL_HOST\n        self.redirect_exempt = [re.compile(r) for r in settings.SECURE_REDIRECT_EXEMPT]\n        self.referrer_policy = settings.SECURE_REFERRER_POLICY\n        self.get_response = get_response",
+     "note": "SecurityMiddleware.__init__ (buggy tree, django/middleware/security.py:11-22) overrides MiddlewareMixin.__init__ and never calls super().__init__(), so MiddlewareMixin._async_check() is never run and the instance is never marked with _is_coroutine.",
+     "round": 11,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E17",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C76",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/tmp/sdsl_work/buggy_repo"
+      ],
+      "script": "/tmp/sdsl_work/t1_explain.py"
+     },
+     "content": "    def _async_check(self):\n        \"\"\"\n        If get_response is a coroutine function, turns us into async mode so\n        a thread is not consumed during a whole request.\n        \"\"\"\n        if asyncio.iscoroutinefunction(self.get_response):\n            # Mark the class as async-capable, but do the actual switch\n            # inside __call__ to avoid swapping out dunder methods\n            self._is_coroutine = asyncio.coroutines._is_coroutine",
+     "note": "MiddlewareMixin._async_check (django/utils/deprecation.py:100-108): the only place the instance gets _is_coroutine, which is what makes asyncio.iscoroutinefunction(instance) True and thus makes convert_exception_to_response pick the async inner.",
+     "round": 11,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E18",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C72",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/tmp/sdsl_work/buggy_repo"
+      ],
+      "script": "/tmp/sdsl_work/t1_repro.py"
+     },
+     "content": "    def __call__(self, *args, **kwargs):\n        # You can't call AsyncToSync from a thread with a running event loop\n        try:\n            event_loop = get_running_loop()\n        except RuntimeError:\n            pass\n        else:\n            if event_loop.is_running():\n                raise RuntimeError(\n                    \"You cannot use AsyncToSync in the same thread as an async event loop - \"\n                    \"just await the async function directly.\"\n                )",
+     "note": "Installed asgiref 3.4.1 AsyncToSync.__call__ (head) \u2014 printed from the installed package; the full body was printed in the run (it blocks the calling thread on a Future and returns call_result.result(), i.e. it is a synchronous callable that returns the awaited value).",
+     "round": 11,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E19",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C77",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/testbed"
+      ],
+      "script": "/tmp/sdsl_work/t1_repro.py"
+     },
+     "content": "$ python /tmp/sdsl_work/t1_repro.py /testbed\nexit code: 0\n--- stdout ---\nDummy.process_response: request=ASGIRequest response=HttpResponse\nRESULT: status=200 type=HttpResponse body=b'from-view'\n\n=== per-middleware get_response info (in load order: innermost first) ===\n{'path': 'django.middleware.common.CommonMiddleware', 'class': 'CommonMiddleware', 'async_capable': True, 'sync_capable': True, 'get_response_type': 'function', 'get_response_repr': '<function BaseHandler.adapt_method_mode.<locals>.wrapper at 0x2b25e76b8d90>', 'iscoroutinefunction': True, 'has_is_coroutine': False, 'has_self': False}\n{'path': 'django.middleware.security.SecurityMiddleware', 'class': 'SecurityMiddleware', 'async_capable': True, 'sync_capable': True, 'get_response_type': 'function', 'get_response_repr': '<function BaseHandler.adapt_method_mode.<locals>.wrapper at 0x2b25e76c6378>', 'iscoroutinefunction': True, 'has_is_coroutine': False, 'has_self': False}\n{'path': '__main__.Dummy', 'class': 'Dummy', 'async_capable': True, 'sync_capable': True, 'get_response_type': 'function', 'get_response_repr': '<function BaseHandler.adapt_method_mode.<locals>.wrapper at 0x2b25e76c6730>', 'iscoroutinefunction': True, 'has_is_coroutine': False, 'has_self': False}\n\n=== top of chain ===\ntype: function iscoroutinefunction: True has _is_coroutine: False",
+     "note": "Candidate (/testbed), same T1 scenario: Dummy.process_response now receives a real HttpResponse (200). Every middleware's get_response is the candidate's `adapt_method_mode.<locals>.wrapper` with iscoroutinefunction=True, so convert_exception_to_response always picks the async inner and the coroutine is awaited before reaching Dummy.",
+     "round": 11,
+     "exercises": "real_code"
+    }
+   ],
+   "new_evidence_ids": [
+    "E10",
+    "E11",
+    "E12",
+    "E13",
+    "E14",
+    "E15",
+    "E16",
+    "E17",
+    "E18",
+    "E19"
+   ],
+   "errors": [],
+   "seconds": 90.7
+  },
+  {
+   "request": "Run Django's own test modules that cover handlers and middleware on BOTH the buggy version (/tmp/sdsl_work/buggy_repo) and the candidate (/testbed), and report any test that passes on buggy but fails on candidate (regressions) and vice versa. Try e.g. `python tests/runtests.py handlers middleware middleware_exceptions` or the equivalent test files present in the repo (look for tests/handlers/tests.py, tests/middleware/, tests/middleware_exceptions/). Report exact test names and failure messages for any differences. If the full runner is unavailable, run the individual test files with unittest and report differences.",
+   "ended_by": "report",
+   "rounds": 14,
+   "report": {
+    "summary": "Ran Django's own test modules on both trees with the repo's own runner (`tests/runtests.py`, `--parallel 1`; the buggy tree was run via a wrapper that puts /tmp/sdsl_work/buggy_repo and its tests/ dir on sys.path and chdirs there, and it printed `USING DJANGO: /tmp/sdsl_work/buggy_repo/django/__init__.py`).\n\nSelection A \u2014 `handlers middleware middleware_exceptions` (162 tests):\n- BUGGY: exit 0, \"Ran 162 tests ... OK\" (includes `middleware_exceptions.tests.AsyncMiddlewareTests.test_process_template_response ... ok` and `test_process_template_response_returns_none ... ok`).\n- CANDIDATE: exit 1, \"Ran 162 tests ... FAILED (errors=2)\".\n\nSelection B \u2014 `handlers middleware middleware_exceptions asgi test_client deprecation async` (283 tests):\n- BUGGY: exit 0, \"Ran 283 tests in 2.661s ... OK\".\n- CANDIDATE: exit 1, \"Ran 283 tests in 2.703s ... FAILED (errors=2)\".\n\nThe two regressions (pass on buggy, fail on candidate) are exactly:\n1. `middleware_exceptions.tests.AsyncMiddlewareTests.test_process_template_response` \u2014 ERROR, `AttributeError: 'function' object has no attribute '__self__'` raised at `/testbed/django/core/handlers/base.py\", line 264, in _get_response_async` (`middleware_method.__self__.__class__.__name__`), reached via `django/core/handlers/exception.py:38` and `tests/middleware_exceptions/tests.py:293`.\n2. `middleware_exceptions.tests.AsyncMiddlewareTests.test_process_template_response_returns_none` \u2014 ERROR, same `AttributeError: 'function' object has no attribute '__self__'` at base.py:264, reached from `tests/middleware_exceptions/tests.py:309`.\n\nBoth tests use middleware with `async def process_template_response` (`AsyncTemplateResponseMiddleware`, `AsyncNoTemplateResponseMiddleware` in tests/middleware_exceptions/middleware.py:69-91), i.e. the candidate's `adapt_method_mode` returns the plain `wrapper` function, which has no `__self__`. Note the second test also loses its intended assertion: instead of the expected `ValueError(\"AsyncNoTemplateResponseMiddleware.process_template_response didn't return an HttpResponse object. It returned None instead.\")` it now dies with AttributeError.\n\nNo test was found that fails on buggy and passes on candidate in these selections (buggy was fully green in both runs).",
+    "evidence_ids": [
+     "E20",
+     "E21",
+     "E22",
+     "E23",
+     "E24",
+     "E25"
+    ]
+   },
+   "summary": "Ran Django's own test modules on both trees with the repo's own runner (`tests/runtests.py`, `--parallel 1`; the buggy tree was run via a wrapper that puts /tmp/sdsl_work/buggy_repo and its tests/ dir on sys.path and chdirs there, and it printed `USING DJANGO: /tmp/sdsl_work/buggy_repo/django/__init__.py`).\n\nSelection A \u2014 `handlers middleware middleware_exceptions` (162 tests):\n- BUGGY: exit 0, \"Ran 162 tests ... OK\" (includes `middleware_exceptions.tests.AsyncMiddlewareTests.test_process_template_response ... ok` and `test_process_template_response_returns_none ... ok`).\n- CANDIDATE: exit 1, \"Ran 162 tests ... FAILED (errors=2)\".\n\nSelection B \u2014 `handlers middleware middleware_exceptions asgi test_client deprecation async` (283 tests):\n- BUGGY: exit 0, \"Ran 283 tests in 2.661s ... OK\".\n- CANDIDATE: exit 1, \"Ran 283 tests in 2.703s ... FAILED (errors=2)\".\n\nThe two regressions (pass on buggy, fail on candidate) are exactly:\n1. `middleware_exceptions.tests.AsyncMiddlewareTests.test_process_template_response` \u2014 ERROR, `AttributeError: 'function' object has no attribute '__self__'` raised at `/testbed/django/core/handlers/base.py\", line 264, in _get_response_async` (`middleware_method.__self__.__class__.__name__`), reached via `django/core/handlers/exception.py:38` and `tests/middleware_exceptions/tests.py:293`.\n2. `middleware_exceptions.tests.AsyncMiddlewareTests.test_process_template_response_returns_none` \u2014 ERROR, same `AttributeError: 'function' object has no attribute '__self__'` at base.py:264, reached from `tests/middleware_exceptions/tests.py:309`.\n\nBoth tests use middleware with `async def process_template_response` (`AsyncTemplateResponseMiddleware`, `AsyncNoTemplateResponseMiddleware` in tests/middleware_exceptions/middleware.py:69-91), i.e. the candidate's `adapt_method_mode` returns the plain `wrapper` function, which has no `__self__`. Note the second test also loses its intended assertion: instead of the expected `ValueError(\"AsyncNoTemplateResponseMiddleware.process_template_response didn't return an HttpResponse object. It returned None instead.\")` it now dies with AttributeError.\n\nNo test was found that fails on buggy and passes on candidate in these selections (buggy was fully green in both runs).",
+   "unclear": null,
+   "evidence": [
+    {
+     "id": "E20",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C100",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "handlers",
+       "middleware",
+       "middleware_exceptions",
+       "asgi",
+       "test_client",
+       "deprecation",
+       "async",
+       "--verbosity",
+       "1",
+       "--parallel",
+       "1"
+      ],
+      "script": "/tmp/sdsl_work/run_buggy_tests.py",
+      "timeout": 1200
+     },
+     "content": "$ python /tmp/sdsl_work/run_buggy_tests.py handlers middleware middleware_exceptions asgi test_client deprecation async --verbosity 1 --parallel 1\nexit code: 0\n--- stdout ---\nUSING DJANGO: /tmp/sdsl_work/buggy_repo/django/__init__.py\nTesting against Django installed in '/tmp/sdsl_work/buggy_repo/django'\nSystem check identified no issues (0 silenced).\n\n--- stderr ---\nCreating test database for alias 'default'...\n........................................................................................................................................................................................................................................./opt/miniconda3/envs/testbed/lib/python3.6/site-packages/asgiref/sync.py:125: UserWarning: async_to_sync was passed a non-async-marked callable\n  warnings.warn(\"async_to_sync was passed a non-async-marked callable\")\n..................................................\n----------------------------------------------------------------------\nRan 283 tests in 2.661s\n\nOK\nDestroying test database for alias 'default'...",
+     "note": "BUGGY version (/tmp/sdsl_work/buggy_repo) run through its own tests/runtests.py with sys.path pointing at the buggy tree: 283 tests across handlers, middleware, middleware_exceptions, asgi, test_client, deprecation, async \u2014 all OK, zero failures/errors.",
+     "round": 14,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E21",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C101",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "handlers",
+       "middleware",
+       "middleware_exceptions",
+       "asgi",
+       "test_client",
+       "deprecation",
+       "async",
+       "--verbosity",
+       "1",
+       "--parallel",
+       "1"
+      ],
+      "script": "tests/runtests.py",
+      "timeout": 1200
+     },
+     "content": "$ python tests/runtests.py handlers middleware middleware_exceptions asgi test_client deprecation async --verbosity 1 --parallel 1\nexit code: 1\n--- stdout ---\nTesting against Django installed in '/testbed/django'\nSystem check identified no issues (0 silenced).\n\n--- stderr ---\nCreating test database for alias 'default'...\n.............................................................................................................................................................................................................................EE........../opt/miniconda3/envs/testbed/lib/python3.6/site-packages/asgiref/sync.py:125: UserWarning: async_to_sync was passed a non-async-marked callable\n  warnings.warn(\"async_to_sync was passed a non-async-marked callable\")\n..................................................\n======================================================================\nERROR: test_process_template_response (middleware_exceptions.tests.AsyncMiddlewareTests)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/opt/miniconda3/envs/testbed/lib/python3.6/site-packages/asgiref/sync.py\", line 223, in __call__\n    return call_result.result()\n  File \"/opt/miniconda3/envs/testbed/lib/python3.6/concurrent/futures/_base.py\", line 425, in result\n    return self.__get_result()\n  File \"/opt/miniconda3/envs/testbed/lib/python3.6/concurrent/futures/_base.py\", line 384, in __get_result\n    raise self._exception\n  File \"/opt/miniconda3/envs/testbed/lib/python3.6/site-packages/asgiref/sync.py\", line 292, in main_wrap\n    result = await self.awaitable(*args, **kwargs)\n  File \"/testbed/django/test/utils.py\", line 381, in inner\n    return await func(*args, **kwargs)\n  File \"/testbed/tests/middleware_exceptions/tests.py\", line 293, in test_process_template_response\n    '/middleware_exceptions/template_response/'\n  File \"/testbed/django/test/client.py\", line 902, in request\n    self.check_exception(response)\n  File \"/testbed/django/test/client.py\", line 574, in check_exception\n    raise exc_value\n  File \"/opt/miniconda3/envs/testbed/lib/python3.6/site-packages/asgiref/sync.py\", line 482, in thread_handler\n    raise exc_info[1]\n  File \"/testbed/django/core/handlers/exception.py\", line 38, in inner\n    response = await get_response(request)\n  File \"/testbed/django/core/handlers/base.py\", line 264, in _get_response_async\n    middleware_method.__self__.__class__.__name__,\nAttributeError: 'function' object has no attribute '__self__'\n\n======================================================================\nERROR: test_process_template_response_returns_none (middleware_exceptions.tests.AsyncMiddlewareTests)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/opt/miniconda3/envs/testbed/lib/python3.6/site-packages/asgiref/sync.py\", line 223, in __call__\n    return call_result.result()\n  File \"/opt/miniconda3/envs/testbed/lib/python3.6/concurrent/futures/_base.py\", line 425, in result\n    return self.__get_result()\n  File \"/opt/miniconda3/envs/testbed/lib/python3.6/concurrent/futures/_base.py\", line 384, in __get_result\n    raise self._exception\n  File \"/opt/miniconda3/envs/testbed/lib/python3.6/site-packages/asgiref/sync.py\", line 292, in main_wrap\n    result = await self.awaitable(*args, **kwargs)\n  File \"/testbed/django/test/utils.py\", line 381, in inner\n    return await func(*args, **kwargs)\n  File \"/testbed/tests/middleware_exceptions/tests.py\", line 309, in test_process_template_response_returns_none\n    await self.async_client.get('/middleware_exceptions/template_response/')\n  File \"/testbed/django/test/client.py\", line 902, in request\n    self.check_exception(response)\n  File \"/testbed/django/test/client.py\", line 574, in check_exception\n    raise exc_value\n  File \"/opt/miniconda3/envs/testbed/lib/python3.6/site-packages/asgiref/sync.py\", line 482, in thread_handler\n    raise exc_info[1]\n  File \"/testbed/django/core/handlers/exception.py\", line 38, in inner\n    response = await get_response(request)\n  File \"/testbed/django/core/handlers/base.py\", line 264, in _get_response_async\n    middleware_method.__self__.__class__.__name__,\nAttributeError: 'function' object has no attribute '__self__'\n\n----------------------------------------------------------------------\nRan 283 tests in 2.703s\n\nFAILED (errors=2)\nDestroying test database for alias 'default'...",
+     "note": "Candidate (/testbed), identical test selection and same 283 tests: 2 errors, both AttributeError: 'function' object has no attribute '__self__' at django/core/handlers/base.py:264 in _get_response_async. No test fails on buggy that passes on candidate (buggy was fully green).",
+     "round": 14,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E22",
+     "kind": "code",
+     "role": "specification",
+     "file": "tests/middleware_exceptions/tests.py",
+     "start_line": 286,
+     "end_line": 309,
+     "content": "@override_settings(ROOT_URLCONF='middleware_exceptions.urls')\nclass AsyncMiddlewareTests(SimpleTestCase):\n    @override_settings(MIDDLEWARE=[\n        'middleware_exceptions.middleware.AsyncTemplateResponseMiddleware',\n    ])\n    async def test_process_template_response(self):\n        response = await self.async_client.get(\n            '/middleware_exceptions/template_response/'\n        )\n        self.assertEqual(\n            response.content,\n            b'template_response OK\\nAsyncTemplateResponseMiddleware',\n        )\n\n    @override_settings(MIDDLEWARE=[\n        'middleware_exceptions.middleware.AsyncNoTemplateResponseMiddleware',\n    ])\n    async def test_process_template_response_returns_none(self):\n        msg = (\n            \"AsyncNoTemplateResponseMiddleware.process_template_response \"\n            \"didn't return an HttpResponse object. It returned None instead.\"\n        )\n        with self.assertRaisesMessage(ValueError, msg):\n            await self.async_client.get('/middleware_exceptions/template_response/')",
+     "note": "The two failing tests: AsyncMiddlewareTests.test_process_template_response (MIDDLEWARE = AsyncTemplateResponseMiddleware, expects rendered content) and test_process_template_response_returns_none (MIDDLEWARE = AsyncNoTemplateResponseMiddleware, expects ValueError naming the middleware). Both drive the async client path.",
+     "round": 14
+    },
+    {
+     "id": "E23",
+     "kind": "code",
+     "role": "specification",
+     "file": "tests/middleware_exceptions/middleware.py",
+     "start_line": 69,
+     "end_line": 91,
+     "content": "@async_only_middleware\nclass AsyncTemplateResponseMiddleware(BaseMiddleware):\n    async def process_template_response(self, request, response):\n        response.context_data['mw'].append(self.__class__.__name__)\n        return response\n\n\nclass LogMiddleware(BaseMiddleware):\n    def __call__(self, request):\n        response = self.get_response(request)\n        log.append((response.status_code, response.content))\n        return response\n\n\nclass NoTemplateResponseMiddleware(BaseMiddleware):\n    def process_template_response(self, request, response):\n        return None\n\n\n@async_only_middleware\nclass AsyncNoTemplateResponseMiddleware(BaseMiddleware):\n    async def process_template_response(self, request, response):\n        return None",
+     "note": "The middleware used by the failing tests: AsyncTemplateResponseMiddleware and AsyncNoTemplateResponseMiddleware, both with `async def process_template_response` \u2014 exactly the case where the candidate's adapt_method_mode returns the plain `wrapper` function lacking __self__.",
+     "round": 14
+    },
+    {
+     "id": "E24",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C95",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "handlers",
+       "middleware",
+       "middleware_exceptions",
+       "--verbosity",
+       "2",
+       "--parallel",
+       "1"
+      ],
+      "script": "/tmp/sdsl_work/run_buggy_tests.py",
+      "timeout": 900
+     },
+     "content": "$ python /tmp/sdsl_work/run_buggy_tests.py handlers middleware middleware_exceptions --verbosity 2 --parallel 1\nexit code: 0\n--- stdout ---\nUSING DJANGO: /tmp/sdsl_work/buggy_repo/django/__init__.py\nTesting against Django installed in '/tmp/sdsl_work/buggy_repo/django'",
+     "note": "BUGGY version, narrower selection (handlers middleware middleware_exceptions): exit code 0. The run's tail (same result) reported \"Ran 162 tests ... OK\", including middleware_exceptions.tests.AsyncMiddlewareTests.test_process_template_response ... ok and test_process_template_response_returns_none ... ok.",
+     "round": 14,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E25",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C96",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "handlers",
+       "middleware",
+       "middleware_exceptions",
+       "--verbosity",
+       "1",
+       "--parallel",
+       "1"
+      ],
+      "script": "tests/runtests.py",
+      "timeout": 900
+     },
+     "content": "$ python tests/runtests.py handlers middleware middleware_exceptions --verbosity 1 --parallel 1\nexit code: 1\n--- stdout ---\nTesting against Django installed in '/testbed/django'\nSystem check identified no issues (0 silenced).\n\n--- stderr ---\nCreating test database for alias 'default'...\n....................................................................................................................................EE........../opt/miniconda3/envs/testbed/lib/python3.6/site-packages/asgiref/sync.py:125: UserWarning: async_to_sync was passed a non-async-marked callable\n  warnings.warn(\"async_to_sync was passed a non-async-marked callable\")\n..................\n======================================================================\nERROR: test_process_template_response (middleware_exceptions.tests.AsyncMiddlewareTests)",
+     "note": "Candidate, narrower selection: exit code 1 with the same two errors (the run reported \"Ran 162 tests ... FAILED (errors=2)\").",
+     "round": 14,
+     "exercises": "real_code"
+    }
+   ],
+   "new_evidence_ids": [
+    "E20",
+    "E21",
+    "E22",
+    "E23",
+    "E24",
+    "E25"
+   ],
+   "errors": [],
+   "seconds": 58.9
+  },
+  {
+   "request": "Two things:\n\n(1) Search the tests/ directory of the candidate (/testbed) for any test that asserts the message 'Response is still a coroutine' or otherwise depends on BaseHandler._get_response_async raising RuntimeError for a coroutine response. Report file:line and whether that test still passes on the candidate.\n\n(2) Run a broader Django test selection on BOTH /tmp/sdsl_work/buggy_repo and /testbed and report every test that passes on buggy but fails/errors on candidate (and vice versa). Use the repo runner: `python tests/runtests.py handlers middleware middleware_exceptions asgi test_client deprecation async view_tests csrf_tests cache --parallel 1`. If some module names don't exist, adapt. Report exact test ids and error messages for differences only.",
+   "ended_by": "report",
+   "rounds": 15,
+   "report": {
+    "summary": "(1) No test in the candidate's tests/ (or the buggy tree's tests/) asserts 'Response is still a coroutine' or otherwise depends on `_get_response_async` raising RuntimeError for a coroutine response. A whole-repo grep for the string 'still a coroutine' finds exactly one hit, and it is in the buggy source, not in tests: `/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:272: raise RuntimeError('Response is still a coroutine.')`. In the candidate that line is gone (replaced by `response = await response` at django/core/handlers/base.py:281-282), and the candidate tree has zero occurrences of the string anywhere. The nearest related test is `handlers.tests.AsyncHandlerRequestTests.test_unawaited_response` (tests/handlers/tests.py:270-278), which asserts the *ValueError* \"\u2026returned an unawaited coroutine instead\u2026\" from `check_response` (base.py:321-326) \u2014 that test still passes on the candidate (verified in the targeted run: `test_unawaited_response (handlers.tests.AsyncHandlerRequestTests) ... ok`). So no test covers the removed RuntimeError, and nothing regresses from that specific change.\n\n(2) Broader selection `handlers middleware middleware_exceptions asgi test_client deprecation async view_tests csrf_tests cache --parallel 1` (all module names exist):\n- BUGGY (/tmp/sdsl_work/buggy_repo): exit 0 \u2014 \"Ran 1001 tests in 78.205s / OK (skipped=119)\".\n- CANDIDATE (/testbed): exit 1 \u2014 \"Ran 1001 tests in 77.611s / FAILED (errors=2, skipped=119)\".\nThe only differences (pass on buggy \u2192 error on candidate) are the same two tests:\n1. `middleware_exceptions.tests.AsyncMiddlewareTests.test_process_template_response` \u2014 ERROR: `AttributeError: 'function' object has no attribute '__self__'` at `/testbed/django/core/handlers/base.py\", line 264, in _get_response_async` (`middleware_method.__self__.__class__.__name__`), reached via `django/core/handlers/exception.py:38` and `tests/middleware_exceptions/tests.py:293`.\n2. `middleware_exceptions.tests.AsyncMiddlewareTests.test_process_template_response_returns_none` \u2014 ERROR: same `AttributeError: 'function' object has no attribute '__self__'` at base.py:264, reached from `tests/middleware_exceptions/tests.py:309`.\nA targeted run of just `handlers.tests.AsyncHandlerRequestTests middleware_exceptions.tests.AsyncMiddlewareTests` confirms the split: buggy \"Ran 11 tests ... OK\" (both template-response tests ok), candidate \"Ran 11 tests ... FAILED (errors=2)\" with the same two AttributeErrors; the other 9 tests in those classes pass on both. No test was found that fails on buggy and passes on candidate in this selection.",
+    "evidence_ids": [
+     "C113",
+     "C121",
+     "C104",
+     "C120",
+     "C122",
+     "C118",
+     "C119"
+    ]
+   },
+   "summary": "(1) No test in the candidate's tests/ (or the buggy tree's tests/) asserts 'Response is still a coroutine' or otherwise depends on `_get_response_async` raising RuntimeError for a coroutine response. A whole-repo grep for the string 'still a coroutine' finds exactly one hit, and it is in the buggy source, not in tests: `/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:272: raise RuntimeError('Response is still a coroutine.')`. In the candidate that line is gone (replaced by `response = await response` at django/core/handlers/base.py:281-282), and the candidate tree has zero occurrences of the string anywhere. The nearest related test is `handlers.tests.AsyncHandlerRequestTests.test_unawaited_response` (tests/handlers/tests.py:270-278), which asserts the *ValueError* \"\u2026returned an unawaited coroutine instead\u2026\" from `check_response` (base.py:321-326) \u2014 that test still passes on the candidate (verified in the targeted run: `test_unawaited_response (handlers.tests.AsyncHandlerRequestTests) ... ok`). So no test covers the removed RuntimeError, and nothing regresses from that specific change.\n\n(2) Broader selection `handlers middleware middleware_exceptions asgi test_client deprecation async view_tests csrf_tests cache --parallel 1` (all module names exist):\n- BUGGY (/tmp/sdsl_work/buggy_repo): exit 0 \u2014 \"Ran 1001 tests in 78.205s / OK (skipped=119)\".\n- CANDIDATE (/testbed): exit 1 \u2014 \"Ran 1001 tests in 77.611s / FAILED (errors=2, skipped=119)\".\nThe only differences (pass on buggy \u2192 error on candidate) are the same two tests:\n1. `middleware_exceptions.tests.AsyncMiddlewareTests.test_process_template_response` \u2014 ERROR: `AttributeError: 'function' object has no attribute '__self__'` at `/testbed/django/core/handlers/base.py\", line 264, in _get_response_async` (`middleware_method.__self__.__class__.__name__`), reached via `django/core/handlers/exception.py:38` and `tests/middleware_exceptions/tests.py:293`.\n2. `middleware_exceptions.tests.AsyncMiddlewareTests.test_process_template_response_returns_none` \u2014 ERROR: same `AttributeError: 'function' object has no attribute '__self__'` at base.py:264, reached from `tests/middleware_exceptions/tests.py:309`.\nA targeted run of just `handlers.tests.AsyncHandlerRequestTests middleware_exceptions.tests.AsyncMiddlewareTests` confirms the split: buggy \"Ran 11 tests ... OK\" (both template-response tests ok), candidate \"Ran 11 tests ... FAILED (errors=2)\" with the same two AttributeErrors; the other 9 tests in those classes pass on both. No test was found that fails on buggy and passes on candidate in this selection.",
+   "unclear": null,
+   "evidence": [
+    {
+     "id": "C104",
+     "kind": "tool_result",
+     "tool": "search_code",
+     "tool_args": {
+      "c": "unawaited coroutine"
+     },
+     "content": "Found 2 code matches for 'unawaited coroutine'.\n\ndjango/core/handlers/base.py:321|         elif asyncio.iscoroutine(response):\ndjango/core/handlers/base.py:322|             raise ValueError(\ndjango/core/handlers/base.py:323|                 \"%s didn't return an HttpResponse object. It returned an \"\ndjango/core/handlers/base.py:324|                 \"unawaited coroutine instead. You may need to add an 'await' \"\ndjango/core/handlers/base.py:325|                 \"into your view.\" % name\ndjango/core/handlers/base.py:326|             )\ndjango/core/handlers/base.py:327| \n\ntests/handlers/views.py:53| \ntests/handlers/views.py:54| class CoroutineClearingView:\ntests/handlers/views.py:55|     def __call__(self, request):\ntests/handlers/views.py:56|         \"\"\"Return an unawaited coroutine (common error for async views).\"\"\"\ntests/handlers/views.py:57|         # Store coroutine to suppress 'unawaited' warning message\ntests/handlers/views.py:58|         self._unawaited_coroutine = asyncio.sleep(0)\ntests/handlers/views.py:59|         return self._unawaited_coroutine"
+    },
+    {
+     "id": "C113",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/grep_still_coroutine.py"
+     },
+     "content": "$ python /tmp/sdsl_work/grep_still_coroutine.py \nexit code: 0\n--- stdout ---\n=== /testbed ===\nno matches for 'still a coroutine' / 'Response is still' in tests/\nwhole-repo matches for 'still a coroutine':\n\n=== /tmp/sdsl_work/buggy_repo ===\nno matches for 'still a coroutine' / 'Response is still' in tests/\nwhole-repo matches for 'still a coroutine':\n  /tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:272:             raise RuntimeError('Response is still a coroutine.')\n\n\n--- stderr ---\n"
+    },
+    {
+     "id": "C118",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "handlers",
+       "middleware",
+       "middleware_exceptions",
+       "asgi",
+       "test_client",
+       "deprecation",
+       "async",
+       "view_tests",
+       "csrf_tests",
+       "cache",
+       "--parallel",
+       "1",
+       "--verbosity",
+       "1"
+      ],
+      "script": "/tmp/sdsl_work/run_buggy_tests.py",
+      "timeout": 1800
+     },
+     "content": "$ python /tmp/sdsl_work/run_buggy_tests.py handlers middleware middleware_exceptions asgi test_client deprecation async view_tests csrf_tests cache --parallel 1 --verbosity 1\nexit code: 0\n--- stdout ---\nUSING DJANGO: /tmp/sdsl_work/buggy_repo/django/__init__.py\nTesting against Django installed in '/tmp/sdsl_work/buggy_repo/django'\nSystem check identified no issues (0 silenced).\n\n--- stderr ---\nCreating test database for alias 'default'...\nCreating test database for alias 'other'...\n..............................................................................................................................................................................................................................................................................................sssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss................................................................................................................................................/opt/miniconda3/envs/testbed/lib/python3.6/site-packages/asgiref/sync.py:125: UserWarning: async_to_sync was passed a non-async-marked callable\n  warnings.warn(\"async_to_sync was passed a non-async-marked callable\")\n...............................................................................................................................................................ss.....................................................................................................................................................................................................................................................................................................\n----------------------------------------------------------------------\nRan 1001 tests in 78.205s\n\nOK (skipped=119)\nDestroying test database for alias 'default'...\nDestroying test database for alias 'other'...\n"
+    },
+    {
+     "id": "C119",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "handlers",
+       "middleware",
+       "middleware_exceptions",
+       "asgi",
+       "test_client",
+       "deprecation",
+       "async",
+       "view_tests",
+       "csrf_tests",
+       "cache",
+       "--parallel",
+       "1",
+       "--verbosity",
+       "1"
+      ],
+      "script": "tests/runtests.py",
+      "timeout": 1800
+     },
+     "content": "$ python tests/runtests.py handlers middleware middleware_exceptions asgi test_client deprecation async view_tests csrf_tests cache --parallel 1 --verbosity 1\nexit code: 1\n--- stdout ---\nTesting against Django installed in '/testbed/django'\nSystem check identified no issues (0 silenced).\n\n--- stderr ---\nCreating test database for alias 'default'...\nCreating test database for alias 'other'...\n..............................................................................................................................................................................................................................................................................................sssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss....................................................................................................................................EE........../opt/miniconda3/envs/testbed/lib/python3.6/site-packages/asgiref/sync.py:125: UserWarning: async_to_sync was passed a non-async-marked callable\n  warnings.warn(\"async_to_sync was passed a non-async-marked callable\")\n...............................................................................................................................................................ss.....................................................................................................................................................................................................................................................................................................\n======================================================================\nERROR: test_process_template_response (middleware_exceptions.tests.AsyncMiddlewareTests)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/opt/miniconda3/envs/testbed/lib/python3.6/site-packages/asgiref/sync.py\", line 223, in __call__\n    return call_result.result()\n  File \"/opt/miniconda3/envs/testbed/lib/python3.6/concurrent/futures/_base.py\", line 425, in result\n    return self.__get_result()\n  File \"/opt/miniconda3/envs/testbed/lib/python3.6/concurrent/futures/_base.py\", line 384, in __get_result\n    raise self._exception\n  File \"/opt/miniconda3/envs/testbed/lib/python3.6/site-packages/asgiref/sync.py\", line 292, in main_wrap\n    result = await self.awaitable(*args, **kwargs)\n  File \"/testbed/django/test/utils.py\", line 381, in inner\n    return await func(*args, **kwargs)\n  File \"/testbed/tests/middleware_exceptions/tests.py\", line 293, in test_process_template_response\n    '/middleware_exceptions/template_response/'\n  File \"/testbed/django/test/client.py\", line 902, in request\n    self.check_exception(response)\n  File \"/testbed/django/test/client.py\", line 574, in check_exception\n    raise exc_value\n  File \"/opt/miniconda3/envs/testbed/lib/python3.6/site-packages/asgiref/sync.py\", line 482, in thread_handler\n    raise exc_info[1]\n  File \"/testbed/django/core/handlers/exception.py\", line 38, in inner\n    response = await get_response(request)\n  File \"/testbed/django/core/handlers/base.py\", line 264, in _get_response_async\n    middleware_method.__self__.__class__.__name__,\nAttributeError: 'function' object has no attribute '__self__'\n\n======================================================================\nERROR: test_process_template_response_returns_none (middleware_exceptions.tests.AsyncMiddlewareTests)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/opt/miniconda3/envs/testbed/lib/python3.6/site-packages/asgiref/sync.py\", line 223, in __call__\n    return call_result.result()\n  File \"/opt/miniconda3/envs/testbed/lib/python3.6/concurrent/futures/_base.py\", line 425, in result\n    return self.__get_result()\n  File \"/opt/miniconda3/envs/testbed/lib/python3.6/concurrent/futures/_base.py\", line 384, in __get_result\n    raise self._exception\n  File \"/opt/miniconda3/envs/testbed/lib/python3.6/site-packages/asgiref/sync.py\", line 292, in main_wrap\n    result = await self.awaitable(*args, **kwargs)\n  File \"/testbed/django/test/utils.py\", line 381, in inner\n    return await func(*args, **kwargs)\n  File \"/testbed/tests/middleware_exceptions/tests.py\", line 309, in test_process_template_response_returns_none\n    await self.async_client.get('/middleware_exceptions/template_response/')\n  File \"/testbed/django/test/client.py\", line 902, in request\n    self.check_exception(response)\n  File \"/testbed/django/test/client.py\", line 574, in check_exception\n    raise exc_value\n  File \"/opt/miniconda3/envs/testbed/lib/python3.6/site-packages/asgiref/sync.py\", line 482, in thread_handler\n    raise exc_info[1]\n  File \"/testbed/django/core/handlers/exception.py\", line 38, in inner\n    response = await get_response(request)\n  File \"/testbed/django/core/handlers/base.py\", line 264, in _get_response_async\n    middleware_method.__self__.__class__.__name__,\nAttributeError: 'function' object has no attribute '__self__'\n\n----------------------------------------------------------------------\nRan 1001 tests in 77.611s\n\nFAILED (errors=2, skipped=119)\nDestroying test database for alias 'default'...\nDestroying test database for alias 'other'...\n"
+    },
+    {
+     "id": "C120",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "handlers.tests.AsyncHandlerRequestTests",
+       "middleware_exceptions.tests.AsyncMiddlewareTests",
+       "--parallel",
+       "1",
+       "--verbosity",
+       "2"
+      ],
+      "script": "tests/runtests.py",
+      "timeout": 600
+     },
+     "content": "$ python tests/runtests.py handlers.tests.AsyncHandlerRequestTests middleware_exceptions.tests.AsyncMiddlewareTests --parallel 1 --verbosity 2\nexit code: 1\n--- stdout ---\nTesting against Django installed in '/testbed/django'\nImporting application handlers\nImporting application middleware_exceptions\nSkipping setup of unused database(s): default, other.\nSystem check identified no issues (0 silenced).\n\n--- stderr ---\ntest_async_view (handlers.tests.AsyncHandlerRequestTests)\nCalling an async view down the asynchronous path. ... ok\ntest_no_response (handlers.tests.AsyncHandlerRequestTests) ... ok\ntest_suspiciousop_in_view_returns_400 (handlers.tests.AsyncHandlerRequestTests) ... ok\ntest_sync_view (handlers.tests.AsyncHandlerRequestTests)\nCalling a sync view down the asynchronous path. ... ok\ntest_unawaited_response (handlers.tests.AsyncHandlerRequestTests) ... ok\ntest_exception_in_async_render_passed_to_process_exception (middleware_exceptions.tests.AsyncMiddlewareTests) ... ok\ntest_exception_in_render_passed_to_process_exception (middleware_exceptions.tests.AsyncMiddlewareTests) ... ok\ntest_process_template_response (middleware_exceptions.tests.AsyncMiddlewareTests) ... ERROR\ntest_process_template_response_returns_none (middleware_exceptions.tests.AsyncMiddlewareTests) ... ERROR\ntest_process_view_return_response (middleware_exceptions.tests.AsyncMiddlewareTests) ... ok\ntest_view_exception_handled_by_process_exception (middleware_exceptions.tests.AsyncMiddlewareTests) ... ok\n\n======================================================================\nERROR: test_process_template_response (middleware_exceptions.tests.AsyncMiddlewareTests)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/opt/miniconda3/envs/testbed/lib/python3.6/site-packages/asgiref/sync.py\", line 223, in __call__\n    return call_result.result()\n  File \"/opt/miniconda3/envs/testbed/lib/python3.6/concurrent/futures/_base.py\", line 425, in result\n    return self.__get_result()\n  File \"/opt/miniconda3/envs/testbed/lib/python3.6/concurrent/futures/_base.py\", line 384, in __get_result\n    raise self._exception\n  File \"/opt/miniconda3/envs/testbed/lib/python3.6/site-packages/asgiref/sync.py\", line 292, in main_wrap\n    result = await self.awaitable(*args, **kwargs)\n  File \"/testbed/django/test/utils.py\", line 381, in inner\n    return await func(*args, **kwargs)\n  File \"/testbed/tests/middleware_exceptions/tests.py\", line 293, in test_process_template_response\n    '/middleware_exceptions/template_response/'\n  File \"/testbed/django/test/client.py\", line 902, in request\n    self.check_exception(response)\n  File \"/testbed/django/test/client.py\", line 574, in check_exception\n    raise exc_value\n  File \"/opt/miniconda3/envs/testbed/lib/python3.6/site-packages/asgiref/sync.py\", line 482, in thread_handler\n    raise exc_info[1]\n  File \"/testbed/django/core/handlers/exception.py\", line 38, in inner\n    response = await get_response(request)\n  File \"/testbed/django/core/handlers/base.py\", line 264, in _get_response_async\n    middleware_method.__self__.__class__.__name__,\nAttributeError: 'function' object has no attribute '__self__'\n\n======================================================================\nERROR: test_process_template_response_returns_none (middleware_exceptions.tests.AsyncMiddlewareTests)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/opt/miniconda3/envs/testbed/lib/python3.6/site-packages/asgiref/sync.py\", line 223, in __call__\n    return call_result.result()\n  File \"/opt/miniconda3/envs/testbed/lib/python3.6/concurrent/futures/_base.py\", line 425, in result\n    return self.__get_result()\n  File \"/opt/miniconda3/envs/testbed/lib/python3.6/concurrent/futures/_base.py\", line 384, in __get_result\n    raise self._exception\n  File \"/opt/miniconda3/envs/testbed/lib/python3.6/site-packages/asgiref/sync.py\", line 292, in main_wrap\n    result = await self.awaitable(*args, **kwargs)\n  File \"/testbed/django/test/utils.py\", line 381, in inner\n    return await func(*args, **kwargs)\n  File \"/testbed/tests/middleware_exceptions/tests.py\", line 309, in test_process_template_response_returns_none\n    await self.async_client.get('/middleware_exceptions/template_response/')\n  File \"/testbed/django/test/client.py\", line 902, in request\n    self.check_exception(response)\n  File \"/testbed/django/test/client.py\", line 574, in check_exception\n    raise exc_value\n  File \"/opt/miniconda3/envs/testbed/lib/python3.6/site-packages/asgiref/sync.py\", line 482, in thread_handler\n    raise exc_info[1]\n  File \"/testbed/django/core/handlers/exception.py\", line 38, in inner\n    response = await get_response(request)\n  File \"/testbed/django/core/handlers/base.py\", line 264, in _get_response_async\n    middleware_method.__self__.__class__.__name__,\nAttributeError: 'function' object has no attribute '__self__'\n\n----------------------------------------------------------------------\nRan 11 tests in 0.184s\n\nFAILED (errors=2)\n"
+    },
+    {
+     "id": "C121",
+     "kind": "tool_result",
+     "tool": "get_source",
+     "tool_args": {
+      "end": 280,
+      "file": "/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py",
+      "start": 262
+     },
+     "content": "/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:262|             except Exception as e:\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:263|                 response = await sync_to_async(\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:264|                     self.process_exception_by_middleware,\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:265|                     thread_sensitive=True,\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:266|                 )(e, request)\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:267|                 if response is None:\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:268|                     raise\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:269| \n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:270|         # Make sure the response is not a coroutine\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:271|         if asyncio.iscoroutine(response):\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:272|             raise RuntimeError('Response is still a coroutine.')\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:273|         return response\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:274| \n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:275|     def resolve_request(self, request):\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:276|         \"\"\"\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:277|         Retrieve/set the urlconf for the request. Return the view resolved,\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:278|         with its args and kwargs.\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:279|         \"\"\"\n/tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:280|         # Work out the resolver."
+    },
+    {
+     "id": "C122",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "handlers.tests.AsyncHandlerRequestTests",
+       "middleware_exceptions.tests.AsyncMiddlewareTests",
+       "--parallel",
+       "1",
+       "--verbosity",
+       "2"
+      ],
+      "script": "/tmp/sdsl_work/run_buggy_tests.py",
+      "timeout": 600
+     },
+     "content": "$ python /tmp/sdsl_work/run_buggy_tests.py handlers.tests.AsyncHandlerRequestTests middleware_exceptions.tests.AsyncMiddlewareTests --parallel 1 --verbosity 2\nexit code: 0\n--- stdout ---\nUSING DJANGO: /tmp/sdsl_work/buggy_repo/django/__init__.py\nTesting against Django installed in '/tmp/sdsl_work/buggy_repo/django'\nImporting application handlers\nImporting application middleware_exceptions\nSkipping setup of unused database(s): default, other.\nSystem check identified no issues (0 silenced).\n\n--- stderr ---\ntest_async_view (handlers.tests.AsyncHandlerRequestTests)\nCalling an async view down the asynchronous path. ... ok\ntest_no_response (handlers.tests.AsyncHandlerRequestTests) ... ok\ntest_suspiciousop_in_view_returns_400 (handlers.tests.AsyncHandlerRequestTests) ... ok\ntest_sync_view (handlers.tests.AsyncHandlerRequestTests)\nCalling a sync view down the asynchronous path. ... ok\ntest_unawaited_response (handlers.tests.AsyncHandlerRequestTests) ... ok\ntest_exception_in_async_render_passed_to_process_exception (middleware_exceptions.tests.AsyncMiddlewareTests) ... ok\ntest_exception_in_render_passed_to_process_exception (middleware_exceptions.tests.AsyncMiddlewareTests) ... ok\ntest_process_template_response (middleware_exceptions.tests.AsyncMiddlewareTests) ... ok\ntest_process_template_response_returns_none (middleware_exceptions.tests.AsyncMiddlewareTests) ... ok\ntest_process_view_return_response (middleware_exceptions.tests.AsyncMiddlewareTests) ... ok\ntest_view_exception_handled_by_process_exception (middleware_exceptions.tests.AsyncMiddlewareTests) ... ok\n\n----------------------------------------------------------------------\nRan 11 tests in 0.135s\n\nOK\n"
+    }
+   ],
+   "new_evidence_ids": [],
+   "errors": [],
+   "seconds": 201.5
+  },
+  {
+   "request": "Confirm precisely: in the candidate (/testbed), for an async `process_template_response` middleware under ASGI, is the AttributeError at django/core/handlers/base.py:264 caused specifically by `adapt_method_mode` returning the bare `wrapper` closure (which lacks `__self__`), and would the buggy version's adapted entry (the bound method itself) have `__self__`? Also confirm that the candidate's `wrapper` is applied to `process_template_response` entries via load_middleware line 77-80, and that this application is not needed for the reported bug fix (i.e., the reported bug is fixed by the wrapper on the handler chain / exception.py, not by wrapping process_template_response). Give a short, direct answer with file:line references.",
+   "ended_by": "report",
+   "rounds": 4,
+   "report": {
+    "summary": "Yes to all three points.\n\n1) The AttributeError at django/core/handlers/base.py:264 is caused specifically by `adapt_method_mode` returning the bare `wrapper` closure. Candidate `django/core/handlers/base.py:113-124`: the `is_async and method_is_async` branch defines `async def wrapper(*args, **kwargs)` and `return wrapper` \u2014 a plain function with no `functools.wraps` and no `__self__`. Runtime check on the candidate: the entry stored in `_template_response_middleware` is `type=function repr=<function BaseHandler.adapt_method_mode.<locals>.wrapper ...>`, `hasattr __self__: False`, `__qualname__: BaseHandler.adapt_method_mode.<locals>.wrapper`; the request ends `status=500` with `AttributeError: 'function' object has no attribute '__self__'` at base.py:264. The buggy version's adapted entry is the bound method itself: `type=method repr=<bound method AsyncTemplateMW.process_template_response of <...AsyncTemplateMW object...>>`, `hasattr __self__: True`, `__self__ value: <__main__.AsyncTemplateMW object ...>`, and the same request returns `status=200 type=HttpResponse`. (Buggy `adapt_method_mode` has no wrapper branch \u2014 it falls through to `return method` at /tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:122.)\n\n2) Confirmed: the wrapper is applied to `process_template_response` entries at `django/core/handlers/base.py:77-80` \u2014 `self._template_response_middleware.append(self.adapt_method_mode(is_async, mw_instance.process_template_response))`. The failing access is at `django/core/handlers/base.py:256-266` (`response = await middleware_method(request, response)` then `check_response(..., name='%s.process_template_response' % (middleware_method.__self__.__class__.__name__,))`).\n\n3) Confirmed that wrapping `process_template_response` is not needed for the reported bug fix. With the candidate's `adapt_method_mode` patched so that `process_template_response` entries are left as bound methods (wrapper still applied to the handler chain / middleware `__call__`), the run gives: `Dummy.process_template_response: response=Rendered`, `Dummy.process_response: response=HttpResponse`, `RESULT: status=200 type=HttpResponse body=b'rendered-body'`, `template-response entry: method has __self__: True`. So the reported symptom (first middleware's process_response receiving a coroutine) is fixed by the wrapper on the handler chain / `convert_exception_to_response` (base.py:92, 118-124; exception.py:39-41), while wrapping the `process_template_response` entries only introduces the `__self__` AttributeError.",
+    "evidence_ids": [
+     "E26",
+     "E27",
+     "E29",
+     "E30",
+     "E31",
+     "E28"
+    ]
+   },
+   "summary": "Yes to all three points.\n\n1) The AttributeError at django/core/handlers/base.py:264 is caused specifically by `adapt_method_mode` returning the bare `wrapper` closure. Candidate `django/core/handlers/base.py:113-124`: the `is_async and method_is_async` branch defines `async def wrapper(*args, **kwargs)` and `return wrapper` \u2014 a plain function with no `functools.wraps` and no `__self__`. Runtime check on the candidate: the entry stored in `_template_response_middleware` is `type=function repr=<function BaseHandler.adapt_method_mode.<locals>.wrapper ...>`, `hasattr __self__: False`, `__qualname__: BaseHandler.adapt_method_mode.<locals>.wrapper`; the request ends `status=500` with `AttributeError: 'function' object has no attribute '__self__'` at base.py:264. The buggy version's adapted entry is the bound method itself: `type=method repr=<bound method AsyncTemplateMW.process_template_response of <...AsyncTemplateMW object...>>`, `hasattr __self__: True`, `__self__ value: <__main__.AsyncTemplateMW object ...>`, and the same request returns `status=200 type=HttpResponse`. (Buggy `adapt_method_mode` has no wrapper branch \u2014 it falls through to `return method` at /tmp/sdsl_work/buggy_repo/django/core/handlers/base.py:122.)\n\n2) Confirmed: the wrapper is applied to `process_template_response` entries at `django/core/handlers/base.py:77-80` \u2014 `self._template_response_middleware.append(self.adapt_method_mode(is_async, mw_instance.process_template_response))`. The failing access is at `django/core/handlers/base.py:256-266` (`response = await middleware_method(request, response)` then `check_response(..., name='%s.process_template_response' % (middleware_method.__self__.__class__.__name__,))`).\n\n3) Confirmed that wrapping `process_template_response` is not needed for the reported bug fix. With the candidate's `adapt_method_mode` patched so that `process_template_response` entries are left as bound methods (wrapper still applied to the handler chain / middleware `__call__`), the run gives: `Dummy.process_template_response: response=Rendered`, `Dummy.process_response: response=HttpResponse`, `RESULT: status=200 type=HttpResponse body=b'rendered-body'`, `template-response entry: method has __self__: True`. So the reported symptom (first middleware's process_response receiving a coroutine) is fixed by the wrapper on the handler chain / `convert_exception_to_response` (base.py:92, 118-124; exception.py:39-41), while wrapping the `process_template_response` entries only introduces the `__self__` AttributeError.",
+   "unclear": null,
+   "evidence": [
+    {
+     "id": "E26",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C125",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/testbed"
+      ],
+      "script": "/tmp/sdsl_work/tpl_entry_probe.py"
+     },
+     "content": "$ python /tmp/sdsl_work/tpl_entry_probe.py /testbed\nexit code: 0\n--- stdout ---\n--- got_request_exception traceback ---\nRESULT: status=500 type=HttpResponseServerError\nadapted template-response entry: type=function repr=<function BaseHandler.adapt_method_mode.<locals>.wrapper at 0x2ac08d336d90>\n  hasattr __self__: False\n  __self__ value: <MISSING>\n  iscoroutinefunction: True\n  __qualname__: BaseHandler.adapt_method_mode.<locals>.wrapper\n--- stderr ---\nTraceback (most recent call last):\n  File \"/opt/miniconda3/envs/testbed/lib/python3.6/site-packages/asgiref/sync.py\", line 482, in thread_handler\n    raise exc_info[1]\n  File \"/testbed/django/core/handlers/exception.py\", line 38, in inner\n    response = await get_response(request)\n  File \"/testbed/django/core/handlers/base.py\", line 264, in _get_response_async\n    middleware_method.__self__.__class__.__name__,\nAttributeError: 'function' object has no attribute '__self__'",
+     "note": "Candidate: the entry stored in _template_response_middleware for an async process_template_response is literally `BaseHandler.adapt_method_mode.<locals>.wrapper` (a plain function) with hasattr(__self__) == False; the request ends 500 with AttributeError at base.py:264.",
+     "round": 4,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E27",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C126",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/tmp/sdsl_work/buggy_repo"
+      ],
+      "script": "/tmp/sdsl_work/tpl_entry_probe.py"
+     },
+     "content": "$ python /tmp/sdsl_work/tpl_entry_probe.py /tmp/sdsl_work/buggy_repo\nexit code: 0\n--- stdout ---\nRESULT: status=200 type=HttpResponse\nadapted template-response entry: type=method repr=<bound method AsyncTemplateMW.process_template_response of <__main__.AsyncTemplateMW object at 0x2af4390a3c50>>\n  hasattr __self__: True\n  __self__ value: <__main__.AsyncTemplateMW object at 0x2af4390a3c50>\n  iscoroutinefunction: True\n  __qualname__: AsyncTemplateMW.process_template_response",
+     "note": "Buggy version, same scenario: the adapted entry is the bound method itself (type=method) with __self__ present, so base.py:264's `middleware_method.__self__.__class__.__name__` works and the request returns 200.",
+     "round": 4,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E28",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C128",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/no_tpl_wrap_probe.py"
+     },
+     "content": "$ python /tmp/sdsl_work/no_tpl_wrap_probe.py \nexit code: 0\n--- stdout ---\nDummy.process_template_response: response=Rendered\nDummy.process_response: response=HttpResponse\nRESULT: status=200 type=HttpResponse body=b'rendered-body'\ntemplate-response entry: method has __self__: True",
+     "note": "Candidate with adapt_method_mode patched to leave process_template_response entries unwrapped (wrapper still applied to the handler chain / middleware __call__): the async process_template_response runs, the outer sync process_response receives a real HttpResponse, and the request returns 200 with the rendered body \u2014 i.e. the reported bug is fixed without wrapping process_template_response, and the AttributeError disappears.",
+     "round": 4,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E29",
+     "kind": "code",
+     "role": "diagnostic",
+     "file": "django/core/handlers/base.py",
+     "start_line": 77,
+     "end_line": 80,
+     "content": "            if hasattr(mw_instance, 'process_template_response'):\n                self._template_response_middleware.append(\n                    self.adapt_method_mode(is_async, mw_instance.process_template_response),\n                )",
+     "note": "load_middleware lines 77-80: `self._template_response_middleware.append(self.adapt_method_mode(is_async, mw_instance.process_template_response))` \u2014 this is where the candidate's wrapper gets applied to process_template_response entries.",
+     "round": 4
+    },
+    {
+     "id": "E30",
+     "kind": "code",
+     "role": "diagnostic",
+     "file": "django/core/handlers/base.py",
+     "start_line": 113,
+     "end_line": 124,
+     "content": "        if is_async:\n            if not method_is_async:\n                if debug:\n                    logger.debug('Synchronous %s adapted.', name)\n                return sync_to_async(method, thread_sensitive=True)\n            # For async methods in async mode, wrap them to handle coroutines\n            async def wrapper(*args, **kwargs):\n                response = await method(*args, **kwargs)\n                if asyncio.iscoroutine(response):\n                    response = await response\n                return response\n            return wrapper",
+     "note": "Candidate adapt_method_mode: the async/async branch returns the bare local closure `wrapper` (lines 119-124) with no functools.wraps and no __self__; the buggy version has no such branch and returns the bound method unchanged.",
+     "round": 4
+    },
+    {
+     "id": "E31",
+     "kind": "code",
+     "role": "diagnostic",
+     "file": "django/core/handlers/base.py",
+     "start_line": 256,
+     "end_line": 266,
+     "content": "            for middleware_method in self._template_response_middleware:\n                response = await middleware_method(request, response)\n                # Complain if the template response middleware returned None or\n                # an uncalled coroutine.\n                self.check_response(\n                    response,\n                    middleware_method,\n                    name='%s.process_template_response' % (\n                        middleware_method.__self__.__class__.__name__,\n                    )\n                )",
+     "note": "_get_response_async lines 256-266: `response = await middleware_method(request, response)` then check_response(..., name='%s.process_template_response' % (middleware_method.__self__.__class__.__name__,)) \u2014 the __self__ access that fails on the wrapper.",
+     "round": 4
+    }
+   ],
+   "new_evidence_ids": [
+    "E26",
+    "E27",
+    "E28",
+    "E29",
+    "E30",
+    "E31"
+   ],
+   "errors": [],
+   "seconds": 23.6
+  }
+ ],
+ "investigator_notes": {
+  "index_build": "indexed 6948 classes, 23854 functions; 0 files not parsed",
+  "index_build_patched": "indexed 6948 classes, 23854 functions; 0 files not parsed",
+  "benzi": "off: disabled or no local copy at /Users/aratrikabhattacharya/Documents/Rutgers/SnR/SDSL/work/django__django-13344/candidate"
+ },
+ "errors": [
+  "'deepseek/deepseek-v4.1-flash-1017': finish_reason='length', no usable answer; saved to failed/"
+ ],
+ "prompt_version": "desa-reviewer-v3",
+ "prompt_sha256": "a0938a787b59757be4ed81ec6559d3ba9fb9ae5bc66d4b28ccbe6bd2e74c4452",
+ "phase2_run": "20261213-215009",
+ "models": {
+  "reviewer": "deepseek/deepseek-v4.1-flash-1017",
+  "investigator": "deepseek/deepseek-v4.1-flash-1017"
+ },
+ "seconds": 1524.6,
+ "llm_totals": {
+  "calls": 122,
+  "cached_calls": 0,
+  "prompt_tokens": 7761558,
+  "completion_tokens": 307813,
+  "reasoning_tokens": 286173,
+  "cost_usd": 0.10638395599999997,
+  "failures": 1,
+  "retries": 0,
+  "seconds_waiting": 0.0,
+  "provider_mismatches": 0,
+  "loops_aborted": 0,
+  "loop_seconds": 0.0,
+  "served_providers": {
+   "Relace": 122
+  },
+  "by_role": {
+   "desa_reviewer": {
+    "calls": 11,
+    "cached_calls": 0,
+    "prompt_tokens": 736826,
+    "completion_tokens": 200683,
+    "cost_usd": 0.034211820000000004
+   },
+   "desa_investigator": {
+    "calls": 111,
+    "cached_calls": 0,
+    "prompt_tokens": 7024732,
+    "completion_tokens": 107130,
+    "cost_usd": 0.072172136
+   }
+  }
+ },
+ "gold_free": true
+}

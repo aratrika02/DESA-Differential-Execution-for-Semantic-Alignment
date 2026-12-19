@@ -1,0 +1,336 @@
+{
+  "instance_id": "django__django-14787",
+  "evidence": [
+    {
+      "id": "E1",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/utils/decorators.py",
+      "start_line": 35,
+      "end_line": 50,
+      "content": "    def _wrapper(self, *args, **kwargs):\n        # bound_method has the signature that 'decorator' expects i.e. no\n        # 'self' argument, but it's a closure over self so it can call\n        # 'func'. Also, wrap method.__get__() in a function because new\n        # attributes can't be set on bound method objects, only on functions.\n        bound_method = partial(method.__get__(self, type(self)))\n        for dec in decorators:\n            bound_method = dec(bound_method)\n        return bound_method(*args, **kwargs)\n\n    # Copy any attributes that a decorator adds to the function it decorates.\n    for dec in decorators:\n        _update_method_wrapper(_wrapper, dec)\n    # Preserve any existing attributes of 'method', including the name.\n    update_wrapper(_wrapper, method)\n    return _wrapper",
+      "note": "The failing path: _multi_decorate._wrapper builds `bound_method = partial(method.__get__(self, type(self)))` and passes that functools.partial to each decorator (line 42). A decorator that calls functools.wraps()/reads __name__ on the object it receives therefore gets a partial, which has no __name__/__module__/__doc__/__qualname__/__dict__/__wrapped__. Lines 45-49 only copy attributes back onto _wrapper afterwards; they do not give the decorator a function-like object.",
+      "round": 5
+    },
+    {
+      "id": "E2",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/utils/decorators.py",
+      "start_line": 13,
+      "end_line": 19,
+      "content": "def _update_method_wrapper(_wrapper, decorator):\n    # _multi_decorate()'s bound_method isn't available in this scope. Cheat by\n    # using it on a dummy function.\n    @decorator\n    def dummy(*args, **kwargs):\n        pass\n    update_wrapper(_wrapper, dummy)",
+      "note": "_update_method_wrapper works around the same limitation by decorating a throwaway `dummy` function instead of the real bound method (\"_multi_decorate()'s bound_method isn't available in this scope. Cheat by using it on a dummy function.\"). This shows the code already knows the object handed to decorators is not the real method, and that decorators are invoked twice (once on the partial at call time, once on dummy at decoration time).",
+      "round": 5
+    },
+    {
+      "id": "E3",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C6",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/repro/reproduce.py"
+      },
+      "content": "AttributeError: 'functools.partial' object has no attribute '__name__'\nBUG_REPRODUCED",
+      "note": "Running the real reproduction against the unpatched repo: Test().hello_world() raises AttributeError from functools.wraps() inside the user decorator, because _multi_decorate._wrapper handed it a functools.partial. The method body never runs.",
+      "round": 5,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E4",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C3",
+      "tool": "get_source",
+      "tool_args": {
+        "file": "/tmp/repro/reproduce.py",
+        "start": 1,
+        "end": 60
+      },
+      "content": "def logger_dec(func):\n    @functools.wraps(func)\n    def inner(*args, **kwargs):\n        try:\n            result = func(*args, **kwargs)\n        except Exception as e:\n            result = str(e)\n        finally:\n            logger.debug(\n                \"%s called with args: %s and kwargs: %s resulting: %s\",\n                func.__name__, args, kwargs, result,\n            )\n        return result\n    return inner\n\n\nclass Test:\n    @method_decorator(logger_dec)\n    def hello_world(self):\n        return \"hello\"",
+      "note": "The reproduction script (scratch folder, not in the repo): a plain function decorator using @functools.wraps(func) and reading func.__name__, applied to a method via method_decorator(). This is the exact shape of the issue report.",
+      "round": 6
+    },
+    {
+      "id": "E5",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/decorators/tests.py",
+      "start_line": 210,
+      "end_line": 272,
+      "content": "    def test_preserve_attributes(self):\n        # Sanity check myattr_dec and myattr2_dec\n        @myattr_dec\n        def func():\n            pass\n        self.assertIs(getattr(func, 'myattr', False), True)\n\n        @myattr2_dec\n        def func():\n            pass\n        self.assertIs(getattr(func, 'myattr2', False), True)\n\n        @myattr_dec\n        @myattr2_dec\n        def func():\n            pass\n\n        self.assertIs(getattr(func, 'myattr', False), True)\n        self.assertIs(getattr(func, 'myattr2', False), False)\n\n        # Decorate using method_decorator() on the method.\n        class TestPlain:\n            @myattr_dec_m\n            @myattr2_dec_m\n            def method(self):\n                \"A method\"\n                pass\n\n        # Decorate using method_decorator() on both the class and the method.\n        # The decorators applied to the methods are applied before the ones\n        # applied to the class.\n        @method_decorator(myattr_dec_m, \"method\")\n        class TestMethodAndClass:\n            @method_decorator(myattr2_dec_m)\n            def method(self):\n                \"A method\"\n                pass\n\n        # Decorate using an iterable of function decorators.\n        @method_decorator((myattr_dec, myattr2_dec), 'method')\n        class TestFunctionIterable:\n            def method(self):\n                \"A method\"\n                pass\n\n        # Decorate using an iterable of method decorators.\n        decorators = (myattr_dec_m, myattr2_dec_m)\n\n        @method_decorator(decorators, \"method\")\n        class TestMethodIterable:\n            def method(self):\n                \"A method\"\n                pass\n\n        tests = (TestPlain, TestMethodAndClass, TestFunctionIterable, TestMethodIterable)\n        for Test in tests:\n            with self.subTest(Test=Test):\n                self.assertIs(getattr(Test().method, 'myattr', False), True)\n                self.assertIs(getattr(Test().method, 'myattr2', False), True)\n                self.assertIs(getattr(Test.method, 'myattr', False), True)\n                self.assertIs(getattr(Test.method, 'myattr2', False), True)\n                self.assertEqual(Test.method.__doc__, 'A method')\n                self.assertEqual(Test.method.__name__, 'method')",
+      "note": "Specification: existing tests that method_decorator must keep passing. They assert that attributes a decorator adds to the function it decorates (myattr/myattr2) are visible on both the instance-bound and class-level method, and that __doc__ and __name__ of the original method are preserved. Note these decorators do NOT use functools.wraps() on the object they receive, so they pass today despite the bug.",
+      "round": 6
+    },
+    {
+      "id": "E6",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/decorators/tests.py",
+      "start_line": 155,
+      "end_line": 208,
+      "content": "# For testing method_decorator, a decorator that assumes a single argument.\n# We will get type arguments if there is a mismatch in the number of arguments.\ndef simple_dec(func):\n    def wrapper(arg):\n        return func(\"test:\" + arg)\n    return wraps(func)(wrapper)\n\n\nsimple_dec_m = method_decorator(simple_dec)\n\n\n# For testing method_decorator, two decorators that add an attribute to the function\ndef myattr_dec(func):\n    def wrapper(*args, **kwargs):\n        return func(*args, **kwargs)\n    wrapper.myattr = True\n    return wrapper\n\n\nmyattr_dec_m = method_decorator(myattr_dec)\n\n\ndef myattr2_dec(func):\n    def wrapper(*args, **kwargs):\n        return func(*args, **kwargs)\n    wrapper.myattr2 = True\n    return wrapper\n\n\nmyattr2_dec_m = method_decorator(myattr2_dec)\n\n\nclass ClsDec:\n    def __init__(self, myattr):\n        self.myattr = myattr\n\n    def __call__(self, f):\n\n        def wrapped():\n            return f() and self.myattr\n        return update_wrapper(wrapped, f)\n\n\nclass MethodDecoratorTests(SimpleTestCase):\n    \"\"\"\n    Tests for method_decorator\n    \"\"\"\n    def test_preserve_signature(self):\n        class Test:\n            @simple_dec_m\n            def say(self, arg):\n                return arg\n\n        self.assertEqual(\"test:hello\", Test().say(\"hello\"))",
+      "note": "Specification: simple_dec uses wraps(func)(wrapper) \u2014 i.e. a decorator that DOES call functools.wraps on the object it receives \u2014 and test_preserve_signature asserts Test().say(\"hello\") == \"test:hello\". This is the closest existing test to the reported bug; it passes only because wraps() is applied to the wrapper, not to the partial... (verify at runtime).",
+      "round": 6
+    },
+    {
+      "id": "E7",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C12",
+      "tool": "trace_execution",
+      "tool_args": {
+        "mode": "function",
+        "script": "/tmp/repro/reproduce.py",
+        "max_events": 200
+      },
+      "content": "exceptions raised in repo code (1 distinct type/place; each raise or pass-through counted; may have been caught; first-seen order):\n  AttributeError at django/utils/decorators.py::_wrapper:43 x1: \"'functools.partial' object has no attribute '__name__'\"\nrepo functions called outside imports (5 distinct; first-call order, count):\n  django/utils/decorators.py::method_decorator x1\n  django/utils/decorators.py::_dec x1\n  django/utils/decorators.py::_multi_decorate x1\n  django/utils/decorators.py::_update_method_wrapper x1\n  django/utils/decorators.py::_wrapper x1",
+      "note": "Runtime call graph of the failing path: method_decorator -> _dec -> _multi_decorate -> (decoration time) _update_method_wrapper, and at call time _wrapper, where the AttributeError surfaces at line 43 (the exception propagates out of the decorator's wrapper through that line).",
+      "round": 10,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E8",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C15",
+      "tool": "trace_execution",
+      "tool_args": {
+        "mode": "line",
+        "script": "/tmp/repro/reproduce.py",
+        "files": [
+          "django/utils/decorators.py"
+        ],
+        "max_events": 200
+      },
+      "content": "django/utils/decorators.py::_multi_decorate: executed lines 27, 33, 35, 46x2, 47, 49, 50\ndjango/utils/decorators.py::_update_method_wrapper: executed lines 16, 17, 19\ndjango/utils/decorators.py::_wrapper: executed lines 40, 41x2, 42, 43",
+      "note": "Line-level trace: _multi_decorate runs the attribute-copy loop (46-47) and update_wrapper(_wrapper, method) (49) at decoration time; at call time _wrapper executes 40 (build the partial), 41-42 (apply the decorator to the partial, twice because the loop body runs once per decorator), then 43 where the error surfaces. So the decorator is invoked on the partial at line 42.",
+      "round": 10,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E9",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C14",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/inspect_partial.py"
+      },
+      "content": "partial.__name__ -> AttributeError 'functools.partial' object has no attribute '__name__'",
+      "note": "A functools.partial has no __name__ (nor __module__/__doc__/__qualname__), which is exactly the object _multi_decorate._wrapper passes to the decorator at line 42.",
+      "round": 10,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E10",
+      "kind": "code",
+      "role": "specification",
+      "file": "docs/ref/utils.txt",
+      "start_line": 151,
+      "end_line": 162,
+      "content": ".. function:: method_decorator(decorator, name='')\n\n    Converts a function decorator into a method decorator. It can be used to\n    decorate methods or classes; in the latter case, ``name`` is the name\n    of the method to be decorated and is required.\n\n    ``decorator`` may also be a list or tuple of functions. They are wrapped\n    in reverse order so that the call order is the order in which the functions\n    appear in the list/tuple.\n\n    See :ref:`decorating class based views <decorating-class-based-views>` for\n    example usage.",
+      "note": "Specification: documented contract of method_decorator \u2014 converts a function decorator into a method decorator, usable on methods or classes, and accepts a list/tuple of decorators applied in reverse so call order matches list order. Nothing here says the object handed to the decorator may lack function attributes.",
+      "round": 10
+    },
+    {
+      "id": "E11",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C24",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/traceback_origin.py"
+      },
+      "content": "== decorator that records func.__name__ at DECORATION time ==\ndecoration-time calls seen by the decorator: [('function', 'dummy', '_update_method_wrapper.<locals>.dummy')]\nafter a call, all calls seen by the decorator: [('function', 'dummy', '_update_method_wrapper.<locals>.dummy'), ('partial', '<missing>', '<missing>')]\n\n== decorator that records func.__name__ at CALL time ==\nCallTime().hello_world() -> hello\ncall-time object seen by the decorator: [('partial', '<missing>')]",
+      "note": "The decorator is invoked twice with two different objects: at decoration time with _update_method_wrapper's throwaway `dummy` function (which has __name__ == 'dummy'), and at call time with a functools.partial that has no __name__/__qualname__. So a decorator that inspects the object it receives sees a bogus name at decoration time and nothing at call time.",
+      "round": 15,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E12",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C27",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/constraints.py"
+      },
+      "content": "  File \"/testbed/django/utils/decorators.py\", line 43, in _wrapper\n    return bound_method(*args, **kwargs)\n  File \"/tmp/sdsl_work/constraints.py\", line 18, in inner\n    print(\"  logging:\", func.__name__, args, kwargs, result)\nAttributeError: 'functools.partial' object has no attribute '__name__'",
+      "note": "Full traceback of the real failing call: the AttributeError is raised inside the user decorator's wrapper (explicit func.__name__ access) and propagates out through django/utils/decorators.py:43. Note the reproduction report's claim that functools.wraps() itself raises is imprecise \u2014 wraps() silently skips missing attributes (see C22); the failure is the explicit attribute read on the partial.",
+      "round": 15,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E13",
+      "kind": "tool_result",
+      "role": "specification",
+      "result_id": "C27",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/constraints.py"
+      },
+      "content": "== can attributes be set on the object handed to the decorator? ==\nWithAttr().method() -> ok\nWithAttr.method.myattr -> True\nSetter().method() -> True x = 1\nsetter_dec(bound method) -> AttributeError: 'method' object has no attribute 'x'\npartial accepts attribute assignment: x = 1\nbound method has __name__: method\npartial has __name__: False",
+      "note": "Specification constraint on any fix: the object handed to the decorator must accept attribute assignment (test_new_attribute sets func.x = 1 and expects it on the method), which a bound method does not allow but a partial does; and it must expose function attributes like __name__, which a bound method has but a partial does not. The current partial satisfies only the first half.",
+      "round": 15,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E14",
+      "kind": "tool_result",
+      "role": "specification",
+      "result_id": "C22",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/real_decorators.py"
+      },
+      "content": "== functools.wraps() on that object: does it raise or silently skip? ==\nWrapped().hello() -> hello\nWrapped.hello.__name__ -> hello\nWrapped.hello.__doc__  -> hello doc\nWrapped.hello.__wrapped__ -> <function Wrapped.hello at 0x2b448377a280>",
+      "note": "Specification: with a decorator that uses @functools.wraps(func), the decorated method still works and the final method keeps the original __name__/__doc__/__wrapped__ \u2014 because _multi_decorate line 49 does update_wrapper(_wrapper, method) on the real method. This is the behavior a fix must keep.",
+      "round": 15,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E15",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/contrib/auth/admin.py",
+      "start_line": 21,
+      "end_line": 22,
+      "content": "csrf_protect_m = method_decorator(csrf_protect)\nsensitive_post_parameters_m = method_decorator(sensitive_post_parameters())",
+      "note": "Specification: real in-tree callers of method_decorator \u2014 csrf_protect_m and sensitive_post_parameters_m are module-level method decorators applied to UserAdmin.add_view/user_change_password. Any fix must keep these working (they are exercised by the admin/auth test suites).",
+      "round": 21
+    },
+    {
+      "id": "E16",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/views/decorators/debug.py",
+      "start_line": 77,
+      "end_line": 91,
+      "content": "    def decorator(view):\n        @functools.wraps(view)\n        def sensitive_post_parameters_wrapper(request, *args, **kwargs):\n            if not isinstance(request, HttpRequest):\n                raise TypeError(\n                    \"sensitive_post_parameters didn't receive an HttpRequest \"\n                    \"object. If you are decorating a classmethod, make sure \"\n                    \"to use @method_decorator.\"\n                )\n            if parameters:\n                request.sensitive_post_parameters = parameters\n            else:\n                request.sensitive_post_parameters = '__ALL__'\n            return view(request, *args, **kwargs)\n        return sensitive_post_parameters_wrapper",
+      "note": "Specification / related established behavior: sensitive_post_parameters is a real Django decorator that calls @functools.wraps(view) on the object it receives and then calls view(request, *args, **kwargs). It is used through method_decorator in django/contrib/auth/admin.py, so it is the in-tree instance of the reported pattern (a decorator that wraps the object it is given). It does not crash today only because functools.wraps() silently skips attributes missing on a partial.",
+      "round": 21
+    },
+    {
+      "id": "E17",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C41",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/lost_attributes.py"
+      },
+      "content": "A().method() -> ok\nA.method.seen_at_call_time -> <missing>\nB().method() -> ok\nB.method.seen_at_decoration_time -> True\nidentity of the object the decorator received: [('decoration', 46917308117776, 'function'), ('decoration', 46917308058016, 'partial'), ('call', 46917308058016, 'partial')]\nC.method id -> 46917308117632",
+      "note": "Diagnostic: the decorator is invoked at call time on a fresh functools.partial (line 42) that is a different object from the method stored on the class; attributes a decorator sets on that object at call time are lost (seen_at_call_time missing), while attributes set at decoration time survive (via _update_method_wrapper's dummy + update_wrapper).",
+      "round": 23,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E18",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C41",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/lost_attributes.py"
+      },
+      "content": "after wraps(partial): __name__ = inner | __doc__ = partial(func, *args, **keywords) - new function with partial application\n    of the given arguments and keywords.\n | __module__ = __main__ | __qualname__ = inner | __dict__ = {'__wrapped__': functools.partial(<bound method C.method of <__main__.C object at 0x2aabc9705fd0>>)} | __wrapped__ is partial = True",
+      "note": "Diagnostic: functools.wraps() on a partial does not raise \u2014 it silently skips __name__/__qualname__ (leaving the wrapper's own) and copies the partial's generic docstring, so the decorated method ends up with a wrong __doc__ and __wrapped__ pointing at a partial. This is the \"wrapper assignments not preserved\" half of the issue, distinct from the AttributeError.",
+      "round": 23,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E19",
+      "kind": "tool_result",
+      "role": "specification",
+      "result_id": "C40",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/run_decorator_tests.py",
+        "timeout": 300
+      },
+      "content": "Found 20 test(s).\nSystem check identified no issues (0 silenced).\nFAILURES: 0",
+      "note": "Specification baseline: the repository's own decorators test suite (tests/decorators/tests.py, 20 tests) passes on the unpatched code, so a fix must keep all 20 green. Note the suite has no test for a decorator that reads __name__ of the object it receives at call time.",
+      "round": 23,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E20",
+      "kind": "code",
+      "role": "specification",
+      "file": "docs/topics/class-based-views/intro.txt",
+      "start_line": 262,
+      "end_line": 319,
+      "content": "To decorate every instance of a class-based view, you need to decorate\nthe class definition itself. To do this you apply the decorator to the\n:meth:`~django.views.generic.base.View.dispatch` method of the class.\n\nA method on a class isn't quite the same as a standalone function, so you can't\njust apply a function decorator to the method -- you need to transform it into\na method decorator first. The ``method_decorator`` decorator transforms a\nfunction decorator into a method decorator so that it can be used on an\ninstance method. For example::\n\n    from django.contrib.auth.decorators import login_required\n    from django.utils.decorators import method_decorator\n    from django.views.generic import TemplateView\n\n    class ProtectedView(TemplateView):\n        template_name = 'secret.html'\n\n        @method_decorator(login_required)\n        def dispatch(self, *args, **kwargs):\n            return super().dispatch(*args, **kwargs)\n\nOr, more succinctly, you can decorate the class instead and pass the name\nof the method to be decorated as the keyword argument ``name``::\n\n    @method_decorator(login_required, name='dispatch')\n    class ProtectedView(TemplateView):\n        template_name = 'secret.html'\n\nIf you have a set of common decorators used in several places, you can define\na list or tuple of decorators and use this instead of invoking\n``method_decorator()`` multiple times. These two classes are equivalent::\n\n    decorators = [never_cache, login_required]\n\n    @method_decorator(decorators, name='dispatch')\n    class ProtectedView(TemplateView):\n        template_name = 'secret.html'\n\n    @method_decorator(never_cache, name='dispatch')\n    @method_decorator(login_required, name='dispatch')\n    class ProtectedView(TemplateView):\n        template_name = 'secret.html'\n\nThe decorators will process a request in the order they are passed to the\ndecorator. In the example, ``never_cache()`` will process the request before\n``login_required()``.\n\nIn this example, every instance of ``ProtectedView`` will have login\nprotection. These examples use ``login_required``, however, the same behavior\ncan be obtained by using\n:class:`~django.contrib.auth.mixins.LoginRequiredMixin`.\n\n.. note::\n\n    ``method_decorator`` passes ``*args`` and ``**kwargs``\n    as parameters to the decorated method on the class. If your method\n    does not accept a compatible set of parameters it will raise a\n    ``TypeError`` exception.",
+      "note": "Specification: documented usage of method_decorator on methods and classes, including lists/tuples of decorators and the note that *args/**kwargs are passed through to the decorated method. A fix must keep all of these forms working.",
+      "round": 25
+    },
+    {
+      "id": "E21",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/utils/decorators.py",
+      "start_line": 22,
+      "end_line": 33,
+      "content": "def _multi_decorate(decorators, method):\n    \"\"\"\n    Decorate `method` with one or more function decorators. `decorators` can be\n    a single decorator or an iterable of decorators.\n    \"\"\"\n    if hasattr(decorators, '__iter__'):\n        # Apply a list/tuple of decorators if 'decorators' is one. Decorator\n        # functions are applied so that the call order is the same as the\n        # order in which they appear in the iterable.\n        decorators = decorators[::-1]\n    else:\n        decorators = [decorators]",
+      "note": "Specification: _multi_decorate's docstring states its contract \u2014 decorate `method` with one or more function decorators; `decorators` may be a single decorator or an iterable, and an iterable is reversed so call order matches the order given. A fix must keep this ordering and the single/iterable forms.",
+      "round": 25
+    },
+    {
+      "id": "E22",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/view_tests/tests/test_debug.py",
+      "start_line": 1639,
+      "end_line": 1651,
+      "content": "    def test_sensitive_post_parameters_http_request(self):\n        class MyClass:\n            @sensitive_post_parameters()\n            def a_view(self, request):\n                return HttpResponse()\n\n        msg = (\n            \"sensitive_post_parameters didn't receive an HttpRequest object. \"\n            \"If you are decorating a classmethod, make sure to use \"\n            \"@method_decorator.\"\n        )\n        with self.assertRaisesMessage(TypeError, msg):\n            MyClass().a_view(HttpRequest())",
+      "note": "Specification: existing test showing that a function decorator applied directly to a method (without method_decorator) misbehaves \u2014 sensitive_post_parameters receives `self` instead of the request and raises TypeError telling the user to use @method_decorator. This is the established reason method_decorator exists: it must hand the decorator a callable that takes no `self`.",
+      "round": 25
+    },
+    {
+      "id": "E23",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/decorators/tests.py",
+      "start_line": 274,
+      "end_line": 287,
+      "content": "    def test_new_attribute(self):\n        \"\"\"A decorator that sets a new attribute on the method.\"\"\"\n        def decorate(func):\n            func.x = 1\n            return func\n\n        class MyClass:\n            @method_decorator(decorate)\n            def method(self):\n                return True\n\n        obj = MyClass()\n        self.assertEqual(obj.method.x, 1)\n        self.assertIs(obj.method(), True)",
+      "note": "Specification: test_new_attribute \u2014 a decorator that sets a new attribute on the object it receives (func.x = 1) and returns it; the test asserts obj.method.x == 1 and that the method still returns True. Any fix must keep handing the decorator an object that accepts attribute assignment (a bound method would not; see E13).",
+      "round": 25
+    },
+    {
+      "id": "E24",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/decorators/tests.py",
+      "start_line": 308,
+      "end_line": 343,
+      "content": "    def test_descriptors(self):\n\n        def original_dec(wrapped):\n            def _wrapped(arg):\n                return wrapped(arg)\n\n            return _wrapped\n\n        method_dec = method_decorator(original_dec)\n\n        class bound_wrapper:\n            def __init__(self, wrapped):\n                self.wrapped = wrapped\n                self.__name__ = wrapped.__name__\n\n            def __call__(self, arg):\n                return self.wrapped(arg)\n\n            def __get__(self, instance, cls=None):\n                return self\n\n        class descriptor_wrapper:\n            def __init__(self, wrapped):\n                self.wrapped = wrapped\n                self.__name__ = wrapped.__name__\n\n            def __get__(self, instance, cls=None):\n                return bound_wrapper(self.wrapped.__get__(instance, cls))\n\n        class Test:\n            @method_dec\n            @descriptor_wrapper\n            def method(self, arg):\n                return arg\n\n        self.assertEqual(Test().method(1), 1)",
+      "note": "Specification: test_descriptors \u2014 decorators may return descriptor objects (bound_wrapper/descriptor_wrapper) that read wrapped.__name__ and implement __get__; the test asserts Test().method(1) == 1. A fix must keep supporting decorators that return non-function descriptors and must keep the object they receive exposing __name__.",
+      "round": 25
+    },
+    {
+      "id": "E25",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/utils/decorators.py",
+      "start_line": 61,
+      "end_line": 77,
+      "content": "    def _dec(obj):\n        if not isinstance(obj, type):\n            return _multi_decorate(decorator, obj)\n        if not (name and hasattr(obj, name)):\n            raise ValueError(\n                \"The keyword argument `name` must be the name of a method \"\n                \"of the decorated class: %s. Got '%s' instead.\" % (obj, name)\n            )\n        method = getattr(obj, name)\n        if not callable(method):\n            raise TypeError(\n                \"Cannot decorate '%s' as it isn't a callable attribute of \"\n                \"%s (%s).\" % (name, obj, method)\n            )\n        _wrapper = _multi_decorate(decorator, method)\n        setattr(obj, name, _wrapper)\n        return obj",
+      "note": "Specification: method_decorator._dec \u2014 the two supported entry points a fix must keep: (a) obj is not a type -> _multi_decorate(decorator, obj) returns the wrapper used as the method; (b) obj is a class -> `name` is required, the named attribute must exist and be callable, and the wrapper is set back with setattr(obj, name, _wrapper). The ValueError/TypeError messages here are asserted by tests (E5/E7 of tests/decorators/tests.py).",
+      "round": 25
+    },
+    {
+      "id": "E26",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/utils/decorators.py",
+      "start_line": 79,
+      "end_line": 86,
+      "content": "    # Don't worry about making _dec look similar to a list/tuple as it's rather\n    # meaningless.\n    if not hasattr(decorator, '__iter__'):\n        update_wrapper(_dec, decorator)\n    # Change the name to aid debugging.\n    obj = decorator if hasattr(decorator, '__name__') else decorator.__class__\n    _dec.__name__ = 'method_decorator(%s)' % obj.__name__\n    return _dec",
+      "note": "Specification: method_decorator's tail \u2014 update_wrapper(_dec, decorator) for non-iterable decorators and the debugging name 'method_decorator(%s)'. A fix must keep _dec's own metadata behavior (decorator may be a class instance without __name__, hence the decorator.__class__ fallback).",
+      "round": 25
+    }
+  ]
+}

@@ -1,0 +1,72 @@
+{
+  "instance_id": "django__django-13406",
+  "report": {
+    "observed": "REPRODUCED with the repository's real code. Running /tmp/repro/repro.py (real Django from /testbed, sqlite in-memory, Toy model) prints `<class 'dict'>` for the original `Toy.objects.values('material').annotate(total_price=Sum('price'))` row and `<class 'repro_app.models.Toy'>` after `prices2.query = pickle.loads(pickle.dumps(prices.query))` on `Toy.objects.all()`; `print(prices2)` then raises `AttributeError: 'NoneType' object has no attribute 'attname'` via base.py:_get_pk_val -> query_utils.py:163 _check_parent_chain (C11, E3, E10).\n\nRoot state, measured (C23/E6): for the original values() queryset `_iterable_class=ValuesIterable`, `_fields=('material',)`, and the Query has `values_select=('material',)`, `annotation_select=['total_price']`, `default_cols=False`, `group_by=(Col(...material),)`. After unpickling the Query onto `Toy.objects.all()`, the Query keeps exactly the same values_select/annotation_select/default_cols/group_by/select, but the QuerySet now has `_iterable_class=ModelIterable` and `_fields=None` (E6, E8).\n\nConsequences: the restored query executes identical SQL (`SELECT material, SUM(price) AS total_price ... GROUP BY material`) and returns the correct 2-column rows `[['plastic', 20], ['wood', 110]]` (C34/E9); the result-shaping iterable is simply the wrong one. Same defect for `values_list('material')` (tuples->Toy), `values_list(..., flat=True)` (str->Toy), and `values_list(..., named=True)` (Row->Toy) (C23/E7). Also `QuerySet(model=Toy, query=unpickled_query)` behaves the same (ModelIterable) (C23), and a plain `filter()` queryset whose query is restored still correctly yields model instances ('foo','baz') (C23/E7) \u2014 the baseline to preserve.\n\nCode facts: QuerySet.__init__ hardcodes `_iterable_class = ModelIterable` and `_fields = None`, and the `query` property setter only assigns `self._query` (C7/E1). values()/values_list()/_values() set `_fields` and `_iterable_class` on the QuerySet clone while `query.set_values()` records values_select/annotation masks on the Query (C3, C4, C8/E2, C5, C16). `_clone()` copies `_iterable_class`/`_fields` alongside the query (C25/E13). ModelIterable derives its row mapping from compiler.klass_info (select_fields `[0]` in the failing case) and never looks at query.values_select (C24, C34/E15). ValuesIterable/ValuesListIterable/NamedValuesListIterable do derive names from `query.extra_select`, `query.values_select`, `query.annotation_select` \u2014 and these all survive pickling (C42/E11, C12/E12, C36/E16).\n\nDocumentation/tests: docs/ref/models/querysets.txt:94-107 documents exactly the failing workflow (pickle only `qs.query`, then `qs = MyModel.objects.all(); qs.query = query`) as \"safe (and fully supported)\" (C21/E5). The existing test tests/queryset_pickle/tests.py:113-119 (`test_specialized_queryset`) covers values()/values_list()/dates() pickling but only whole QuerySets, never the documented query-only restore path (C15/E4). No test assigns an unpickled Query onto another QuerySet (C41).\n\nUnrelated-but-relevant existing behavior: `Query.set_values` documents/uses values_select and, when no fields are given, selects all concrete fields (C5); `QuerySet._merge_sanity_check` compares values_select/extra_select/annotation_select against `_fields is not None` (C25); `Prefetch.__init__` rejects querysets whose `_iterable_class` is not a ModelIterable subclass (C29).",
+    "hypotheses": [
+      {
+        "statement": "The bug is that the values()/values_list() result-shaping state lives on the QuerySet (_iterable_class and _fields), not on the pickled Query, so restoring a pickled Query onto another QuerySet silently falls back to ModelIterable and builds model instances from values() rows.",
+        "supporting": [
+          "E1",
+          "E2",
+          "E6",
+          "E8",
+          "E7",
+          "E15",
+          "E16",
+          "E11",
+          "E12",
+          "E9"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The database/SQL layer is not at fault: the restored query compiles to the same SQL and returns the correct rows, so a correct fix must change only which iterable/shape is used, not the SQL.",
+        "supporting": [
+          "E9",
+          "E6"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The AttributeError is a downstream symptom: ModelIterable builds Toy instances from only the selected values columns, leaving pk/_state unusable, so any fix that keeps ModelIterable on this path would still be wrong even if the AttributeError were suppressed.",
+        "supporting": [
+          "E15",
+          "E10",
+          "E8"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "A correct fix must make the restored query yield dicts keyed by extra_select/values_select/annotation_select for values(), tuples for values_list(), single values for flat=True and namedtuples for named=True, i.e. what the documented pickle-the-query workflow promises.",
+        "supporting": [
+          "E5",
+          "E11",
+          "E12",
+          "E14",
+          "E6",
+          "E7"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "Behavior that must be kept: plain (non-values) querysets restored from a pickled query still yield model instances; values()/values_list() querysets that are not pickled are unchanged; whole-QuerySet pickling round-trips (test_specialized_queryset); _clone()/chaining keeps _iterable_class and _fields.",
+        "supporting": [
+          "E7",
+          "E13",
+          "E4"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The existing test suite and docs do not currently cover this path, so the repository's own tests are (silently) consistent with the bug; test_specialized_queryset passes despite it.",
+        "supporting": [
+          "E4",
+          "E5"
+        ],
+        "contradicting": []
+      }
+    ],
+    "unclear": "How flat/named values_list variants should be distinguished after only the Query is pickled: the Query records values_select/annotation_select but has no flag for flat=True or named=True, so it is unclear whether the expected fixed behavior can recover the flat/named distinction from the Query alone or whether only the base ValuesIterable/ValuesListIterable shape is recoverable (the original QuerySet's _iterable_class is lost with the discarded QuerySet). I did not examine possible interactions with QuerySet.aggregate(), query.get_aggregation() subquery construction, or how `_fields is not None` interacts with _merge_sanity_check / Prefetch validation after such a restore, nor did I find any pre-existing bug in ModelIterable beyond this misuse."
+  },
+  "note": "agent's own conclusions; not for the spec writer"
+}

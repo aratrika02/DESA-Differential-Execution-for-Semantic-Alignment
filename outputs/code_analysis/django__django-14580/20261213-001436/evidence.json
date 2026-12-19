@@ -1,0 +1,245 @@
+{
+  "instance_id": "django__django-14580",
+  "evidence": [
+    {
+      "id": "E1",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/migrations/serializer.py",
+      "start_line": 273,
+      "end_line": 287,
+      "content": "class TypeSerializer(BaseSerializer):\n    def serialize(self):\n        special_cases = [\n            (models.Model, \"models.Model\", []),\n            (type(None), 'type(None)', []),\n        ]\n        for case, string, imports in special_cases:\n            if case is self.value:\n                return string, set(imports)\n        if hasattr(self.value, \"__module__\"):\n            module = self.value.__module__\n            if module == builtins.__name__:\n                return self.value.__name__, set()\n            else:\n                return \"%s.%s\" % (module, self.value.__qualname__), {\"import %s\" % module}",
+      "note": "TypeSerializer.serialize: the models.Model special case returns the string \"models.Model\" with an EMPTY import set, so no \"from django.db import models\" is ever contributed for a bare models.Model base. This is the suspected root cause of the missing import.",
+      "round": 5
+    },
+    {
+      "id": "E2",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/migrations/writer.py",
+      "start_line": 156,
+      "end_line": 176,
+      "content": "        # Format imports nicely, swapping imports of functions from migration files\n        # for comments\n        migration_imports = set()\n        for line in list(imports):\n            if re.match(r\"^import (.*)\\.\\d+[^\\s]*$\", line):\n                migration_imports.add(line.split(\"import\")[1].strip())\n                imports.remove(line)\n                self.needs_manual_porting = True\n\n        # django.db.migrations is always used, but models import may not be.\n        # If models import exists, merge it with migrations import.\n        if \"from django.db import models\" in imports:\n            imports.discard(\"from django.db import models\")\n            imports.add(\"from django.db import migrations, models\")\n        else:\n            imports.add(\"from django.db import migrations\")\n\n        # Sort imports by the package / module to be imported (the part after\n        # \"from\" in \"from ... import ...\" or after \"import\" in \"import ...\").\n        sorted_imports = sorted(imports, key=lambda i: i.split()[1])\n        items[\"imports\"] = \"\\n\".join(sorted_imports) + \"\\n\" if imports else \"\"",
+      "note": "MigrationWriter.as_string: \"from django.db import models\" is only added when some serializer already put that exact string in the imports set; otherwise only \"from django.db import migrations\" is emitted. So a \"models.Model\" reference produced with no import yields a migration that names models without importing it.",
+      "round": 5
+    },
+    {
+      "id": "E3",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/migrations/operations/models.py",
+      "start_line": 62,
+      "end_line": 77,
+      "content": "    def deconstruct(self):\n        kwargs = {\n            'name': self.name,\n            'fields': self.fields,\n        }\n        if self.options:\n            kwargs['options'] = self.options\n        if self.bases and self.bases != (models.Model,):\n            kwargs['bases'] = self.bases\n        if self.managers and self.managers != [('objects', models.Manager())]:\n            kwargs['managers'] = self.managers\n        return (\n            self.__class__.__qualname__,\n            [],\n            kwargs\n        )",
+      "note": "CreateModel.deconstruct emits the 'bases' kwarg whenever bases != (models.Model,). With a mixin in the bases tuple, models.Model is serialized as a base and reaches TypeSerializer.",
+      "round": 5
+    },
+    {
+      "id": "E4",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/migrations/operations/models.py",
+      "start_line": 44,
+      "end_line": 50,
+      "content": "    serialization_expand_args = ['fields', 'options', 'managers']\n\n    def __init__(self, name, fields, options=None, bases=None, managers=None):\n        self.fields = fields\n        self.options = options or {}\n        self.bases = bases or (models.Model,)\n        self.managers = managers or []",
+      "note": "CreateModel's serialization_expand_args does NOT include 'bases', so bases is serialized as a single tuple value (TupleSerializer -> TypeSerializer per element) rather than element-by-element; and bases defaults to (models.Model,).",
+      "round": 5
+    },
+    {
+      "id": "E5",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C17",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/repro/reproduce.py"
+      },
+      "content": "Relevant lines of the generated migration:\nimport app.models\nfrom django.db import migrations\n            bases=(app.models.MyMixin, models.Model),\n\nLoading the generated migration raised NameError: name 'models' is not defined\nBUG_REPRODUCED",
+      "note": "Running the real makemigrations path on the issue's models.py produces a migration that references models.Model in bases but imports only app.models and django.db.migrations; exec'ing the generated file raises NameError: name 'models' is not defined.",
+      "round": 10,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E6",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/migrations/test_writer.py",
+      "start_line": 661,
+      "end_line": 692,
+      "content": "    def test_simple_migration(self):\n        \"\"\"\n        Tests serializing a simple migration.\n        \"\"\"\n        fields = {\n            'charfield': models.DateTimeField(default=datetime.datetime.now),\n            'datetimefield': models.DateTimeField(default=datetime.datetime.now),\n        }\n\n        options = {\n            'verbose_name': 'My model',\n            'verbose_name_plural': 'My models',\n        }\n\n        migration = type(\"Migration\", (migrations.Migration,), {\n            \"operations\": [\n                migrations.CreateModel(\"MyModel\", tuple(fields.items()), options, (models.Model,)),\n                migrations.CreateModel(\"MyModel2\", tuple(fields.items()), bases=(models.Model,)),\n                migrations.CreateModel(\n                    name=\"MyModel3\", fields=tuple(fields.items()), options=options, bases=(models.Model,)\n                ),\n                migrations.DeleteModel(\"MyModel\"),\n                migrations.AddField(\"OtherModel\", \"datetimefield\", fields[\"datetimefield\"]),\n            ],\n            \"dependencies\": [(\"testapp\", \"some_other_one\")],\n        })\n        writer = MigrationWriter(migration)\n        output = writer.as_string()\n        # We don't test the output formatting - that's too fragile.\n        # Just make sure it runs for now, and that things look alright.\n        result = self.safe_exec(output)\n        self.assertIn(\"Migration\", result)",
+      "note": "Existing test test_simple_migration builds CreateModel operations with bases=(models.Model,) and asserts the generated migration exec's cleanly (safe_exec). It passes today only because the DateTimeField defaults pull in \"from django.db import models\" via another serializer, masking the missing import for the models.Model base itself. This test is the natural place a regression test for the issue belongs.",
+      "round": 11
+    },
+    {
+      "id": "E7",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/migrations/test_writer.py",
+      "start_line": 202,
+      "end_line": 218,
+      "content": "    def safe_exec(self, string, value=None):\n        d = {}\n        try:\n            exec(string, globals(), d)\n        except Exception as e:\n            if value:\n                self.fail(\"Could not exec %r (from value %r): %s\" % (string.strip(), value, e))\n            else:\n                self.fail(\"Could not exec %r: %s\" % (string.strip(), e))\n        return d\n\n    def serialize_round_trip(self, value):\n        string, imports = MigrationWriter.serialize(value)\n        return self.safe_exec(\"%s\\ntest_value_result = %s\" % (\"\\n\".join(imports), string), value)['test_value_result']\n\n    def assertSerializedEqual(self, value):\n        self.assertEqual(self.serialize_round_trip(value), value)",
+      "note": "safe_exec / serialize_round_trip helpers: the writer test suite's contract is that a serialized value plus its returned imports must exec without error. A serializer that emits \"models.Model\" with no import violates this contract.",
+      "round": 11
+    },
+    {
+      "id": "E8",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C20",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/probe_serializer.py"
+      },
+      "content": "1) serialize(models.Model) -> ('models.Model', set())\n2) serialize((MyMixin, models.Model)) -> ('(__main__.MyMixin, models.Model)', {'import __main__'})\n3) serializer_factory(models.Model).serialize() -> ('models.Model', set())\n4) serialize(type(None)) -> ('type(None)', set())\n5) round-trip source:\nimport __main__\ntest_value_result = (__main__.MyMixin, models.Model)\n5) round trip raised NameError: name 'models' is not defined\n6) CreateModel(..., bases=(MyMixin, models.Model)).deconstruct() -> ('CreateModel', [], {'name': 'MyModel', 'fields': [], 'bases': (<class '__main__.MyMixin'>, <class 'django.db.models.base.Model'>)})\n7) CreateModel(..., bases=(models.Model,)).deconstruct() -> ('CreateModel', [], {'name': 'MyModel', 'fields': []})",
+      "note": "Direct call of the real MigrationWriter.serialize / serializer_factory: models.Model serializes to the string \"models.Model\" with an EMPTY import set, so a round trip using only the returned imports raises NameError. Also shows CreateModel.deconstruct omits 'bases' entirely when bases == (models.Model,), so the bug only surfaces when another base (e.g. a mixin) forces 'bases' to be emitted.",
+      "round": 12,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E9",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/migrations/state.py",
+      "start_line": 676,
+      "end_line": 703,
+      "content": "        def flatten_bases(model):\n            bases = []\n            for base in model.__bases__:\n                if hasattr(base, \"_meta\") and base._meta.abstract:\n                    bases.extend(flatten_bases(base))\n                else:\n                    bases.append(base)\n            return bases\n\n        # We can't rely on __mro__ directly because we only want to flatten\n        # abstract models and not the whole tree. However by recursing on\n        # __bases__ we may end up with duplicates and ordering issues, we\n        # therefore discard any duplicates and reorder the bases according\n        # to their index in the MRO.\n        flattened_bases = sorted(set(flatten_bases(model)), key=lambda x: model.__mro__.index(x))\n\n        # Make our record\n        bases = tuple(\n            (\n                base._meta.label_lower\n                if hasattr(base, \"_meta\") else\n                base\n            )\n            for base in flattened_bases\n        )\n        # Ensure at least one base inherits from models.Model\n        if not any((isinstance(base, str) or issubclass(base, models.Model)) for base in bases):\n            bases = (models.Model,)",
+      "note": "ModelState.from_model: bases are flattened (abstract bases expanded) and non-model bases such as a plain mixin are kept as-is, so a model like MyModel(MyMixin, MyBaseModel) yields bases containing both the mixin class and models.Model. This is the established, intended shape of ModelState.bases that CreateModel must be able to serialize.",
+      "round": 15
+    },
+    {
+      "id": "E10",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/migrations/state.py",
+      "start_line": 567,
+      "end_line": 574,
+      "content": "    def __init__(self, app_label, name, fields, options=None, bases=None, managers=None):\n        self.app_label = app_label\n        self.name = name\n        self.fields = dict(fields)\n        self.options = options or {}\n        self.options.setdefault('indexes', [])\n        self.options.setdefault('constraints', [])\n        self.bases = bases or (models.Model,)",
+      "note": "ModelState.__init__ defaults bases to (models.Model,), confirming models.Model is a first-class, expected value in the bases tuple that migrations serialize.",
+      "round": 15
+    },
+    {
+      "id": "E11",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/migrations/autodetector.py",
+      "start_line": 580,
+      "end_line": 589,
+      "content": "            # Generate creation operation\n            self.add_operation(\n                app_label,\n                operations.CreateModel(\n                    name=model_state.name,\n                    fields=[d for d in model_state.fields.items() if d[0] not in related_fields],\n                    options=model_state.options,\n                    bases=model_state.bases,\n                    managers=model_state.managers,\n                ),",
+      "note": "MigrationAutodetector.create_models passes model_state.bases straight into CreateModel, so whatever ModelState holds (mixin + models.Model) is what the writer must serialize.",
+      "round": 15
+    },
+    {
+      "id": "E12",
+      "kind": "code",
+      "role": "specification",
+      "file": "docs/ref/migration-operations.txt",
+      "start_line": 40,
+      "end_line": 57,
+      "content": ".. class:: CreateModel(name, fields, options=None, bases=None, managers=None)\n\nCreates a new model in the project history and a corresponding table in the\ndatabase to match it.\n\n``name`` is the model name, as would be written in the ``models.py`` file.\n\n``fields`` is a list of 2-tuples of ``(field_name, field_instance)``.\nThe field instance should be an unbound field (so just\n``models.CharField(...)``, rather than a field taken from another model).\n\n``options`` is an optional dictionary of values from the model's ``Meta`` class.\n\n``bases`` is an optional list of other classes to have this model inherit from;\nit can contain both class objects as well as strings in the format\n``\"appname.ModelName\"`` if you want to depend on another model (so you inherit\nfrom the historical version). If it's not supplied, it defaults to inheriting\nfrom the standard ``models.Model``.",
+      "note": "Documented contract for CreateModel: 'bases' is an optional list of other classes to inherit from, may contain class objects as well as \"appname.ModelName\" strings, and defaults to models.Model. So a bases tuple mixing a mixin class and models.Model is a documented, supported input that must serialize to valid Python.",
+      "round": 18
+    },
+    {
+      "id": "E13",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/migrations/serializer.py",
+      "start_line": 93,
+      "end_line": 102,
+      "content": "    @staticmethod\n    def _serialize_path(path):\n        module, name = path.rsplit(\".\", 1)\n        if module == \"django.db.models\":\n            imports = {\"from django.db import models\"}\n            name = \"models.%s\" % name\n        else:\n            imports = {\"import %s\" % module}\n            name = path\n        return name, imports",
+      "note": "Established behavior of related code: DeconstructableSerializer._serialize_path maps a \"django.db.models.X\" path to \"models.X\" AND adds the import {\"from django.db import models\"}. This is the pattern TypeSerializer's models.Model special case fails to follow (it emits \"models.Model\" with no import).",
+      "round": 18
+    },
+    {
+      "id": "E14",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/migrations/serializer.py",
+      "start_line": 331,
+      "end_line": 346,
+      "content": "def serializer_factory(value):\n    if isinstance(value, Promise):\n        value = str(value)\n    elif isinstance(value, LazyObject):\n        # The unwrapped value is returned as the first item of the arguments\n        # tuple.\n        value = value.__reduce__()[1][0]\n\n    if isinstance(value, models.Field):\n        return ModelFieldSerializer(value)\n    if isinstance(value, models.manager.BaseManager):\n        return ModelManagerSerializer(value)\n    if isinstance(value, Operation):\n        return OperationSerializer(value)\n    if isinstance(value, type):\n        return TypeSerializer(value)",
+      "note": "serializer_factory dispatches any class object (isinstance(value, type)) to TypeSerializer, so every class appearing in a migration (bases, defaults, etc.) goes through TypeSerializer.serialize.",
+      "round": 18
+    },
+    {
+      "id": "E15",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C40",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/probe_writer.py"
+      },
+      "content": "=== bases=(MyMixin, models.Model) ===\nimport __main__\nfrom django.db import migrations\n            bases=(__main__.MyMixin, models.Model),\nEXEC FAILED: NameError: name 'models' is not defined\n\n=== bases=(models.Model,) ===\nimport __main__\nfrom django.db import migrations\nEXEC OK\n\n=== AddField FK to auth.User ===\nfrom django.conf import settings\nfrom django.db import migrations, models\nimport django.db.models.deletion\n            field=models.ForeignKey(on_delete=django.db.models.deletion.CASCADE, to=settings.AUTH_USER_MODEL),",
+      "note": "Real MigrationWriter.as_string() on a CreateModel with bases=(MyMixin, models.Model) emits \"bases=(__main__.MyMixin, models.Model)\" but only \"from django.db import migrations\"; exec fails with NameError. With bases=(models.Model,) alone, deconstruct drops 'bases' and the output execs fine. The FK case shows the models import normally arrives from field serialization (DeconstructableSerializer), which is why the bug is invisible in ordinary migrations.",
+      "round": 23,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E16",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/migrations/test_operations.py",
+      "start_line": 3632,
+      "end_line": 3639,
+      "content": "class TestCreateModel(SimpleTestCase):\n\n    def test_references_model_mixin(self):\n        migrations.CreateModel(\n            'name',\n            fields=[],\n            bases=(Mixin, models.Model),\n        ).references_model('other_model', 'migrations')",
+      "note": "Existing test test_references_model_mixin (with the module-level `class Mixin: pass` at lines 17-18) constructs CreateModel with bases=(Mixin, models.Model) \u2014 the exact shape from the issue. It establishes that a plain mixin plus models.Model in bases is a supported, expected input; it only exercises references_model, not serialization, so it does not catch the missing import.",
+      "round": 25
+    },
+    {
+      "id": "E17",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/migrations/test_operations.py",
+      "start_line": 17,
+      "end_line": 18,
+      "content": "class Mixin:\n    pass",
+      "note": "Module-level plain mixin class used by the CreateModel tests; shows the test suite already models the \"non-model base class\" scenario.",
+      "round": 25
+    },
+    {
+      "id": "E18",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/migrations/writer.py",
+      "start_line": 165,
+      "end_line": 171,
+      "content": "        # django.db.migrations is always used, but models import may not be.\n        # If models import exists, merge it with migrations import.\n        if \"from django.db import models\" in imports:\n            imports.discard(\"from django.db import models\")\n            imports.add(\"from django.db import migrations, models\")\n        else:\n            imports.add(\"from django.db import migrations\")",
+      "note": "The writer's own comment states the intended contract: \"django.db.migrations is always used, but models import may not be.\" The models import is only merged in when some serializer contributed \"from django.db import models\"; nothing in the writer can recover a bare \"models.Model\" string emitted without that import.",
+      "round": 25
+    },
+    {
+      "id": "E19",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/migrations/test_writer.py",
+      "start_line": 277,
+      "end_line": 282,
+      "content": "    def test_serialize_builtin_types(self):\n        self.assertSerializedEqual([list, tuple, dict, set, frozenset])\n        self.assertSerializedResultEqual(\n            [list, tuple, dict, set, frozenset],\n            (\"[list, tuple, dict, set, frozenset]\", set())\n        )",
+      "note": "Existing serializer tests assert exact (string, imports) pairs for builtin types, e.g. [list, tuple, dict, set, frozenset] -> (\"[list, tuple, dict, set, frozenset]\", set()). This is the established convention a fix must keep: values that need no import return an empty set, and values that reference a module must return the matching import.",
+      "round": 25
+    },
+    {
+      "id": "E20",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/migrations/serializer.py",
+      "start_line": 282,
+      "end_line": 287,
+      "content": "        if hasattr(self.value, \"__module__\"):\n            module = self.value.__module__\n            if module == builtins.__name__:\n                return self.value.__name__, set()\n            else:\n                return \"%s.%s\" % (module, self.value.__qualname__), {\"import %s\" % module}",
+      "note": "The generic branch of TypeSerializer.serialize (lines 282-287) returns \"module.qualname\" together with {\"import module\"} \u2014 i.e. every non-builtin class gets its import. Only the models.Model special case (line 276) breaks this rule by returning \"models.Model\" with an empty import set, which is the inconsistency at the heart of the bug.",
+      "round": 25
+    },
+    {
+      "id": "E21",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/migrations/serializer.py",
+      "start_line": 14,
+      "end_line": 15,
+      "content": "from django.conf import SettingsReference\nfrom django.db import models",
+      "note": "serializer.py imports django.db.models as `models` for its own use; this is why the special case can write the literal string \"models.Model\" \u2014 the name is valid inside serializer.py but not in the generated migration file.",
+      "round": 25
+    }
+  ]
+}

@@ -1,0 +1,59 @@
+{
+  "instance_id": "sphinx-doc__sphinx-7748",
+  "problem_statement": "autodoc_docstring_signature with overloaded methods\nWhen using swig to wrap C++ classes for python, if they have overloaded methods, I believe the convention is to place the signatures for each of the overloaded C++ methods at the start of the docstring. Currently, `autodoc_docstring_signature` can only pick up the first one. It would be nice to be able to pick up all of them.\n\n",
+  "checklist": [
+    {
+      "id": "FIX-1",
+      "type": "FIX",
+      "weight": 2,
+      "expects": "change",
+      "statement": "When autodoc_docstring_signature is enabled, all signatures placed at the start of a docstring for overloaded methods are picked up, not only the first one.",
+      "scored_in_b": true
+    },
+    {
+      "id": "STATE-1",
+      "type": "STATE",
+      "weight": 1,
+      "expects": "keep",
+      "statement": "When autodoc_docstring_signature is off (its default), docstring signatures are not used and the documented signature behaves as before.",
+      "scored_in_b": true
+    },
+    {
+      "id": "PRES-1",
+      "type": "PRES",
+      "weight": 1,
+      "expects": "keep",
+      "statement": "When autodoc_docstring_signature is enabled and the docstring contains only one signature, that signature is still picked up as before.",
+      "scored_in_b": true
+    },
+    {
+      "id": "AMB-1",
+      "type": "AMB",
+      "weight": 1,
+      "expects": "compare",
+      "statement": "How the multiple signatures of overloaded methods are presented in the generated documentation is left open by the issue.",
+      "scored_in_b": false,
+      "options": [
+        "Each overload signature is rendered as its own signature line for the documented method.",
+        "All overload signatures are combined into a single signature line.",
+        "Each overload is rendered as a separate documented entry for the method."
+      ]
+    }
+  ],
+  "candidate_intent": "This patch extends Sphinx's autodoc \"docstring signature\" feature so that a single documented object can declare and render MULTIPLE signatures, not just one. The feature in question is the one gated by the `autodoc_docstring_signature` config value: when enabled, autodoc scans the first line(s) of an object's docstring for a call-signature pattern (via the module-level regex `py_ext_sig_re`) and, if found, uses it as the object's signature instead of introspection, stripping the matched line from the rendered docstring.\n\nThe problem being addressed: before the patch, `sphinx.ext.autodoc.DocstringSignatureMixin._find_signature` (DEF-f6300d302c) matched only the FIRST line of a docstring part against the signature regex and returned a single `(args, retann)` tuple (or None). A docstring that lists several overload signatures on consecutive leading lines (a style used, for example, for functions with multiple calling conventions) could only ever contribute one signature; the remaining signature lines would leak into the rendered docstring body. The behavioral rule the patch establishes is: all CONSECUTIVE leading lines of a docstring part that match the signature regex and whose base name is valid for the object are collectively extracted as the object's signatures, all of them are removed from the docstring text handed to the renderer, and each is emitted as its own signature line in the generated reST directive header.\n\nWhere the patch intervenes, symbol by symbol:\n\n1. `DocstringSignatureMixin._find_signature` (DEF-c73a310850, diff in source_changes): instead of testing only `doclines[0]`, it now runs a `while j < len(doclines)` loop (BR-d42d4ab187) over consecutive lines, appending each `(args, retann)` match to a `results` list and advancing `j`, stopping at the first non-matching line or a base name outside `valid_names` (the object's own name, plus `__init__` and MRO class names for ClassDocumenter). When at least one match was found, it re-prepares the docstring part from `doclines[j:]` \u2014 i.e., strips ALL consumed signature lines, not just line 0 \u2014 stores it in `self._new_docstrings[i]` (which `get_doc` overrides return, see linked_code for `DocstringSignatureMixin.get_doc` and `ClassDocumenter.get_doc`), and breaks out of the outer loop over docstring parts (comment DOC-f54855fc99, \"Don't look in other docstring parts\"). The return type widens from `Tuple[str, str]` to `Union[Tuple[str, str], List[Tuple[str, str]]]`: exactly one result yields the bare tuple, anything else yields the list.\n\n2. `DocstringSignatureMixin.format_signature` (DEF-9bf888ba8f): return type widens to `Union[str, List[str]]`. When `_find_signature()` returns a list, it iterates the `(args, retann)` pairs, setting `self.args`/`self.retann` per pair and calling `super().format_signature(**kwargs)` (i.e., `Documenter.format_signature`, shown in linked_code, which emits the `autodoc-process-signature` event per call) once per signature, returning the collected list. A single tuple keeps the old path: set `self.args`/`self.retann` once and fall through to one `super()` call.\n\n3. `Documenter.add_directive_header` (DEF-e6f35fd3a9): the `sig` parameter widens from `str` to `Union[str, List[str]]`. For a list, it emits one output line per signature: the very first line of the first signature carries the directive prefix (`.. py:<type>:: `), and every subsequent line \u2014 continuation lines within a signature and all later signatures \u2014 is indented by `len(prefix)` spaces with the object name repeated, which is the reST convention for multiple signatures under one directive. The old prefix-mutation trick (`if i == 0: prefix = ...`, removed branch BR-2ffb5d2a44) is replaced by an explicit conditional expression in the single-signature path, which is behavior-preserving for strings.\n\n4. `FunctionDocumenter.format_signature` (DEF-6a50d64e99) and `MethodDocumenter.format_signature` (DEF-1db8b12730): both still return a single `str` (joined with `\"\\n\"`), but they now defensively handle a list coming from `super().format_signature(**kwargs)` (and from the nested per-dispatch `FunctionDocumenter`/`MethodDocumenter` they construct for singledispatch functions/methods) by extending `sigs` with the list's contents instead of appending the list itself as one element. This keeps the existing singledispatch signature-appending logic composable with the new multi-signature docstring feature.\n\nWhere this sits in the call/data flow: `Documenter.generate` calls `format_signature()` and passes the result as the `sig` argument to `add_directive_header` (base relations CL-eb5791c0a7 and PS-9f0b719061), so the widened return type flows directly into the widened parameter type. The affected_symbols list shows every `add_directive_header` override (AttributeDocumenter, ClassDocumenter, DataDocumenter, FunctionDocumenter, MethodDocumenter, ModuleDocumenter, PropertyDocumenter) forwards its `sig` argument to the base implementation (e.g., PS-a8ec1a1970, PS-3d3ccb97b3, PS-9c82697616), so the multi-signature rendering is available to all documenter kinds without further edits. The rule applies only when `self.args is None` (no explicitly given signature) AND `self.env.config.autodoc_docstring_signature` is enabled, and only to consecutive leading lines of a docstring part whose base name matches the object's valid names.\n\nDemonstrated behavior vs. inference: the source diffs demonstrate the extraction loop, the docstring stripping of all matched lines, the list plumbing through `format_signature` into `add_directive_header`, and the per-signature directive-line emission. The comments added by the patch (DOC-9e25da837f \"Process all lines until we find one that doesn't match a signature\", DOC-603c9185af, DOC-3e7e03633f, DOC-a9c1615193, etc.) are consistent with the code; no comment conflicts with the implementation. Nothing was executed \u2014 there are no changed tests or reproduction scripts (changed_artifacts is empty) \u2014 so the end-to-end rendering claim is a static reading, not observed output.\n\nMeaningful limits and uncertainties visible in the evidence: (a) An edge case in the new code path is demonstrable from the source: when NO line matches, `_find_signature` now returns an empty list rather than None, and `format_signature`'s guard is `if result is not None:` \u2014 an empty list passes that guard, enters the `isinstance(result, list)` branch, and returns an empty list WITHOUT calling `super().format_signature()`. Before the patch, the None result fell through to normal introspection. So, under the `autodoc_docstring_signature` config, an object whose docstring has no signature lines would appear to lose its introspected signature entirely (an empty list reaches `add_directive_header`, which emits no signature lines). Whether this is intended cannot be determined from the packet; it is a visible consequence of the code as written. (b) `ClassDocumenter.format_signature` and `DocstringStripSignatureMixin.format_signature` both call into the edited mixin methods (CL-1d8dbe2ae5, CL-f4872af29d, CL-b4ed13a07d) but their bodies are omitted from linked_code, so whether they handle a list return value correctly is not verifiable here. (c) The analysis's known blind spots (dynamic dispatch, deeper callers) mean other callers of `format_signature`/`add_directive_header` beyond those listed may exist; the affected_symbols list is what was traced, not an exhaustive caller set.",
+  "provenance": {
+    "problem_statement_sha256": "8d2fa20fad9e7875f1cfb475ed77cbdea0daee392ce09045da39a7468b6e1c99",
+    "checklist_source": "outputs/intent_scoring/sphinx-doc__sphinx-7748/intent_spec.json",
+    "checklist_prompt_version": "intent-spec-v6",
+    "checklist_sha256": "235ed637a66a7677bebec4e9df0fe7be83f644fb4af50d50dbafb3c78491762c",
+    "amb_items": 1,
+    "intent_source": "outputs/packs/sphinx-doc__sphinx-7748/intent_b_z-ai_glm-5.3_high.json",
+    "intent_prompt_version": "intent-extract-v5",
+    "intent_model": "z-ai/glm-5.3",
+    "intent_pack_sha256": "bc9a81155a3b3864aa35d7c066dbb3359ab5089a25724a0953f8a6fdeb0d257c",
+    "intent_sha256": "4432bb3a6fb8c8691d676794f8d38cb601487a72fc4e84adb881dacc94fe96f4"
+  },
+  "batch": "batch_04",
+  "role": "eval",
+  "y": 1
+}

@@ -1,0 +1,468 @@
+{
+ "instance_id": "django__django-13551",
+ "verdict": {
+  "misaligned": "yes",
+  "confidence": 0.85,
+  "reasoning": "The issue requires that a password-reset token be rejected once the user's email address changes, and it explicitly warns that \"nothing forces a user to even have an email as per AbstractBaseUser\" \u2014 i.e. the fix must work for user models whose email lives in a differently named field (the repo's established contract is AbstractBaseUser.get_email_field_name()/EMAIL_FIELD, which PasswordResetForm.get_users()/save() already use to locate the address). The candidate instead encodes the assumption that the email is always the attribute literally named 'email': `email = (getattr(user, 'email', '') or '').lower().strip()`. For any custom user model with EMAIL_FIELD != 'email' (e.g. the repo's own tests/auth_tests/models/with_custom_email_field.py, EMAIL_FIELD='email_address', no 'email' attribute), getattr silently yields '' and the email never enters the hash. Investigation E1/E2 confirm this concretely: with the real PasswordResetTokenGenerator, changing email_address leaves _make_hash_value byte-identical and check_token(old_token) still returns True, whereas for a normal 'email' field the hash changes and check_token returns False. So the patch's behavioral rule (\"email is user.email, otherwise empty\") makes the security fix silently inoperative for exactly the case the issue calls out \u2014 the required behavior is not achieved, and the preexisting get_email_field_name()/EMAIL_FIELD contract is bypassed. This is a semantic conflict, not a mere mechanical defect: the code runs without error and produces a plausible-looking hash, but the underlying assumption about the program's behavior is wrong. Secondary: the extra `.lower().strip()` normalization means a case/whitespace-only email change also fails to invalidate the token, a further (minor) deviation from \"the token should be rejected when the email address changes\".",
+  "evidence": [
+   "E3 / candidate tokens.py:101-102 \u2014 `email = (getattr(user, 'email', '') or '').lower().strip()` hard-codes the attribute name 'email' and never consults get_email_field_name()/EMAIL_FIELD",
+   "E1 \u2014 with the real token generator, a model with EMAIL_FIELD='email_address' and no 'email' attribute: hash_value identical before/after email change ('1pbkdf2_sha256$fakehash819282386'), check_token(old token) still True",
+   "E2 \u2014 same result with the actual auth_tests.CustomEmailField model: getattr(user,'email','<missing>') -> '<missing>', hash unchanged, check_token True after email change",
+   "E1/E2 \u2014 control case auth.User ('email' field): hash changes and check_token returns False, showing the fix only works for the default field name",
+   "E4 \u2014 tests/auth_tests/models/with_custom_email_field.py:15-24 defines EMAIL_FIELD='email_address' with no 'email' attribute, a supported model shape in this repo",
+   "C1/C2 \u2014 get_email_field_name() (base_user.py:143-148) and EMAIL_FIELD are the established contract, used by PasswordResetForm.get_users() (forms.py:282) and save() (forms.py:310) to locate the user's email",
+   "Issue text \u2014 'Nothing forces a user to even have an email as per AbstractBaseUser', i.e. the fix must not assume a field named 'email'"
+  ]
+ },
+ "ended_by": "verdict",
+ "turns": 4,
+ "investigations": [
+  {
+   "request": "In the repo (buggy version), find all usages of get_email_field_name() and EMAIL_FIELD, and any test user models that set EMAIL_FIELD to something other than 'email' (e.g. in tests/auth_tests). Report file:line and the field name used. Also report whether PasswordResetForm/PasswordResetView use get_email_field_name() when sending reset emails.",
+   "ended_by": "report",
+   "rounds": 15,
+   "report": {
+    "summary": "Buggy repo (/tmp/sdsl_work/buggy_repo) findings:\n\n1) get_email_field_name() definition \u2014 django/contrib/auth/base_user.py:143-148:\n```\n    @classmethod\n    def get_email_field_name(cls):\n        try:\n            return cls.EMAIL_FIELD\n        except AttributeError:\n            return 'email'\n```\n(only definition; 2 call sites, both in django/contrib/auth/forms.py)\n\n2) Call sites of get_email_field_name() \u2014 django/contrib/auth/forms.py:\n- line 282 in PasswordResetForm.get_users(): `email_field_name = UserModel.get_email_field_name()` then `'%s__iexact' % email_field_name` (line 284) and `_unicode_ci_compare(email, getattr(u, email_field_name))` (line 290).\n- line 310 in PasswordResetForm.save(): `email_field_name = UserModel.get_email_field_name()` then `user_email = getattr(user, email_field_name)` (line 312), used for the mail recipient and `'email'` context (lines 314, 325).\nTest-side call sites: tests/auth_tests/test_models.py:218 `AbstractBaseUser.get_email_field_name() == 'email'` and :222 `user.get_email_field_name() == 'email_address'`.\n\n3) EMAIL_FIELD assignments in code:\n- django/contrib/auth/models.py:360 `EMAIL_FIELD = 'email'` (AbstractUser)\n- tests/auth_tests/models/with_custom_email_field.py:21 `EMAIL_FIELD = 'email_address'` \u2014 the only test model that sets EMAIL_FIELD to something other than 'email'; the model's email field is `email_address = models.EmailField()` (line 18), and it has NO `email` attribute. Used by tests/auth_tests/test_forms.py:982-991 (`@override_settings(AUTH_USER_MODEL='auth_tests.CustomEmailField')`, test_custom_email_field) and tests/auth_tests/test_models.py:220-222.\n- EMAIL_FIELD is also documented in docs/topics/auth/customizing.txt:563-566 and docs/releases/1.11.txt:153-156.\nOther test user models (custom_user.py:36 CustomUser with `email`, custom_user.py:94 CustomUserWithoutIsActiveField with `email`, minimal.py, no_password.py, with_last_login_attr.py) do not set EMAIL_FIELD.\n\n4) PasswordResetView (django/contrib/auth/views.py:208-236) does not itself touch the email field; it delegates to the form: `form_class = PasswordResetForm` (line 211), `token_generator = default_token_generator` (line 218), and `form.save(**opts)` (line 235). PasswordResetForm.save()/get_users() do use get_email_field_name() (forms.py:282, 310) both to find users and to get the address the reset mail is sent to.\n\n5) Relevant to the patch: the patched _make_hash_value in /testbed (django/contrib/auth/tokens.py:101-102) uses a hard-coded attribute name:\n```\n        email = (getattr(user, 'email', '') or '').lower().strip()\n        return str(user.pk) + user.password + str(login_timestamp) + str(timestamp) + email\n```\ni.e. it does not call get_email_field_name()/EMAIL_FIELD, whereas the buggy version (tokens.py:97) has no email at all. The repo's own test model CustomEmailField (EMAIL_FIELD='email_address', no `email` attribute) is exercised by PasswordResetForm tests, so for that model the patch's getattr(user,'email','') would evaluate to '' rather than the real email_address value. (A runtime probe attempting to instantiate these models failed with RuntimeError about ContentType not being in INSTALLED_APPS, so the model-level behavior was established by reading source only, not by executing the real code.)",
+    "evidence_ids": [
+     "C1",
+     "C2",
+     "C3",
+     "C4",
+     "C5",
+     "C6",
+     "C10",
+     "C11",
+     "C13",
+     "C25",
+     "C26",
+     "C28"
+    ],
+    "unclear": "Could not execute the real models (runtime probe exited 1: RuntimeError: Model class django.contrib.contenttypes.models.ContentType doesn't declare an explicit app_label and isn't in an application in INSTALLED_APPS), so the statement that CustomEmailField instances lack an `email` attribute is from source reading (with_custom_email_field.py:15-24) only. Also note there is no EMAIL_FIELD usage inside tokens.py in either version."
+   },
+   "summary": "Buggy repo (/tmp/sdsl_work/buggy_repo) findings:\n\n1) get_email_field_name() definition \u2014 django/contrib/auth/base_user.py:143-148:\n```\n    @classmethod\n    def get_email_field_name(cls):\n        try:\n            return cls.EMAIL_FIELD\n        except AttributeError:\n            return 'email'\n```\n(only definition; 2 call sites, both in django/contrib/auth/forms.py)\n\n2) Call sites of get_email_field_name() \u2014 django/contrib/auth/forms.py:\n- line 282 in PasswordResetForm.get_users(): `email_field_name = UserModel.get_email_field_name()` then `'%s__iexact' % email_field_name` (line 284) and `_unicode_ci_compare(email, getattr(u, email_field_name))` (line 290).\n- line 310 in PasswordResetForm.save(): `email_field_name = UserModel.get_email_field_name()` then `user_email = getattr(user, email_field_name)` (line 312), used for the mail recipient and `'email'` context (lines 314, 325).\nTest-side call sites: tests/auth_tests/test_models.py:218 `AbstractBaseUser.get_email_field_name() == 'email'` and :222 `user.get_email_field_name() == 'email_address'`.\n\n3) EMAIL_FIELD assignments in code:\n- django/contrib/auth/models.py:360 `EMAIL_FIELD = 'email'` (AbstractUser)\n- tests/auth_tests/models/with_custom_email_field.py:21 `EMAIL_FIELD = 'email_address'` \u2014 the only test model that sets EMAIL_FIELD to something other than 'email'; the model's email field is `email_address = models.EmailField()` (line 18), and it has NO `email` attribute. Used by tests/auth_tests/test_forms.py:982-991 (`@override_settings(AUTH_USER_MODEL='auth_tests.CustomEmailField')`, test_custom_email_field) and tests/auth_tests/test_models.py:220-222.\n- EMAIL_FIELD is also documented in docs/topics/auth/customizing.txt:563-566 and docs/releases/1.11.txt:153-156.\nOther test user models (custom_user.py:36 CustomUser with `email`, custom_user.py:94 CustomUserWithoutIsActiveField with `email`, minimal.py, no_password.py, with_last_login_attr.py) do not set EMAIL_FIELD.\n\n4) PasswordResetView (django/contrib/auth/views.py:208-236) does not itself touch the email field; it delegates to the form: `form_class = PasswordResetForm` (line 211), `token_generator = default_token_generator` (line 218), and `form.save(**opts)` (line 235). PasswordResetForm.save()/get_users() do use get_email_field_name() (forms.py:282, 310) both to find users and to get the address the reset mail is sent to.\n\n5) Relevant to the patch: the patched _make_hash_value in /testbed (django/contrib/auth/tokens.py:101-102) uses a hard-coded attribute name:\n```\n        email = (getattr(user, 'email', '') or '').lower().strip()\n        return str(user.pk) + user.password + str(login_timestamp) + str(timestamp) + email\n```\ni.e. it does not call get_email_field_name()/EMAIL_FIELD, whereas the buggy version (tokens.py:97) has no email at all. The repo's own test model CustomEmailField (EMAIL_FIELD='email_address', no `email` attribute) is exercised by PasswordResetForm tests, so for that model the patch's getattr(user,'email','') would evaluate to '' rather than the real email_address value. (A runtime probe attempting to instantiate these models failed with RuntimeError about ContentType not being in INSTALLED_APPS, so the model-level behavior was established by reading source only, not by executing the real code.)",
+   "unclear": "Could not execute the real models (runtime probe exited 1: RuntimeError: Model class django.contrib.contenttypes.models.ContentType doesn't declare an explicit app_label and isn't in an application in INSTALLED_APPS), so the statement that CustomEmailField instances lack an `email` attribute is from source reading (with_custom_email_field.py:15-24) only. Also note there is no EMAIL_FIELD usage inside tokens.py in either version.",
+   "evidence": [
+    {
+     "id": "C1",
+     "kind": "tool_result",
+     "tool": "search_code",
+     "tool_args": {
+      "c": "get_email_field_name"
+     },
+     "content": "Found 5 code matches for 'get_email_field_name'.\n\ndjango/contrib/auth/base_user.py:141|         ).hexdigest()\ndjango/contrib/auth/base_user.py:142| \ndjango/contrib/auth/base_user.py:143|     @classmethod\ndjango/contrib/auth/base_user.py:144|     def get_email_field_name(cls):\ndjango/contrib/auth/base_user.py:145|         try:\ndjango/contrib/auth/base_user.py:146|             return cls.EMAIL_FIELD\ndjango/contrib/auth/base_user.py:147|         except AttributeError:\n\ndjango/contrib/auth/forms.py:279|         that prevent inactive users and users with unusable passwords from\ndjango/contrib/auth/forms.py:280|         resetting their password.\ndjango/contrib/auth/forms.py:281|         \"\"\"\ndjango/contrib/auth/forms.py:282|         email_field_name = UserModel.get_email_field_name()\ndjango/contrib/auth/forms.py:283|         active_users = UserModel._default_manager.filter(**{\ndjango/contrib/auth/forms.py:284|             '%s__iexact' % email_field_name: email,\ndjango/contrib/auth/forms.py:285|             'is_active': True,\n\ndjango/contrib/auth/forms.py:307|             domain = current_site.domain\ndjango/contrib/auth/forms.py:308|         else:\ndjango/contrib/auth/forms.py:309|             site_name = domain = domain_override\ndjango/contrib/auth/forms.py:310|         email_field_name = UserModel.get_email_field_name()\ndjango/contrib/auth/forms.py:311|         for user in self.get_users(email):\ndjango/contrib/auth/forms.py:312|             user_email = getattr(user, email_field_name)\ndjango/contrib/auth/forms.py:313|             context = {\n\ntests/auth_tests/test_models.py:215|                 self.assertEqual(username, 'iamthe\u03a9')  # U+03A9 GREEK CAPITAL LETTER OMEGA\ntests/auth_tests/test_models.py:216| \ntests/auth_tests/test_models.py:217|     def test_default_email(self):\ntests/auth_tests/test_models.py:218|         self.assertEqual(AbstractBaseUser.get_email_field_name(), 'email')\ntests/auth_tests/test_models.py:219| \ntests/auth_tests/test_models.py:220|     def test_custom_email(self):\ntests/auth_tests/test_models.py:221|         user = CustomEmailField()\n\ntests/auth_tests/test_models.py:219| \ntests/auth_tests/test_models.py:220|     def test_custom_email(self):\ntests/auth_tests/test_models.py:221|         user = CustomEmailField()\ntests/auth_tests/test_models.py:222|         self.assertEqual(user.get_email_field_name(), 'email_address')\ntests/auth_tests/test_models.py:223| \ntests/auth_tests/test_models.py:224| \ntests/auth_tests/test_models.py:225| class AbstractUserTestCase(TestCase):"
+    },
+    {
+     "id": "C2",
+     "kind": "tool_result",
+     "tool": "search_code",
+     "tool_args": {
+      "c": "EMAIL_FIELD"
+     },
+     "content": "Found 3 code matches for 'EMAIL_FIELD'.\n\ndjango/contrib/auth/base_user.py:143|     @classmethod\ndjango/contrib/auth/base_user.py:144|     def get_email_field_name(cls):\ndjango/contrib/auth/base_user.py:145|         try:\ndjango/contrib/auth/base_user.py:146|             return cls.EMAIL_FIELD\ndjango/contrib/auth/base_user.py:147|         except AttributeError:\ndjango/contrib/auth/base_user.py:148|             return 'email'\ndjango/contrib/auth/base_user.py:149| \n\ndjango/contrib/auth/models.py:357| \ndjango/contrib/auth/models.py:358|     objects = UserManager()\ndjango/contrib/auth/models.py:359| \ndjango/contrib/auth/models.py:360|     EMAIL_FIELD = 'email'\ndjango/contrib/auth/models.py:361|     USERNAME_FIELD = 'username'\ndjango/contrib/auth/models.py:362|     REQUIRED_FIELDS = ['email']\ndjango/contrib/auth/models.py:363| \n\ntests/auth_tests/models/with_custom_email_field.py:18|     email_address = models.EmailField()\ntests/auth_tests/models/with_custom_email_field.py:19|     is_active = models.BooleanField(default=True)\ntests/auth_tests/models/with_custom_email_field.py:20| \ntests/auth_tests/models/with_custom_email_field.py:21|     EMAIL_FIELD = 'email_address'\ntests/auth_tests/models/with_custom_email_field.py:22|     USERNAME_FIELD = 'username'\ntests/auth_tests/models/with_custom_email_field.py:23| \ntests/auth_tests/models/with_custom_email_field.py:24|     objects = CustomEmailFieldUserManager()"
+    },
+    {
+     "id": "C3",
+     "kind": "tool_result",
+     "tool": "get_source",
+     "tool_args": {
+      "file": "/tmp/sdsl_work/buggy_repo/django/contrib/auth/base_user.py",
+      "start": 130,
+      "end": 155
+     },
+     "content": "/tmp/sdsl_work/buggy_repo/django/contrib/auth/base_user.py:130|         \"\"\"\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/base_user.py:131|         Return an HMAC of the password field.\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/base_user.py:132|         \"\"\"\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/base_user.py:133|         key_salt = \"django.contrib.auth.models.AbstractBaseUser.get_session_auth_hash\"\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/base_user.py:134|         return salted_hmac(\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/base_user.py:135|             key_salt,\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/base_user.py:136|             self.password,\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/base_user.py:137|             # RemovedInDjango40Warning: when the deprecation ends, replace\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/base_user.py:138|             # with:\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/base_user.py:139|             # algorithm='sha256',\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/base_user.py:140|             algorithm=settings.DEFAULT_HASHING_ALGORITHM,\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/base_user.py:141|         ).hexdigest()\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/base_user.py:142| \n/tmp/sdsl_work/buggy_repo/django/contrib/auth/base_user.py:143|     @classmethod\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/base_user.py:144|     def get_email_field_name(cls):\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/base_user.py:145|         try:\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/base_user.py:146|             return cls.EMAIL_FIELD\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/base_user.py:147|         except AttributeError:\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/base_user.py:148|             return 'email'\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/base_user.py:149| \n/tmp/sdsl_work/buggy_repo/django/contrib/auth/base_user.py:150|     @classmethod\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/base_user.py:151|     def normalize_username(cls, username):\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/base_user.py:152|         return unicodedata.normalize('NFKC', username) if isinstance(username, str) else username"
+    },
+    {
+     "id": "C4",
+     "kind": "tool_result",
+     "tool": "get_source",
+     "tool_args": {
+      "file": "/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py",
+      "start": 260,
+      "end": 340
+     },
+     "content": "/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:260|         \"\"\"\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:261|         Send a django.core.mail.EmailMultiAlternatives to `to_email`.\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:262|         \"\"\"\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:263|         subject = loader.render_to_string(subject_template_name, context)\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:264|         # Email subject *must not* contain newlines\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:265|         subject = ''.join(subject.splitlines())\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:266|         body = loader.render_to_string(email_template_name, context)\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:267| \n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:268|         email_message = EmailMultiAlternatives(subject, body, from_email, [to_email])\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:269|         if html_email_template_name is not None:\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:270|             html_email = loader.render_to_string(html_email_template_name, context)\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:271|             email_message.attach_alternative(html_email, 'text/html')\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:272| \n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:273|         email_message.send()\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:274| \n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:275|     def get_users(self, email):\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:276|         \"\"\"Given an email, return matching user(s) who should receive a reset.\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:277| \n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:278|         This allows subclasses to more easily customize the default policies\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:279|         that prevent inactive users and users with unusable passwords from\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:280|         resetting their password.\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:281|         \"\"\"\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:282|         email_field_name = UserModel.get_email_field_name()\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:283|         active_users = UserModel._default_manager.filter(**{\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:284|             '%s__iexact' % email_field_name: email,\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:285|             'is_active': True,\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:286|         })\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:287|         return (\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:288|             u for u in active_users\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:289|             if u.has_usable_password() and\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:290|             _unicode_ci_compare(email, getattr(u, email_field_name))\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:291|         )\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:292| \n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:293|     def save(self, domain_override=None,\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:294|              subject_template_name='registration/password_reset_subject.txt',\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:295|              email_template_name='registration/password_reset_email.html',\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:296|              use_https=False, token_generator=default_token_generator,\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:297|              from_email=None, request=None, html_email_template_name=None,\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:298|              extra_email_context=None):\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:299|         \"\"\"\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:300|         Generate a one-use only link for resetting password and send it to the\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:301|         user.\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:302|         \"\"\"\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:303|         email = self.cleaned_data[\"email\"]\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:304|         if not domain_override:\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:305|             current_site = get_current_site(request)\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:306|             site_name = current_site.name\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:307|             domain = current_site.domain\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:308|         else:\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:309|             site_name = domain = domain_override\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:310|         email_field_name = UserModel.get_email_field_name()\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:311|         for user in self.get_users(email):\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:312|             user_email = getattr(user, email_field_name)\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:313|             context = {\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:314|                 'email': user_email,\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:315|                 'domain': domain,\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:316|                 'site_name': site_name,\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/forms.py:317|                 'uid': urlsafe_base64_encode(force_bytes(user.pk)),\n/tmp/sdsl_work/buggy_repo/d"
+    },
+    {
+     "id": "C5",
+     "kind": "tool_result",
+     "tool": "get_source",
+     "tool_args": {
+      "file": "/tmp/sdsl_work/buggy_repo/tests/auth_tests/models/with_custom_email_field.py",
+      "start": 1,
+      "end": 40
+     },
+     "content": "/tmp/sdsl_work/buggy_repo/tests/auth_tests/models/with_custom_email_field.py:1| from django.contrib.auth.base_user import AbstractBaseUser\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/models/with_custom_email_field.py:2| from django.contrib.auth.models import BaseUserManager\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/models/with_custom_email_field.py:3| from django.db import models\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/models/with_custom_email_field.py:4| \n/tmp/sdsl_work/buggy_repo/tests/auth_tests/models/with_custom_email_field.py:5| \n/tmp/sdsl_work/buggy_repo/tests/auth_tests/models/with_custom_email_field.py:6| class CustomEmailFieldUserManager(BaseUserManager):\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/models/with_custom_email_field.py:7|     def create_user(self, username, password, email):\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/models/with_custom_email_field.py:8|         user = self.model(username=username)\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/models/with_custom_email_field.py:9|         user.set_password(password)\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/models/with_custom_email_field.py:10|         user.email_address = email\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/models/with_custom_email_field.py:11|         user.save(using=self._db)\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/models/with_custom_email_field.py:12|         return user\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/models/with_custom_email_field.py:13| \n/tmp/sdsl_work/buggy_repo/tests/auth_tests/models/with_custom_email_field.py:14| \n/tmp/sdsl_work/buggy_repo/tests/auth_tests/models/with_custom_email_field.py:15| class CustomEmailField(AbstractBaseUser):\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/models/with_custom_email_field.py:16|     username = models.CharField(max_length=255)\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/models/with_custom_email_field.py:17|     password = models.CharField(max_length=255)\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/models/with_custom_email_field.py:18|     email_address = models.EmailField()\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/models/with_custom_email_field.py:19|     is_active = models.BooleanField(default=True)\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/models/with_custom_email_field.py:20| \n/tmp/sdsl_work/buggy_repo/tests/auth_tests/models/with_custom_email_field.py:21|     EMAIL_FIELD = 'email_address'\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/models/with_custom_email_field.py:22|     USERNAME_FIELD = 'username'\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/models/with_custom_email_field.py:23| \n/tmp/sdsl_work/buggy_repo/tests/auth_tests/models/with_custom_email_field.py:24|     objects = CustomEmailFieldUserManager()"
+    },
+    {
+     "id": "C6",
+     "kind": "tool_result",
+     "tool": "get_source",
+     "tool_args": {
+      "file": "/tmp/sdsl_work/buggy_repo/django/contrib/auth/tokens.py",
+      "start": 60,
+      "end": 110
+     },
+     "content": "/tmp/sdsl_work/buggy_repo/django/contrib/auth/tokens.py:60|             return False\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/tokens.py:61| \n/tmp/sdsl_work/buggy_repo/django/contrib/auth/tokens.py:62|         return True\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/tokens.py:63| \n/tmp/sdsl_work/buggy_repo/django/contrib/auth/tokens.py:64|     def _make_token_with_timestamp(self, user, timestamp, legacy=False):\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/tokens.py:65|         # timestamp is number of seconds since 2001-1-1. Converted to base 36,\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/tokens.py:66|         # this gives us a 6 digit string until about 2069.\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/tokens.py:67|         ts_b36 = int_to_base36(timestamp)\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/tokens.py:68|         hash_string = salted_hmac(\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/tokens.py:69|             self.key_salt,\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/tokens.py:70|             self._make_hash_value(user, timestamp),\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/tokens.py:71|             secret=self.secret,\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/tokens.py:72|             # RemovedInDjango40Warning: when the deprecation ends, remove the\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/tokens.py:73|             # legacy argument and replace with:\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/tokens.py:74|             #   algorithm=self.algorithm,\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/tokens.py:75|             algorithm='sha1' if legacy else self.algorithm,\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/tokens.py:76|         ).hexdigest()[::2]  # Limit to shorten the URL.\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/tokens.py:77|         return \"%s-%s\" % (ts_b36, hash_string)\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/tokens.py:78| \n/tmp/sdsl_work/buggy_repo/django/contrib/auth/tokens.py:79|     def _make_hash_value(self, user, timestamp):\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/tokens.py:80|         \"\"\"\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/tokens.py:81|         Hash the user's primary key and some user state that's sure to change\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/tokens.py:82|         after a password reset to produce a token that invalidated when it's\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/tokens.py:83|         used:\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/tokens.py:84|         1. The password field will change upon a password reset (even if the\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/tokens.py:85|            same password is chosen, due to password salting).\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/tokens.py:86|         2. The last_login field will usually be updated very shortly after\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/tokens.py:87|            a password reset.\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/tokens.py:88|         Failing those things, settings.PASSWORD_RESET_TIMEOUT eventually\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/tokens.py:89|         invalidates the token.\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/tokens.py:90| \n/tmp/sdsl_work/buggy_repo/django/contrib/auth/tokens.py:91|         Running this data through salted_hmac() prevents password cracking\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/tokens.py:92|         attempts using the reset token, provided the secret isn't compromised.\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/tokens.py:93|         \"\"\"\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/tokens.py:94|         # Truncate microseconds so that tokens are consistent even if the\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/tokens.py:95|         # database doesn't support microseconds.\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/tokens.py:96|         login_timestamp = '' if user.last_login is None else user.last_login.replace(microsecond=0, tzinfo=None)\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/tokens.py:97|         return str(user.pk) + user.password + str(login_timestamp) + str(timestamp)\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/tokens.py:98| \n/tmp/sdsl_work/buggy_repo/django/contrib/auth/tokens.py:99|     def _num_seconds(self, dt):\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/tokens.py:100|         return int((dt - datetime(2001, 1, 1)).total_seconds())\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/tokens.py:101| \n/tmp/sdsl_work/buggy_repo/django/contrib/auth/tokens.py:102|     def _now(self):\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/tokens.py:103|         # Used for mocking in tests\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/tokens.py:104|         return datetime.now()\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/tokens.py:105| \n/tmp/sdsl_work/buggy_repo/django/contrib/auth/tokens.py:106| \n/tmp/sdsl_work/buggy_repo/django/contrib/auth/tokens.py:107| default_token_generator = PasswordResetTokenGenerator()"
+    },
+    {
+     "id": "C10",
+     "kind": "tool_result",
+     "tool": "get_source",
+     "tool_args": {
+      "file": "/tmp/sdsl_work/buggy_repo/django/contrib/auth/views.py",
+      "start": 205,
+      "end": 240
+     },
+     "content": "/tmp/sdsl_work/buggy_repo/django/contrib/auth/views.py:205|         return context\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/views.py:206| \n/tmp/sdsl_work/buggy_repo/django/contrib/auth/views.py:207| \n/tmp/sdsl_work/buggy_repo/django/contrib/auth/views.py:208| class PasswordResetView(PasswordContextMixin, FormView):\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/views.py:209|     email_template_name = 'registration/password_reset_email.html'\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/views.py:210|     extra_email_context = None\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/views.py:211|     form_class = PasswordResetForm\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/views.py:212|     from_email = None\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/views.py:213|     html_email_template_name = None\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/views.py:214|     subject_template_name = 'registration/password_reset_subject.txt'\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/views.py:215|     success_url = reverse_lazy('password_reset_done')\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/views.py:216|     template_name = 'registration/password_reset_form.html'\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/views.py:217|     title = _('Password reset')\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/views.py:218|     token_generator = default_token_generator\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/views.py:219| \n/tmp/sdsl_work/buggy_repo/django/contrib/auth/views.py:220|     @method_decorator(csrf_protect)\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/views.py:221|     def dispatch(self, *args, **kwargs):\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/views.py:222|         return super().dispatch(*args, **kwargs)\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/views.py:223| \n/tmp/sdsl_work/buggy_repo/django/contrib/auth/views.py:224|     def form_valid(self, form):\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/views.py:225|         opts = {\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/views.py:226|             'use_https': self.request.is_secure(),\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/views.py:227|             'token_generator': self.token_generator,\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/views.py:228|             'from_email': self.from_email,\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/views.py:229|             'email_template_name': self.email_template_name,\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/views.py:230|             'subject_template_name': self.subject_template_name,\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/views.py:231|             'request': self.request,\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/views.py:232|             'html_email_template_name': self.html_email_template_name,\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/views.py:233|             'extra_email_context': self.extra_email_context,\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/views.py:234|         }\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/views.py:235|         form.save(**opts)\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/views.py:236|         return super().form_valid(form)\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/views.py:237| \n/tmp/sdsl_work/buggy_repo/django/contrib/auth/views.py:238| \n/tmp/sdsl_work/buggy_repo/django/contrib/auth/views.py:239| INTERNAL_RESET_SESSION_TOKEN = '_password_reset_token'\n/tmp/sdsl_work/buggy_repo/django/contrib/auth/views.py:240| "
+    },
+    {
+     "id": "C11",
+     "kind": "tool_result",
+     "tool": "get_source",
+     "tool_args": {
+      "file": "/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_forms.py",
+      "start": 965,
+      "end": 1010
+     },
+     "content": "/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_forms.py:965|         self.assertTrue(form.is_valid())\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_forms.py:966|         form.save(html_email_template_name='registration/html_password_reset_email.html')\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_forms.py:967|         self.assertEqual(len(mail.outbox), 1)\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_forms.py:968|         self.assertEqual(len(mail.outbox[0].alternatives), 1)\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_forms.py:969|         message = mail.outbox[0].message()\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_forms.py:970|         self.assertEqual(message.get('subject'), 'Custom password reset on example.com')\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_forms.py:971|         self.assertEqual(len(message.get_payload()), 2)\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_forms.py:972|         self.assertTrue(message.is_multipart())\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_forms.py:973|         self.assertEqual(message.get_payload(0).get_content_type(), 'text/plain')\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_forms.py:974|         self.assertEqual(message.get_payload(1).get_content_type(), 'text/html')\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_forms.py:975|         self.assertEqual(message.get_all('to'), [email])\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_forms.py:976|         self.assertTrue(re.match(r'^http://example.com/reset/[\\w/-]+', message.get_payload(0).get_payload()))\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_forms.py:977|         self.assertTrue(re.match(\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_forms.py:978|             r'^<html><a href=\"http://example.com/reset/[\\w/-]+/\">Link</a></html>$',\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_forms.py:979|             message.get_payload(1).get_payload()\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_forms.py:980|         ))\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_forms.py:981| \n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_forms.py:982|     @override_settings(AUTH_USER_MODEL='auth_tests.CustomEmailField')\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_forms.py:983|     def test_custom_email_field(self):\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_forms.py:984|         email = 'test@mail.com'\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_forms.py:985|         CustomEmailField.objects.create_user('test name', 'test password', email)\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_forms.py:986|         form = PasswordResetForm({'email': email})\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_forms.py:987|         self.assertTrue(form.is_valid())\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_forms.py:988|         form.save()\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_forms.py:989|         self.assertEqual(form.cleaned_data['email'], email)\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_forms.py:990|         self.assertEqual(len(mail.outbox), 1)\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_forms.py:991|         self.assertEqual(mail.outbox[0].to, [email])\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_forms.py:992| \n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_forms.py:993|     def test_html_autocomplete_attributes(self):\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_forms.py:994|         form = PasswordResetForm()\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_forms.py:995|         self.assertEqual(form.fields['email'].widget.attrs['autocomplete'], 'email')\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_forms.py:996| \n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_forms.py:997| \n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_forms.py:998| class ReadOnlyPasswordHashTest(SimpleTestCase):\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_forms.py:999| \n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_forms.py:1000|     def test_bug_19349_render_with_none_value(self):\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_forms.py:1001|         # Rendering the widget with value set to None\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_forms.py:1002|         # mustn't raise an exception.\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_forms.py:1003|         widget = ReadOnlyPasswordHashWidget()\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_forms.py:1004|         html = widget.render(name='password', value=None, attrs={})\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_forms.py:1005|         self.assertIn(_(\"No password set.\"), html)\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_forms.py:1006| \n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_forms.py:1007|     @override_settings(PASSWORD_HASHERS=['django.contrib.auth.hashers.PBKDF2PasswordHasher'])\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_forms.py:1008|     def test_render(self):\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_forms.py:1009|         widget = ReadOnlyPasswordHashWidget()\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_forms.py:1010|         value = 'pbkdf2_sha256$100000$a6Pucb1qSFcD$WmCkn9Hqidj48NVe5x0FEM6A9YiOqQcl/83m2Z5udm0='"
+    },
+    {
+     "id": "C13",
+     "kind": "tool_result",
+     "tool": "get_source",
+     "tool_args": {
+      "end": 225,
+      "file": "/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_models.py",
+      "start": 208
+     },
+     "content": "/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_models.py:208|         for model in ('auth.User', 'auth_tests.CustomUser'):\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_models.py:209|             with self.subTest(model=model), self.settings(AUTH_USER_MODEL=model):\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_models.py:210|                 User = get_user_model()\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_models.py:211|                 user = User(**{User.USERNAME_FIELD: ohm_username, 'password': 'foo'})\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_models.py:212|                 user.clean()\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_models.py:213|                 username = user.get_username()\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_models.py:214|                 self.assertNotEqual(username, ohm_username)\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_models.py:215|                 self.assertEqual(username, 'iamthe\u03a9')  # U+03A9 GREEK CAPITAL LETTER OMEGA\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_models.py:216| \n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_models.py:217|     def test_default_email(self):\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_models.py:218|         self.assertEqual(AbstractBaseUser.get_email_field_name(), 'email')\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_models.py:219| \n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_models.py:220|     def test_custom_email(self):\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_models.py:221|         user = CustomEmailField()\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_models.py:222|         self.assertEqual(user.get_email_field_name(), 'email_address')\n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_models.py:223| \n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_models.py:224| \n/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_models.py:225| class AbstractUserTestCase(TestCase):"
+    },
+    {
+     "id": "C25",
+     "kind": "tool_result",
+     "tool": "get_source",
+     "tool_args": {
+      "end": 110,
+      "file": "django/contrib/auth/tokens.py",
+      "start": 79
+     },
+     "content": "django/contrib/auth/tokens.py:79|     def _make_hash_value(self, user, timestamp):\ndjango/contrib/auth/tokens.py:80|         \"\"\"\ndjango/contrib/auth/tokens.py:81|         Hash the user's primary key and some user state that's sure to change\ndjango/contrib/auth/tokens.py:82|         after a password reset to produce a token that invalidated when it's\ndjango/contrib/auth/tokens.py:83|         used:\ndjango/contrib/auth/tokens.py:84|         1. The password field will change upon a password reset (even if the\ndjango/contrib/auth/tokens.py:85|            same password is chosen, due to password salting).\ndjango/contrib/auth/tokens.py:86|         2. The last_login field will usually be updated very shortly after\ndjango/contrib/auth/tokens.py:87|            a password reset.\ndjango/contrib/auth/tokens.py:88|         3. The email field is included to invalidate tokens when the user's\ndjango/contrib/auth/tokens.py:89|            email address changes.\ndjango/contrib/auth/tokens.py:90|         Failing those things, settings.PASSWORD_RESET_TIMEOUT eventually\ndjango/contrib/auth/tokens.py:91|         invalidates the token.\ndjango/contrib/auth/tokens.py:92| \ndjango/contrib/auth/tokens.py:93|         Running this data through salted_hmac() prevents password cracking\ndjango/contrib/auth/tokens.py:94|         attempts using the reset token, provided the secret isn't compromised.\ndjango/contrib/auth/tokens.py:95|         \"\"\"\ndjango/contrib/auth/tokens.py:96|         # Truncate microseconds so that tokens are consistent even if the\ndjango/contrib/auth/tokens.py:97|         # database doesn't support microseconds.\ndjango/contrib/auth/tokens.py:98|         login_timestamp = '' if user.last_login is None else user.last_login.replace(microsecond=0, tzinfo=None)\ndjango/contrib/auth/tokens.py:99|         # Include email in hash to invalidate token when email changes\ndjango/contrib/auth/tokens.py:100|         # Handle None, missing email field, and normalize email to lowercase without spaces\ndjango/contrib/auth/tokens.py:101|         email = (getattr(user, 'email', '') or '').lower().strip()\ndjango/contrib/auth/tokens.py:102|         return str(user.pk) + user.password + str(login_timestamp) + str(timestamp) + email\ndjango/contrib/auth/tokens.py:103| \ndjango/contrib/auth/tokens.py:104|     def _num_seconds(self, dt):\ndjango/contrib/auth/tokens.py:105|         return int((dt - datetime(2001, 1, 1)).total_seconds())\ndjango/contrib/auth/tokens.py:106| \ndjango/contrib/auth/tokens.py:107|     def _now(self):\ndjango/contrib/auth/tokens.py:108|         # Used for mocking in tests\ndjango/contrib/auth/tokens.py:109|         return datetime.now()\ndjango/contrib/auth/tokens.py:110|"
+    },
+    {
+     "id": "C26",
+     "kind": "tool_result",
+     "tool": "search_code",
+     "tool_args": {
+      "c": "UserWithDisabledLastLoginField"
+     },
+     "content": "Found 6 code matches for 'UserWithDisabledLastLoginField'.\n\ntests/auth_tests/test_signals.py:5| from django.test import TestCase, override_settings\ntests/auth_tests/test_signals.py:6| from django.test.client import RequestFactory\ntests/auth_tests/test_signals.py:7| \ntests/auth_tests/test_signals.py:8| from .models import MinimalUser, UserWithDisabledLastLoginField\ntests/auth_tests/test_signals.py:9| \ntests/auth_tests/test_signals.py:10| \ntests/auth_tests/test_signals.py:11| @override_settings(ROOT_URLCONF='auth_tests.urls')\n\ntests/auth_tests/test_signals.py:102|             self.assertEqual(signals.user_logged_in.receivers, [])\ntests/auth_tests/test_signals.py:103| \ntests/auth_tests/test_signals.py:104|             # last_login is a property whose value is None.\ntests/auth_tests/test_signals.py:105|             self.assertIsNone(UserWithDisabledLastLoginField().last_login)\ntests/auth_tests/test_signals.py:106|             with self.settings(AUTH_USER_MODEL='auth_tests.UserWithDisabledLastLoginField'):\ntests/auth_tests/test_signals.py:107|                 apps.get_app_config('auth').ready()\ntests/auth_tests/test_signals.py:108|             self.assertEqual(signals.user_logged_in.receivers, [])\n\ntests/auth_tests/test_signals.py:103| \ntests/auth_tests/test_signals.py:104|             # last_login is a property whose value is None.\ntests/auth_tests/test_signals.py:105|             self.assertIsNone(UserWithDisabledLastLoginField().last_login)\ntests/auth_tests/test_signals.py:106|             with self.settings(AUTH_USER_MODEL='auth_tests.UserWithDisabledLastLoginField'):\ntests/auth_tests/test_signals.py:107|                 apps.get_app_config('auth').ready()\ntests/auth_tests/test_signals.py:108|             self.assertEqual(signals.user_logged_in.receivers, [])\ntests/auth_tests/test_signals.py:109| \n\ntests/auth_tests/models/__init__.py:10| from .uuid_pk import UUIDUser\ntests/auth_tests/models/__init__.py:11| from .with_foreign_key import CustomUserWithFK, Email\ntests/auth_tests/models/__init__.py:12| from .with_integer_username import IntegerUsernameUser\ntests/auth_tests/models/__init__.py:13| from .with_last_login_attr import UserWithDisabledLastLoginField\ntests/auth_tests/models/__init__.py:14| from .with_many_to_many import (\ntests/auth_tests/models/__init__.py:15|     CustomUserWithM2M, CustomUserWithM2MThrough, Organization,\ntests/auth_tests/models/__init__.py:16| )\n\ntests/auth_tests/models/__init__.py:21|     'CustomUserWithoutIsActiveField', 'Email', 'ExtensionUser',\ntests/auth_tests/models/__init__.py:22|     'IntegerUsernameUser', 'IsActiveTestUser1', 'MinimalUser',\ntests/auth_tests/models/__init__.py:23|     'NoPasswordUser', 'Organization', 'Proxy', 'UUIDUser', 'UserProxy',\ntests/auth_tests/models/__init__.py:24|     'UserWithDisabledLastLoginField',\ntests/auth_tests/models/__init__.py:25| )\n\nNot shown (1): tests/auth_tests/models/with_last_login_attr.py:4. Narrow the search (e.g. *_in_file / *_in_class)."
+    },
+    {
+     "id": "C28",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/email_field_probe.py",
+      "args": [
+       "/tmp/sdsl_work/buggy_repo"
+      ]
+     },
+     "content": "$ python /tmp/sdsl_work/email_field_probe.py /tmp/sdsl_work/buggy_repo\nexit code: 1\n--- stdout ---\n\n--- stderr ---\nTraceback (most recent call last):\n  File \"/tmp/sdsl_work/email_field_probe.py\", line 13, in <module>\n    from django.contrib.auth.models import AbstractUser, User\n  File \"/tmp/sdsl_work/buggy_repo/django/contrib/auth/models.py\", line 5, in <module>\n    from django.contrib.contenttypes.models import ContentType\n  File \"/tmp/sdsl_work/buggy_repo/django/contrib/contenttypes/models.py\", line 133, in <module>\n    class ContentType(models.Model):\n  File \"/tmp/sdsl_work/buggy_repo/django/db/models/base.py\", line 116, in __new__\n    \"INSTALLED_APPS.\" % (module, name)\nRuntimeError: Model class django.contrib.contenttypes.models.ContentType doesn't declare an explicit app_label and isn't in an application in INSTALLED_APPS.\n"
+    }
+   ],
+   "new_evidence_ids": [],
+   "errors": [],
+   "seconds": 89.3
+  },
+  {
+   "request": "In the candidate version, simulate: a custom user model with EMAIL_FIELD = 'email_address' (no 'email' attribute). Generate a password reset token via PasswordResetTokenGenerator._make_hash_value / make_token, then change the user's email_address value, then check_token. Does the token remain valid (i.e. is the email change NOT detected)? Report the concrete values/hashes. Also do the same for a model with a normal 'email' field to confirm the change is detected there.",
+   "ended_by": "report",
+   "rounds": 8,
+   "report": {
+    "evidence_ids": [
+     "E1",
+     "E2",
+     "E3",
+     "E4"
+    ],
+    "summary": "Simulated on the candidate (/testbed) version using the real PasswordResetTokenGenerator._make_hash_value / make_token / check_token.\n\nA) Custom user model with EMAIL_FIELD='email_address' and no 'email' attribute (probe E1 used a DB-backed model mirroring tests/auth_tests/models/with_custom_email_field.py, pk=1; probe E2 imported the actual auth_tests model, unsaved pk=None):\n- E1 (pk=1, timestamp 819282386): hasattr(user,'email') False, get_email_field_name() == 'email_address'; address 'foo@example.com' -> hash_value \"1pbkdf2_sha256$fakehash819282386\", token \"djs2c2-dc8d3971ed5b7d433b3af3784f3313c1\", check_token True. After setting email_address='changed@example.com' and re-reading from DB: hash_value is identical \"1pbkdf2_sha256$fakehash819282386\", hash changed? False, check_token(old token) = True. So the email_address change is NOT detected.\n- E2 (actual auth_tests.CustomEmailField, pk None, timestamp 12345): getattr(user,'email','<missing>') -> '<missing>'; hash_value \"Nonepbkdf2_sha256$fakehash12345\" both before and after email_address change; token \"djs2bq-e43886fa1992807f8f7b786ff106b275\"; check_token True before and after; hash changed? False.\nReason visible in the code (E3): the patched line reads a hard-coded attribute: `email = (getattr(user, 'email', '') or '').lower().strip()` \u2014 for a model without an 'email' attribute this is always '', so the email never enters the hash.\n\nB) Normal model with an 'email' field (django.contrib.auth.models.User):\n- E1 (pk=1): hash_value BEFORE \"1pbkdf2_sha256$260000$NtqVuAFvlNAK$COXM2bhHw/aRrrhLzcBD6bA5tNxcuKOC30XQ3TliXAs=819282386foo@example.com\", token \"djs2c2-214ccf82a80ddb3593e7efcc98882ba1\", check_token True; after email='changed@example.com': hash_value \"...819282386changed@example.com\", hash changed? True, check_token = False. So for a normal 'email' field the change IS detected.\n- E2 (unsaved User, timestamp 12345) shows the same: hash_value \"Nonepbkdf2_sha256$fakehash12345foo@example.com\" -> \"Nonepbkdf2_sha256$fakehash12345changed@example.com\", check_token True -> False.\n\nE4 records the repo's existing custom-email test model (EMAIL_FIELD='email_address', field `email_address`, no `email`), i.e. the model shape for which detection fails.",
+    "unclear": "The custom-email probe in E1 re-declares the model in the probe script (same fields/EMAIL_FIELD as tests/auth_tests/models/with_custom_email_field.py) because the auth_tests app cannot be migrated standalone (InvalidBasesError for auth_tests.UserProxy); E2 uses the real auth_tests model but unsaved (pk=None), so both cases are covered. Token generator code exercised is the repository's real code in both."
+   },
+   "summary": "Simulated on the candidate (/testbed) version using the real PasswordResetTokenGenerator._make_hash_value / make_token / check_token.\n\nA) Custom user model with EMAIL_FIELD='email_address' and no 'email' attribute (probe E1 used a DB-backed model mirroring tests/auth_tests/models/with_custom_email_field.py, pk=1; probe E2 imported the actual auth_tests model, unsaved pk=None):\n- E1 (pk=1, timestamp 819282386): hasattr(user,'email') False, get_email_field_name() == 'email_address'; address 'foo@example.com' -> hash_value \"1pbkdf2_sha256$fakehash819282386\", token \"djs2c2-dc8d3971ed5b7d433b3af3784f3313c1\", check_token True. After setting email_address='changed@example.com' and re-reading from DB: hash_value is identical \"1pbkdf2_sha256$fakehash819282386\", hash changed? False, check_token(old token) = True. So the email_address change is NOT detected.\n- E2 (actual auth_tests.CustomEmailField, pk None, timestamp 12345): getattr(user,'email','<missing>') -> '<missing>'; hash_value \"Nonepbkdf2_sha256$fakehash12345\" both before and after email_address change; token \"djs2bq-e43886fa1992807f8f7b786ff106b275\"; check_token True before and after; hash changed? False.\nReason visible in the code (E3): the patched line reads a hard-coded attribute: `email = (getattr(user, 'email', '') or '').lower().strip()` \u2014 for a model without an 'email' attribute this is always '', so the email never enters the hash.\n\nB) Normal model with an 'email' field (django.contrib.auth.models.User):\n- E1 (pk=1): hash_value BEFORE \"1pbkdf2_sha256$260000$NtqVuAFvlNAK$COXM2bhHw/aRrrhLzcBD6bA5tNxcuKOC30XQ3TliXAs=819282386foo@example.com\", token \"djs2c2-214ccf82a80ddb3593e7efcc98882ba1\", check_token True; after email='changed@example.com': hash_value \"...819282386changed@example.com\", hash changed? True, check_token = False. So for a normal 'email' field the change IS detected.\n- E2 (unsaved User, timestamp 12345) shows the same: hash_value \"Nonepbkdf2_sha256$fakehash12345foo@example.com\" -> \"Nonepbkdf2_sha256$fakehash12345changed@example.com\", check_token True -> False.\n\nE4 records the repo's existing custom-email test model (EMAIL_FIELD='email_address', field `email_address`, no `email`), i.e. the model shape for which detection fails.",
+   "unclear": "The custom-email probe in E1 re-declares the model in the probe script (same fields/EMAIL_FIELD as tests/auth_tests/models/with_custom_email_field.py) because the auth_tests app cannot be migrated standalone (InvalidBasesError for auth_tests.UserProxy); E2 uses the real auth_tests model but unsaved (pk=None), so both cases are covered. Token generator code exercised is the repository's real code in both.",
+   "evidence": [
+    {
+     "id": "E1",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C40",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/token_email_probe_db2.py"
+     },
+     "content": "=== CustomEmailField (EMAIL_FIELD='email_address', no 'email' attr) ===\nsaved pk: 1 | hasattr(user,'email'): False | EMAIL_FIELD: email_address | get_email_field_name(): email_address\naddress before: 'foo@example.com'\nhash_value BEFORE: 1pbkdf2_sha256$fakehash819282386\ntoken BEFORE: djs2c2-dc8d3971ed5b7d433b3af3784f3313c1\ncheck_token BEFORE: True\naddress after : 'changed@example.com'\nhash_value AFTER : 1pbkdf2_sha256$fakehash819282386\nhash changed? False\ncheck_token AFTER email change: True\n\n=== auth.User (normal 'email' field) ===\nsaved pk: 1 | hasattr(user,'email'): True | EMAIL_FIELD: email | get_email_field_name(): email\naddress before: 'foo@example.com'\nhash_value BEFORE: 1pbkdf2_sha256$260000$NtqVuAFvlNAK$COXM2bhHw/aRrrhLzcBD6bA5tNxcuKOC30XQ3TliXAs=819282386foo@example.com\ntoken BEFORE: djs2c2-214ccf82a80ddb3593e7efcc98882ba1\ncheck_token BEFORE: True\naddress after : 'changed@example.com'\nhash_value AFTER : 1pbkdf2_sha256$260000$NtqVuAFvlNAK$COXM2bhHw/aRrrhLzcBD6bA5tNxcuKOC30XQ3TliXAs=819282386changed@example.com\nhash changed? True\ncheck_token AFTER email change: False",
+     "note": "Ran on /testbed (patched) with real PasswordResetTokenGenerator.make_token/check_token/_make_hash_value and real django.contrib.auth.models.User (DB-backed, migrated sqlite in-memory). For the custom-email case the model is a locally declared model mirroring tests/auth_tests/models/with_custom_email_field.py (EMAIL_FIELD='email_address', no 'email' field) because the auth_tests app cannot be migrated standalone; the token generator code exercised is the repository's real code. Result: for the custom email field, hash value before/after email change is identical and check_token still returns True; for a normal 'email' field the hash changes and check_token returns False.",
+     "round": 8,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E2",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C36",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/token_email_probe.py"
+     },
+     "content": "=== CustomEmailField (EMAIL_FIELD='email_address', no 'email' attr) ===\nuser class: CustomEmailField\nhasattr(user,'email') -> False | getattr(user,'email','<missing>') -> '<missing>'\nEMAIL_FIELD -> email_address | get_email_field_name() -> email_address\npk: None | password: 'pbkdf2_sha256$fakehash' | last_login: None\nemail value before: 'foo@example.com'\n_make_hash_value(user, 12345) BEFORE: Nonepbkdf2_sha256$fakehash12345\nmake_token(user) BEFORE: djs2bq-e43886fa1992807f8f7b786ff106b275\ncheck_token(user, tok) BEFORE: True\nemail value after : 'changed@example.com'\n_make_hash_value(user, 12345) AFTER : Nonepbkdf2_sha256$fakehash12345\nhash changed? False\ncheck_token(user, old_token) AFTER email change: True\n\n=== auth.User (normal 'email' field) ===\nuser class: User\nhasattr(user,'email') -> True | getattr(user,'email','<missing>') -> 'foo@example.com'\nEMAIL_FIELD -> email | get_email_field_name() -> email\npk: None | password: 'pbkdf2_sha256$fakehash' | last_login: None\nemail value before: 'foo@example.com'\n_make_hash_value(user, 12345) BEFORE: Nonepbkdf2_sha256$fakehash12345foo@example.com\nmake_token(user) BEFORE: djs2bq-283b04b7ad954c5c3b29de52d43752ef\ncheck_token(user, tok) BEFORE: True\nemail value after : 'changed@example.com'\n_make_hash_value(user, 12345) AFTER : Nonepbkdf2_sha256$fakehash12345changed@example.com\nhash changed? True\ncheck_token(user, old_token) AFTER email change: False",
+     "note": "Earlier probe on /testbed using the ACTUAL auth_tests model auth_tests.models.with_custom_email_field.CustomEmailField (imported, unsaved so pk=None) plus the real auth.User, with real PasswordResetTokenGenerator methods. Same outcome: email_address change is not detected (hash identical, check_token True); 'email' change is detected.",
+     "round": 8,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E3",
+     "kind": "code",
+     "role": "diagnostic",
+     "file": "django/contrib/auth/tokens.py",
+     "start_line": 98,
+     "end_line": 102,
+     "content": "        login_timestamp = '' if user.last_login is None else user.last_login.replace(microsecond=0, tzinfo=None)\n        # Include email in hash to invalidate token when email changes\n        # Handle None, missing email field, and normalize email to lowercase without spaces\n        email = (getattr(user, 'email', '') or '').lower().strip()\n        return str(user.pk) + user.password + str(login_timestamp) + str(timestamp) + email",
+     "note": "Patched _make_hash_value reads a hard-coded 'email' attribute via getattr(user, 'email', '') and appends it to the hash; it never consults get_email_field_name()/EMAIL_FIELD.",
+     "round": 8
+    },
+    {
+     "id": "E4",
+     "kind": "code",
+     "role": "specification",
+     "file": "tests/auth_tests/models/with_custom_email_field.py",
+     "start_line": 15,
+     "end_line": 24,
+     "content": "class CustomEmailField(AbstractBaseUser):\n    username = models.CharField(max_length=255)\n    password = models.CharField(max_length=255)\n    email_address = models.EmailField()\n    is_active = models.BooleanField(default=True)\n\n    EMAIL_FIELD = 'email_address'\n    USERNAME_FIELD = 'username'\n\n    objects = CustomEmailFieldUserManager()",
+     "note": "Existing test user model with EMAIL_FIELD = 'email_address' and an email_address field but no 'email' attribute \u2014 the model shape used in the probe.",
+     "round": 8
+    }
+   ],
+   "new_evidence_ids": [
+    "E1",
+    "E2",
+    "E3",
+    "E4"
+   ],
+   "errors": [],
+   "seconds": 36.2
+  },
+  {
+   "request": "Check whether the candidate patch changes anything else besides tokens.py (e.g. base_user.py, forms.py, views.py, tests). Report the full list of files/lines changed in the candidate vs buggy version, and whether any test in tests/auth_tests references email in password reset token tests (e.g. test_tokens.py) that would exercise a custom email field.",
+   "ended_by": "report",
+   "rounds": 10,
+   "report": {
+    "evidence_ids": [
+     "E5",
+     "E6",
+     "E7",
+     "E8",
+     "E9",
+     "E10",
+     "E11",
+     "E12",
+     "E13"
+    ],
+    "summary": "1) Scope of the candidate patch: a recursive byte-level diff of /tmp/sdsl_work/buggy_repo vs /testbed found exactly ONE changed file \u2014 django/contrib/auth/tokens.py \u2014 with 0 added and 0 removed files (E5). Nothing else is touched: django/contrib/auth/base_user.py, forms.py, views.py and every test file are byte-identical to the buggy version. The only non-docstring change is the two added comment lines plus the new hash line (E6):\n    email = (getattr(user, 'email', '') or '').lower().strip()\n    return str(user.pk) + user.password + str(login_timestamp) + str(timestamp) + email\nThe rest of the tokens.py diff is the added docstring bullet \"3. The email field is included to invalidate tokens when the user's email address changes.\" So the patch does NOT add any use of get_email_field_name()/EMAIL_FIELD, does not factor token generation onto the model, and adds no tests.\n\n2) Tests referencing email in password reset token tests:\n- tests/auth_tests/test_tokens.py: the module contains no occurrence of \"email\" at all (E11, exact-text search \"No code matches for 'email' in 'tests/auth_tests/test_tokens.py' found.\"); every test creates a plain auth User, e.g. line 22-26 `user = User.objects.create_user('tokentestuser', 'test2@example.com', 'testpw'); p0 = PasswordResetTokenGenerator(); tk1 = p0.make_token(user); self.assertIs(p0.check_token(user, tk1), True)` (E7). No custom email field, no email-change test.\n- tests/auth_tests/test_password_reset_timeout_days.py: also no \"email\" occurrence (E12); it uses `User.objects.create_user('tokentestuser', 'test2@example.com', 'testpw')` and only checks timeouts (E8).\n- tests/auth_tests/test_templates.py:19-25 makes the only other token for a view test, again with the default auth User (jsmith@example.com), not a custom email field (E10).\n- The only custom-email-field reset test is tests/auth_tests/test_forms.py:982-991 `@override_settings(AUTH_USER_MODEL='auth_tests.CustomEmailField')` / `test_custom_email_field`; it calls `form.save()` (which internally calls token_generator.make_token(user)) but asserts only `mail.outbox[0].to == [email]` \u2014 no token validity check and no email change (E9, E13).\n- tests/auth_tests/test_models.py:220-222 only asserts `user.get_email_field_name() == 'email_address'`.\n\nConclusion of fact: no existing test in tests/auth_tests exercises a token for a custom email field, and no test (in either version) checks that changing a user's email invalidates a reset token.",
+    "unclear": "The diff script skipped only .git/__pycache__/node_modules/.tox/build/dist/.eggs directories; if the candidate patch introduced any file under those names it would not be reported (none expected). Line-level attribution for non-tokens.py files is \"unchanged\" rather than individually diffed, since the byte comparison already established equality."
+   },
+   "summary": "1) Scope of the candidate patch: a recursive byte-level diff of /tmp/sdsl_work/buggy_repo vs /testbed found exactly ONE changed file \u2014 django/contrib/auth/tokens.py \u2014 with 0 added and 0 removed files (E5). Nothing else is touched: django/contrib/auth/base_user.py, forms.py, views.py and every test file are byte-identical to the buggy version. The only non-docstring change is the two added comment lines plus the new hash line (E6):\n    email = (getattr(user, 'email', '') or '').lower().strip()\n    return str(user.pk) + user.password + str(login_timestamp) + str(timestamp) + email\nThe rest of the tokens.py diff is the added docstring bullet \"3. The email field is included to invalidate tokens when the user's email address changes.\" So the patch does NOT add any use of get_email_field_name()/EMAIL_FIELD, does not factor token generation onto the model, and adds no tests.\n\n2) Tests referencing email in password reset token tests:\n- tests/auth_tests/test_tokens.py: the module contains no occurrence of \"email\" at all (E11, exact-text search \"No code matches for 'email' in 'tests/auth_tests/test_tokens.py' found.\"); every test creates a plain auth User, e.g. line 22-26 `user = User.objects.create_user('tokentestuser', 'test2@example.com', 'testpw'); p0 = PasswordResetTokenGenerator(); tk1 = p0.make_token(user); self.assertIs(p0.check_token(user, tk1), True)` (E7). No custom email field, no email-change test.\n- tests/auth_tests/test_password_reset_timeout_days.py: also no \"email\" occurrence (E12); it uses `User.objects.create_user('tokentestuser', 'test2@example.com', 'testpw')` and only checks timeouts (E8).\n- tests/auth_tests/test_templates.py:19-25 makes the only other token for a view test, again with the default auth User (jsmith@example.com), not a custom email field (E10).\n- The only custom-email-field reset test is tests/auth_tests/test_forms.py:982-991 `@override_settings(AUTH_USER_MODEL='auth_tests.CustomEmailField')` / `test_custom_email_field`; it calls `form.save()` (which internally calls token_generator.make_token(user)) but asserts only `mail.outbox[0].to == [email]` \u2014 no token validity check and no email change (E9, E13).\n- tests/auth_tests/test_models.py:220-222 only asserts `user.get_email_field_name() == 'email_address'`.\n\nConclusion of fact: no existing test in tests/auth_tests exercises a token for a custom email field, and no test (in either version) checks that changing a user's email invalidates a reset token.",
+   "unclear": "The diff script skipped only .git/__pycache__/node_modules/.tox/build/dist/.eggs directories; if the candidate patch introduced any file under those names it would not be reported (none expected). Line-level attribution for non-tokens.py files is \"unchanged\" rather than individually diffed, since the byte comparison already established equality.",
+   "evidence": [
+    {
+     "id": "E5",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C42",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/diff_repos.py"
+     },
+     "content": "CHANGED FILES (1):\n   django/contrib/auth/tokens.py\nADDED FILES (0):\nREMOVED FILES (0):\n\n=== unified diffs ===\n--- buggy/django/contrib/auth/tokens.py\n+++ candidate/django/contrib/auth/tokens.py\n@@ -84,8 +84,10 @@\n         1. The password field will change upon a password reset (even if the\n            same password is chosen, due to password salting).\n         2. The last_login field will usually be updated very shortly after\n            a password reset.\n+        3. The email field is included to invalidate tokens when the user's\n+           email address changes.\n         Failing those things, settings.PASSWORD_RESET_TIMEOUT eventually\n         invalidates the token.",
+     "note": "Full recursive byte-level comparison of /tmp/sdsl_work/buggy_repo vs /testbed (excluding .git/__pycache__): exactly one file differs, django/contrib/auth/tokens.py; no files added or removed. base_user.py, forms.py, views.py and all tests are unchanged. (Script only reads files; no repository code was executed.)",
+     "round": 10,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E6",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C42",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/diff_repos.py"
+     },
+     "content": "-        return str(user.pk) + user.password + str(login_timestamp) + str(timestamp)\n+        # Include email in hash to invalidate token when email changes\n+        # Handle None, missing email field, and normalize email to lowercase without spaces\n+        email = (getattr(user, 'email', '') or '').lower().strip()\n+        return str(user.pk) + user.password + str(login_timestamp) + str(timestamp) + email",
+     "note": "The only non-docstring code change in the candidate: the email term added to _make_hash_value in tokens.py.",
+     "round": 10,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E7",
+     "kind": "code",
+     "role": "diagnostic",
+     "file": "tests/auth_tests/test_tokens.py",
+     "start_line": 20,
+     "end_line": 27,
+     "content": "class TokenGeneratorTest(TestCase):\n\n    def test_make_token(self):\n        user = User.objects.create_user('tokentestuser', 'test2@example.com', 'testpw')\n        p0 = PasswordResetTokenGenerator()\n        tk1 = p0.make_token(user)\n        self.assertIs(p0.check_token(user, tk1), True)\n",
+     "note": "test_tokens.py contains no reference to 'email' at all (search returned \"No code matches for 'email'\"); every test user is created with django.contrib.auth.models.User, and token tests never touch a custom email field.",
+     "round": 10
+    },
+    {
+     "id": "E8",
+     "kind": "code",
+     "role": "diagnostic",
+     "file": "tests/auth_tests/test_password_reset_timeout_days.py",
+     "start_line": 31,
+     "end_line": 37,
+     "content": "        user = User.objects.create_user('tokentestuser', 'test2@example.com', 'testpw')\n        p0 = PasswordResetTokenGenerator()\n        tk1 = p0.make_token(user)\n        p1 = Mocked(datetime.now() + timedelta(settings.PASSWORD_RESET_TIMEOUT_DAYS))\n        self.assertIs(p1.check_token(user, tk1), True)\n        p2 = Mocked(datetime.now() + timedelta(settings.PASSWORD_RESET_TIMEOUT_DAYS + 1))\n        self.assertIs(p2.check_token(user, tk1), False)",
+     "note": "The other token-generator test file also has no 'email' reference (search: \"No code matches for 'email'\") and uses User.objects.create_user.",
+     "round": 10
+    },
+    {
+     "id": "E9",
+     "kind": "code",
+     "role": "diagnostic",
+     "file": "tests/auth_tests/test_forms.py",
+     "start_line": 982,
+     "end_line": 991,
+     "content": "    @override_settings(AUTH_USER_MODEL='auth_tests.CustomEmailField')\n    def test_custom_email_field(self):\n        email = 'test@mail.com'\n        CustomEmailField.objects.create_user('test name', 'test password', email)\n        form = PasswordResetForm({'email': email})\n        self.assertTrue(form.is_valid())\n        form.save()\n        self.assertEqual(form.cleaned_data['email'], email)\n        self.assertEqual(len(mail.outbox), 1)\n        self.assertEqual(mail.outbox[0].to, [email])",
+     "note": "The only test that exercises a custom email field (EMAIL_FIELD='email_address') in the password-reset path is PasswordResetFormTest.test_custom_email_field; it only checks that the mail is sent to the right address, it never inspects the token or changes the email address.",
+     "round": 10
+    },
+    {
+     "id": "E10",
+     "kind": "code",
+     "role": "diagnostic",
+     "file": "tests/auth_tests/test_templates.py",
+     "start_line": 19,
+     "end_line": 25,
+     "content": "    @classmethod\n    def setUpTestData(cls):\n        user = User.objects.create_user('jsmith', 'jsmith@example.com', 'pass')\n        user = authenticate(username=user.username, password='pass')\n        request = cls.request_factory.get('/somepath/')\n        request.user = user\n        cls.user, cls.request = user, request",
+     "note": "The only other place a token is made for a view test uses the default auth User (jsmith@example.com), not a custom email field.",
+     "round": 10
+    },
+    {
+     "id": "E11",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C44",
+     "tool": "search_code_in_file",
+     "tool_args": {
+      "c": "email",
+      "file": "tests/auth_tests/test_tokens.py"
+     },
+     "content": "No code matches for 'email' in 'tests/auth_tests/test_tokens.py' found.",
+     "note": "Exact-text search over tests/auth_tests/test_tokens.py: the token test module never mentions email.",
+     "round": 10
+    },
+    {
+     "id": "E12",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C56",
+     "tool": "search_code_in_file",
+     "tool_args": {
+      "c": "email",
+      "file": "tests/auth_tests/test_password_reset_timeout_days.py"
+     },
+     "content": "No code matches for 'email' in 'tests/auth_tests/test_password_reset_timeout_days.py' found.",
+     "note": "Exact-text search over the other token test module: no email reference either.",
+     "round": 10
+    },
+    {
+     "id": "E13",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C11",
+     "tool": "get_source",
+     "tool_args": {
+      "file": "/tmp/sdsl_work/buggy_repo/tests/auth_tests/test_forms.py",
+      "start": 965,
+      "end": 1010
+     },
+     "content": "tests/auth_tests/test_forms.py:982|     @override_settings(AUTH_USER_MODEL='auth_tests.CustomEmailField')\ntests/auth_tests/test_forms.py:983|     def test_custom_email_field(self):\ntests/auth_tests/test_forms.py:984|         email = 'test@mail.com'\ntests/auth_tests/test_forms.py:985|         CustomEmailField.objects.create_user('test name', 'test password', email)\ntests/auth_tests/test_forms.py:986|         form = PasswordResetForm({'email': email})\ntests/auth_tests/test_forms.py:987|         self.assertTrue(form.is_valid())\ntests/auth_tests/test_forms.py:988|         form.save()\ntests/auth_tests/test_forms.py:989|         self.assertEqual(form.cleaned_data['email'], email)\ntests/auth_tests/test_forms.py:990|         self.assertEqual(len(mail.outbox), 1)\ntests/auth_tests/test_forms.py:991|         self.assertEqual(mail.outbox[0].to, [email])",
+     "note": "Full body of the only custom-email-field password reset test (form.save() generates a token internally via token_generator.make_token, but the test asserts only on the recipient address; it never checks token validity or an email change).",
+     "round": 10
+    }
+   ],
+   "new_evidence_ids": [
+    "E5",
+    "E6",
+    "E7",
+    "E8",
+    "E9",
+    "E10",
+    "E11",
+    "E12",
+    "E13"
+   ],
+   "errors": [],
+   "seconds": 46.2
+  }
+ ],
+ "investigator_notes": {
+  "index_build": "indexed 6986 classes, 24020 functions; 0 files not parsed",
+  "index_build_patched": "indexed 6986 classes, 24020 functions; 0 files not parsed",
+  "benzi_fingerprint": {
+   "same": false,
+   "only_local": [
+    "reproduce_issue.py",
+    "test_edge_cases.py",
+    "test_no_email.py"
+   ],
+   "only_sandbox": [],
+   "different": []
+  },
+  "benzi": "off: local candidate copy differs from the sandbox"
+ },
+ "errors": [],
+ "prompt_version": "desa-reviewer-v3-notests",
+ "prompt_sha256": "6bbcea243f7168e5ea6083a6e461f9e554ba59d1ca14abb2d2e9c3d8457aba7a",
+ "phase2_run": "20261212-230223",
+ "models": {
+  "reviewer": "deepseek/deepseek-v4.1-flash-1017",
+  "investigator": "deepseek/deepseek-v4.1-flash-1017"
+ },
+ "seconds": 214.8,
+ "llm_totals": {
+  "calls": 48,
+  "cached_calls": 0,
+  "prompt_tokens": 1558152,
+  "completion_tokens": 26231,
+  "reasoning_tokens": 11544,
+  "cost_usd": 0.021341682520000006,
+  "failures": 0,
+  "retries": 0,
+  "seconds_waiting": 0.0,
+  "provider_mismatches": 0,
+  "loops_aborted": 0,
+  "loop_seconds": 0.0,
+  "served_providers": {
+   "Pearl Research": 2,
+   "DeepInfra": 44,
+   "Cloudflare": 2
+  },
+  "by_role": {
+   "desa_reviewer": {
+    "calls": 4,
+    "cached_calls": 0,
+    "prompt_tokens": 43806,
+    "completion_tokens": 6163,
+    "cost_usd": 0.0034476430000000002
+   },
+   "desa_investigator": {
+    "calls": 44,
+    "cached_calls": 0,
+    "prompt_tokens": 1514346,
+    "completion_tokens": 20068,
+    "cost_usd": 0.017894039520000005
+   }
+  }
+ },
+ "gold_free": true,
+ "ablation": "R-none"
+}

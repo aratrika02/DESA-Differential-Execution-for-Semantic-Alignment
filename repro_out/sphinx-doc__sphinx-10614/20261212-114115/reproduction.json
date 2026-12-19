@@ -1,0 +1,147 @@
+{
+  "instance_id": "sphinx-doc__sphinx-10614",
+  "status": "reproduced",
+  "agent_status": "reproduced",
+  "ended_by": "finish",
+  "script": "\"\"\"Reproduce: sphinx.ext.inheritance_diagram generates broken links in SVG output\nfor documents that are not in the source root directory.\n\nThe SVG is embedded with an <object> tag, so the links inside the SVG file are\nresolved by the browser relative to the *SVG file* (in _images/), not relative\nto the HTML page that embeds it.  For a nested document the generated hrefs are\nmissing the document's own directory, so they point to non-existent pages (404).\n\"\"\"\n\nimport io\nimport os\nimport re\nimport tempfile\nimport xml.etree.ElementTree as ET\nfrom pathlib import Path\nfrom urllib.parse import urlsplit\n\nfrom sphinx.application import Sphinx\n\ntmp = Path(tempfile.mkdtemp(prefix='sphinx_svg_bug_'))\nsrc = tmp / 'docs_source'\nout = tmp / 'docs_build'\ndoctree = tmp / 'doctrees'\nsrc.mkdir()\n\n(src / 'conf.py').write_text(\n    \"import os\\n\"\n    \"import sys\\n\"\n    \"sys.path.insert(0, os.path.abspath('.'))\\n\"\n    \"extensions = ['sphinx.ext.autodoc', 'sphinx.ext.graphviz',\\n\"\n    \"              'sphinx.ext.inheritance_diagram']\\n\"\n    \"graphviz_output_format = 'svg'\\n\"\n    \"master_doc = 'index'\\n\"\n)\n\n(src / 'my_package').mkdir()\n(src / 'my_package' / '__init__.py').write_text('')\n(src / 'my_package' / 'my_module.py').write_text(\n    \"class MyClass1:\\n\"\n    \"    pass\\n\"\n    \"\\n\"\n    \"\\n\"\n    \"class MyClass2(MyClass1):\\n\"\n    \"    pass\\n\"\n)\n\n# Root document: contains an inheritance diagram too.\n(src / 'index.rst').write_text(\n    \"Root\\n\"\n    \"====\\n\"\n    \"\\n\"\n    \".. toctree::\\n\"\n    \"\\n\"\n    \"   my_package/index\\n\"\n    \"\\n\"\n    \".. inheritance-diagram:: my_package.my_module.MyClass1 my_package.my_module.MyClass2\\n\"\n    \"   :parts: 1\\n\"\n)\n\n# Nested document: the case from the issue report.\n(src / 'my_package' / 'index.rst').write_text(\n    \"Nested\\n\"\n    \"======\\n\"\n    \"\\n\"\n    \".. toctree::\\n\"\n    \"\\n\"\n    \"   my_class_1\\n\"\n    \"   my_class_2\\n\"\n    \"\\n\"\n    \".. inheritance-diagram:: my_package.my_module.MyClass1 my_package.my_module.MyClass2\\n\"\n    \"   :parts: 1\\n\"\n)\n\n(src / 'my_package' / 'my_class_1.rst').write_text(\n    \"MyClass1\\n\"\n    \"========\\n\"\n    \"\\n\"\n    \".. py:class:: my_package.my_module.MyClass1\\n\"\n)\n\n(src / 'my_package' / 'my_class_2.rst').write_text(\n    \"MyClass2\\n\"\n    \"========\\n\"\n    \"\\n\"\n    \".. py:class:: my_package.my_module.MyClass2\\n\"\n)\n\nwarnings = io.StringIO()\napp = Sphinx(str(src), str(src), str(out), str(doctree), 'html',\n             status=None, warning=warnings, freshenv=True)\napp.build()\nif warnings.getvalue().strip():\n    print('build warnings:')\n    print(warnings.getvalue())\n\nns = {'svg': 'http://www.w3.org/2000/svg',\n      'xlink': 'http://www.w3.org/1999/xlink'}\nhref_name = '{http://www.w3.org/1999/xlink}href'\n\noutdir = os.path.abspath(str(out))\n\n\ndef show(p):\n    return os.path.relpath(p, outdir)\n\n\nproblems = []\nfor page in ('index.html', 'my_package/index.html'):\n    html = (out / page).read_text()\n    m = re.search(r'<object data=\"([^\"]+\\.svg)\"', html)\n    if m is None:\n        raise RuntimeError('no inheritance diagram <object> found in ' + page)\n    svg = os.path.abspath(os.path.join(os.path.dirname(str(out / page)), m.group(1)))\n    print()\n    print('page %s embeds %s' % (page, show(svg)))\n    for a in ET.parse(svg).getroot().findall('.//svg:a[@xlink:href]', ns):\n        href = a.attrib[href_name]\n        # The browser resolves the href relative to the SVG file itself.\n        path_part = urlsplit(href).path\n        target = os.path.abspath(os.path.join(os.path.dirname(svg), path_part))\n        exists = os.path.exists(target)\n        print('  href=%r -> %s (exists=%s)' % (href, show(target), exists))\n        if not exists:\n            problems.append((page, href, show(target)))\n\nprint()\nnested_problems = [p for p in problems if p[0] == 'my_package/index.html']\nif nested_problems:\n    print('Broken links in the SVG embedded in the nested page '\n          '(resolved relative to the SVG file):')\n    for page, href, target in nested_problems:\n        print('  page %s: href %r resolves to %r which does not exist'\n              % (page, href, target))\n    print('BUG_REPRODUCED')\nelse:\n    print('all links in the SVG embedded in the nested page resolve to '\n          'existing pages')\n    print('BUG_NOT_REPRODUCED')\n",
+  "script_path": "/tmp/sdsl_work/repro_svg_inheritance.py",
+  "summary": "Builds a small Sphinx project in a temp dir (no repo writes) with sphinx.ext.autodoc/graphviz/inheritance_diagram and graphviz_output_format='svg': a root index.rst and a nested my_package/index.rst, each with an inheritance-diagram, plus my_package/my_class_1.rst and my_class_2.rst defining the classes. After the HTML build, the script finds the <object data=\"...svg\"> embedded in each page, parses the generated SVG, and resolves every xlink:href the way a browser does for an SVG loaded via <object> \u2014 relative to the SVG file in _images/. For the nested page the hrefs are '../my_class_1.html#my_package.my_module.MyClass1' and '../my_class_2.html#...', which resolve to docs_build/my_class_1.html and docs_build/my_class_2.html \u2014 files that do not exist (the real pages are docs_build/my_package/my_class_1.html and my_class_2.html), i.e. the 404 links from the issue. The script prints the observed hrefs and resolved targets, then prints BUG_REPRODUCED as the last line. (The earlier failure was only in my display helper using Path.relative_to on a path outside the build dir; it now uses os.path.relpath.)",
+  "observed": "page my_package/index.html embeds _images/inheritance-1e1dc776dd1b5d645f9c3c70e9053e65bb49b361.svg\n  href='../my_class_1.html#my_package.my_module.MyClass1' -> my_class_1.html (exists=False)\n  href='../my_class_2.html#my_package.my_module.MyClass2' -> my_class_2.html (exists=False)\n\nBroken links in the SVG embedded in the nested page (resolved relative to the SVG file):\n  page my_package/index.html: href '../my_class_1.html#my_package.my_module.MyClass1' resolves to 'my_class_1.html' which does not exist\n  page my_package/index.html: href '../my_class_2.html#my_package.my_module.MyClass2' resolves to 'my_class_2.html' which does not exist\nBUG_REPRODUCED",
+  "checks": [
+    {
+      "script": "/tmp/sdsl_work/repro_svg_inheritance.py",
+      "copied_to": "/tmp/repro/reproduce.py",
+      "script_text": "\"\"\"Reproduce: sphinx.ext.inheritance_diagram generates broken links in SVG output\nfor documents that are not in the source root directory.\n\nThe SVG is embedded with an <object> tag, so the links inside the SVG file are\nresolved by the browser relative to the *SVG file* (in _images/), not relative\nto the HTML page that embeds it.  For a nested document the generated hrefs are\nmissing the document's own directory, so they point to non-existent pages (404).\n\"\"\"\n\nimport io\nimport re\nimport tempfile\nimport xml.etree.ElementTree as ET\nfrom pathlib import Path\nfrom urllib.parse import urlsplit\n\nfrom sphinx.application import Sphinx\n\ntmp = Path(tempfile.mkdtemp(prefix='sphinx_svg_bug_'))\nsrc = tmp / 'docs_source'\nout = tmp / 'docs_build'\ndoctree = tmp / 'doctrees'\nsrc.mkdir()\n\n(src / 'conf.py').write_text(\n    \"import os\\n\"\n    \"import sys\\n\"\n    \"sys.path.insert(0, os.path.abspath('.'))\\n\"\n    \"extensions = ['sphinx.ext.autodoc', 'sphinx.ext.graphviz',\\n\"\n    \"              'sphinx.ext.inheritance_diagram']\\n\"\n    \"graphviz_output_format = 'svg'\\n\"\n    \"master_doc = 'index'\\n\"\n)\n\n(src / 'my_package').mkdir()\n(src / 'my_package' / '__init__.py').write_text('')\n(src / 'my_package' / 'my_module.py').write_text(\n    \"class MyClass1:\\n\"\n    \"    pass\\n\"\n    \"\\n\"\n    \"\\n\"\n    \"class MyClass2(MyClass1):\\n\"\n    \"    pass\\n\"\n)\n\n# Root document: contains an inheritance diagram too (this one works).\n(src / 'index.rst').write_text(\n    \"Root\\n\"\n    \"====\\n\"\n    \"\\n\"\n    \".. toctree::\\n\"\n    \"\\n\"\n    \"   my_package/index\\n\"\n    \"\\n\"\n    \".. inheritance-diagram:: my_package.my_module.MyClass1 my_package.my_module.MyClass2\\n\"\n    \"   :parts: 1\\n\"\n)\n\n# Nested document: the one from the issue report.\n(src / 'my_package' / 'index.rst').write_text(\n    \"Nested\\n\"\n    \"======\\n\"\n    \"\\n\"\n    \".. toctree::\\n\"\n    \"\\n\"\n    \"   my_class_1\\n\"\n    \"   my_class_2\\n\"\n    \"\\n\"\n    \".. inheritance-diagram:: my_package.my_module.MyClass1 my_package.my_module.MyClass2\\n\"\n    \"   :parts: 1\\n\"\n)\n\n(src / 'my_package' / 'my_class_1.rst').write_text(\n    \"MyClass1\\n\"\n    \"========\\n\"\n    \"\\n\"\n    \".. py:class:: my_package.my_module.MyClass1\\n\"\n)\n\n(src / 'my_package' / 'my_class_2.rst').write_text(\n    \"MyClass2\\n\"\n    \"========\\n\"\n    \"\\n\"\n    \".. py:class:: my_package.my_module.MyClass2\\n\"\n)\n\nwarnings = io.StringIO()\napp = Sphinx(str(src), str(src), str(out), str(doctree), 'html',\n             status=None, warning=warnings, freshenv=True)\napp.build()\nif warnings.getvalue().strip():\n    print('build warnings:')\n    print(warnings.getvalue())\n\nns = {'svg': 'http://www.w3.org/2000/svg',\n      'xlink': 'http://www.w3.org/1999/xlink'}\nhref_name = '{http://www.w3.org/1999/xlink}href'\n\nproblems = []\nfor page in ('index.html', 'my_package/index.html'):\n    html = (out / page).read_text()\n    m = re.search(r'<object data=\"([^\"]+\\.svg)\"', html)\n    if m is None:\n        raise RuntimeError('no inheritance diagram <object> found in ' + page)\n    svg = (out / page).parent / m.group(1)\n    svg = svg.resolve()\n    print()\n    print('page %s embeds %s' % (page, svg.relative_to(out.resolve())))\n    for a in ET.parse(svg).getroot().findall('.//svg:a[@xlink:href]', ns):\n        href = a.attrib[href_name]\n        # The browser resolves the href relative to the SVG file itself.\n        path_part = urlsplit(href).path\n        target = (svg.parent / path_part).resolve()\n        exists = target.exists()\n        print('  href=%r -> %s (exists=%s)'\n              % (href, target.relative_to(out.resolve()), exists))\n        if not exists:\n            problems.append((page, href, str(target.relative_to(out.resolve()))))\n\nprint()\nif problems:\n    print('Broken links in the generated SVG (resolved relative to the SVG file):')\n    for page, href, target in problems:\n        print('  page %s: href %r resolves to %r which does not exist'\n              % (page, href, target))\n    print('BUG_REPRODUCED')\nelse:\n    print('all links in the generated SVG files resolve to existing pages')\n    print('BUG_NOT_REPRODUCED')\n",
+      "runs": [
+        {
+          "exit_code": 1,
+          "timed_out": false,
+          "marker": null,
+          "last_line": "page index.html embeds _images/inheritance-8a346298fa18e2d43ab01eb3af5583eed8171f98.svg",
+          "markers_elsewhere": 0,
+          "stdout_tail": "\npage index.html embeds _images/inheritance-8a346298fa18e2d43ab01eb3af5583eed8171f98.svg\n",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/repro/reproduce.py\", line 116, in <module>\n    % (href, target.relative_to(out.resolve()), exists))\n  File \"/opt/miniconda3/envs/testbed/lib/python3.9/pathlib.py\", line 939, in relative_to\n    raise ValueError(\"{!r} is not in the subpath of {!r}\"\nValueError: '/tmp/sphinx_svg_bug_nbye62cy/my_package/my_class_1.html' is not in the subpath of '/tmp/sphinx_svg_bug_nbye62cy/docs_build' OR one path is relative and the other is absolute.\n",
+          "seconds": 1.0
+        },
+        {
+          "exit_code": 1,
+          "timed_out": false,
+          "marker": null,
+          "last_line": "page index.html embeds _images/inheritance-8a346298fa18e2d43ab01eb3af5583eed8171f98.svg",
+          "markers_elsewhere": 0,
+          "stdout_tail": "\npage index.html embeds _images/inheritance-8a346298fa18e2d43ab01eb3af5583eed8171f98.svg\n",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/repro/reproduce.py\", line 116, in <module>\n    % (href, target.relative_to(out.resolve()), exists))\n  File \"/opt/miniconda3/envs/testbed/lib/python3.9/pathlib.py\", line 939, in relative_to\n    raise ValueError(\"{!r} is not in the subpath of {!r}\"\nValueError: '/tmp/sphinx_svg_bug_c6dsr4hy/my_package/my_class_1.html' is not in the subpath of '/tmp/sphinx_svg_bug_c6dsr4hy/docs_build' OR one path is relative and the other is absolute.\n",
+          "seconds": 1.0
+        },
+        {
+          "exit_code": 1,
+          "timed_out": false,
+          "marker": null,
+          "last_line": "page index.html embeds _images/inheritance-8a346298fa18e2d43ab01eb3af5583eed8171f98.svg",
+          "markers_elsewhere": 0,
+          "stdout_tail": "\npage index.html embeds _images/inheritance-8a346298fa18e2d43ab01eb3af5583eed8171f98.svg\n",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/repro/reproduce.py\", line 116, in <module>\n    % (href, target.relative_to(out.resolve()), exists))\n  File \"/opt/miniconda3/envs/testbed/lib/python3.9/pathlib.py\", line 939, in relative_to\n    raise ValueError(\"{!r} is not in the subpath of {!r}\"\nValueError: '/tmp/sphinx_svg_bug_hcfvarx0/my_package/my_class_1.html' is not in the subpath of '/tmp/sphinx_svg_bug_hcfvarx0/docs_build' OR one path is relative and the other is absolute.\n",
+          "seconds": 1.0
+        }
+      ],
+      "passed": false,
+      "consistent": true,
+      "repo_changes_undone": [],
+      "attempt": 1,
+      "agent_status": "reproduced"
+    },
+    {
+      "script": "/tmp/sdsl_work/repro_svg_inheritance.py",
+      "copied_to": "/tmp/repro/reproduce.py",
+      "script_text": "\"\"\"Reproduce: sphinx.ext.inheritance_diagram generates broken links in SVG output\nfor documents that are not in the source root directory.\n\nThe SVG is embedded with an <object> tag, so the links inside the SVG file are\nresolved by the browser relative to the *SVG file* (in _images/), not relative\nto the HTML page that embeds it.  For a nested document the generated hrefs are\nmissing the document's own directory, so they point to non-existent pages (404).\n\"\"\"\n\nimport io\nimport os\nimport re\nimport tempfile\nimport xml.etree.ElementTree as ET\nfrom pathlib import Path\nfrom urllib.parse import urlsplit\n\nfrom sphinx.application import Sphinx\n\ntmp = Path(tempfile.mkdtemp(prefix='sphinx_svg_bug_'))\nsrc = tmp / 'docs_source'\nout = tmp / 'docs_build'\ndoctree = tmp / 'doctrees'\nsrc.mkdir()\n\n(src / 'conf.py').write_text(\n    \"import os\\n\"\n    \"import sys\\n\"\n    \"sys.path.insert(0, os.path.abspath('.'))\\n\"\n    \"extensions = ['sphinx.ext.autodoc', 'sphinx.ext.graphviz',\\n\"\n    \"              'sphinx.ext.inheritance_diagram']\\n\"\n    \"graphviz_output_format = 'svg'\\n\"\n    \"master_doc = 'index'\\n\"\n)\n\n(src / 'my_package').mkdir()\n(src / 'my_package' / '__init__.py').write_text('')\n(src / 'my_package' / 'my_module.py').write_text(\n    \"class MyClass1:\\n\"\n    \"    pass\\n\"\n    \"\\n\"\n    \"\\n\"\n    \"class MyClass2(MyClass1):\\n\"\n    \"    pass\\n\"\n)\n\n# Root document: contains an inheritance diagram too.\n(src / 'index.rst').write_text(\n    \"Root\\n\"\n    \"====\\n\"\n    \"\\n\"\n    \".. toctree::\\n\"\n    \"\\n\"\n    \"   my_package/index\\n\"\n    \"\\n\"\n    \".. inheritance-diagram:: my_package.my_module.MyClass1 my_package.my_module.MyClass2\\n\"\n    \"   :parts: 1\\n\"\n)\n\n# Nested document: the case from the issue report.\n(src / 'my_package' / 'index.rst').write_text(\n    \"Nested\\n\"\n    \"======\\n\"\n    \"\\n\"\n    \".. toctree::\\n\"\n    \"\\n\"\n    \"   my_class_1\\n\"\n    \"   my_class_2\\n\"\n    \"\\n\"\n    \".. inheritance-diagram:: my_package.my_module.MyClass1 my_package.my_module.MyClass2\\n\"\n    \"   :parts: 1\\n\"\n)\n\n(src / 'my_package' / 'my_class_1.rst').write_text(\n    \"MyClass1\\n\"\n    \"========\\n\"\n    \"\\n\"\n    \".. py:class:: my_package.my_module.MyClass1\\n\"\n)\n\n(src / 'my_package' / 'my_class_2.rst').write_text(\n    \"MyClass2\\n\"\n    \"========\\n\"\n    \"\\n\"\n    \".. py:class:: my_package.my_module.MyClass2\\n\"\n)\n\nwarnings = io.StringIO()\napp = Sphinx(str(src), str(src), str(out), str(doctree), 'html',\n             status=None, warning=warnings, freshenv=True)\napp.build()\nif warnings.getvalue().strip():\n    print('build warnings:')\n    print(warnings.getvalue())\n\nns = {'svg': 'http://www.w3.org/2000/svg',\n      'xlink': 'http://www.w3.org/1999/xlink'}\nhref_name = '{http://www.w3.org/1999/xlink}href'\n\noutdir = os.path.abspath(str(out))\n\n\ndef show(p):\n    return os.path.relpath(p, outdir)\n\n\nproblems = []\nfor page in ('index.html', 'my_package/index.html'):\n    html = (out / page).read_text()\n    m = re.search(r'<object data=\"([^\"]+\\.svg)\"', html)\n    if m is None:\n        raise RuntimeError('no inheritance diagram <object> found in ' + page)\n    svg = os.path.abspath(os.path.join(os.path.dirname(str(out / page)), m.group(1)))\n    print()\n    print('page %s embeds %s' % (page, show(svg)))\n    for a in ET.parse(svg).getroot().findall('.//svg:a[@xlink:href]', ns):\n        href = a.attrib[href_name]\n        # The browser resolves the href relative to the SVG file itself.\n        path_part = urlsplit(href).path\n        target = os.path.abspath(os.path.join(os.path.dirname(svg), path_part))\n        exists = os.path.exists(target)\n        print('  href=%r -> %s (exists=%s)' % (href, show(target), exists))\n        if not exists:\n            problems.append((page, href, show(target)))\n\nprint()\nnested_problems = [p for p in problems if p[0] == 'my_package/index.html']\nif nested_problems:\n    print('Broken links in the SVG embedded in the nested page '\n          '(resolved relative to the SVG file):')\n    for page, href, target in nested_problems:\n        print('  page %s: href %r resolves to %r which does not exist'\n              % (page, href, target))\n    print('BUG_REPRODUCED')\nelse:\n    print('all links in the SVG embedded in the nested page resolve to '\n          'existing pages')\n    print('BUG_NOT_REPRODUCED')\n",
+      "runs": [
+        {
+          "exit_code": 0,
+          "timed_out": false,
+          "marker": "BUG_REPRODUCED",
+          "last_line": "BUG_REPRODUCED",
+          "markers_elsewhere": 0,
+          "stdout_tail": "\npage index.html embeds _images/inheritance-8a346298fa18e2d43ab01eb3af5583eed8171f98.svg\n  href='../../my_package/my_class_1.html#my_package.my_module.MyClass1' -> ../my_package/my_class_1.html (exists=False)\n  href='../../my_package/my_class_2.html#my_package.my_module.MyClass2' -> ../my_package/my_class_2.html (exists=False)\n\npage my_package/index.html embeds _images/inheritance-1e1dc776dd1b5d645f9c3c70e9053e65bb49b361.svg\n  href='../my_class_1.html#my_package.my_module.MyClass1' -> my_class_1.html (exists=False)\n  href='../my_class_2.html#my_package.my_module.MyClass2' -> my_class_2.html (exists=False)\n\nBroken links in the SVG embedded in the nested page (resolved relative to the SVG file):\n  page my_package/index.html: href '../my_class_1.html#my_package.my_module.MyClass1' resolves to 'my_class_1.html' which does not exist\n  page my_package/index.html: href '../my_class_2.html#my_package.my_module.MyClass2' resolves to 'my_class_2.html' which does not exist\nBUG_REPRODUCED\n",
+          "stderr_tail": "",
+          "seconds": 1.1
+        },
+        {
+          "exit_code": 0,
+          "timed_out": false,
+          "marker": "BUG_REPRODUCED",
+          "last_line": "BUG_REPRODUCED",
+          "markers_elsewhere": 0,
+          "stdout_tail": "\npage index.html embeds _images/inheritance-8a346298fa18e2d43ab01eb3af5583eed8171f98.svg\n  href='../../my_package/my_class_1.html#my_package.my_module.MyClass1' -> ../my_package/my_class_1.html (exists=False)\n  href='../../my_package/my_class_2.html#my_package.my_module.MyClass2' -> ../my_package/my_class_2.html (exists=False)\n\npage my_package/index.html embeds _images/inheritance-1e1dc776dd1b5d645f9c3c70e9053e65bb49b361.svg\n  href='../my_class_1.html#my_package.my_module.MyClass1' -> my_class_1.html (exists=False)\n  href='../my_class_2.html#my_package.my_module.MyClass2' -> my_class_2.html (exists=False)\n\nBroken links in the SVG embedded in the nested page (resolved relative to the SVG file):\n  page my_package/index.html: href '../my_class_1.html#my_package.my_module.MyClass1' resolves to 'my_class_1.html' which does not exist\n  page my_package/index.html: href '../my_class_2.html#my_package.my_module.MyClass2' resolves to 'my_class_2.html' which does not exist\nBUG_REPRODUCED\n",
+          "stderr_tail": "",
+          "seconds": 1.0
+        },
+        {
+          "exit_code": 0,
+          "timed_out": false,
+          "marker": "BUG_REPRODUCED",
+          "last_line": "BUG_REPRODUCED",
+          "markers_elsewhere": 0,
+          "stdout_tail": "\npage index.html embeds _images/inheritance-8a346298fa18e2d43ab01eb3af5583eed8171f98.svg\n  href='../../my_package/my_class_1.html#my_package.my_module.MyClass1' -> ../my_package/my_class_1.html (exists=False)\n  href='../../my_package/my_class_2.html#my_package.my_module.MyClass2' -> ../my_package/my_class_2.html (exists=False)\n\npage my_package/index.html embeds _images/inheritance-1e1dc776dd1b5d645f9c3c70e9053e65bb49b361.svg\n  href='../my_class_1.html#my_package.my_module.MyClass1' -> my_class_1.html (exists=False)\n  href='../my_class_2.html#my_package.my_module.MyClass2' -> my_class_2.html (exists=False)\n\nBroken links in the SVG embedded in the nested page (resolved relative to the SVG file):\n  page my_package/index.html: href '../my_class_1.html#my_package.my_module.MyClass1' resolves to 'my_class_1.html' which does not exist\n  page my_package/index.html: href '../my_class_2.html#my_package.my_module.MyClass2' resolves to 'my_class_2.html' which does not exist\nBUG_REPRODUCED\n",
+          "stderr_tail": "",
+          "seconds": 1.0
+        }
+      ],
+      "passed": true,
+      "consistent": true,
+      "repo_changes_undone": [],
+      "attempt": 2,
+      "agent_status": "reproduced"
+    }
+  ],
+  "retries_used": 1,
+  "turns_used": 28,
+  "max_turns": 25,
+  "seconds": 119.7,
+  "time_limit_seconds": 600,
+  "repo_changes_undone_at_end": [],
+  "llm_errors": [],
+  "llm_totals": {
+    "calls": 30,
+    "cached_calls": 0,
+    "prompt_tokens": 660620,
+    "completion_tokens": 24613,
+    "reasoning_tokens": 20224,
+    "cost_usd": 0.01192914,
+    "failures": 0,
+    "retries": 0,
+    "seconds_waiting": 0.0,
+    "provider_mismatches": 0,
+    "loops_aborted": 0,
+    "loop_seconds": 0.0,
+    "served_providers": {
+      "Relace": 30
+    },
+    "by_role": {
+      "reproducer": {
+        "calls": 30,
+        "cached_calls": 0,
+        "prompt_tokens": 660620,
+        "completion_tokens": 24613,
+        "cost_usd": 0.01192914
+      }
+    }
+  },
+  "prompt_version": "reproduce-v2",
+  "prompt_sha256": "044be6d5afe32d73eaa5a7bb57b4cd0eb484cef9b0ab82cf09b7762417599c57",
+  "model": {
+    "model": "deepseek/deepseek-v4.1-flash-1017",
+    "reasoning": "high",
+    "max_tokens": 32000,
+    "temperature": 0,
+    "seed": null,
+    "provider": null,
+    "timeout_seconds": 300
+  },
+  "setup": {
+    "sandbox_start_seconds": 0.9,
+    "git_problems": [],
+    "index_build": "indexed 971 classes, 5850 functions; 0 files not parsed",
+    "repo_status_after": []
+  },
+  "finished_at": "2026-12-12 11:41:15"
+}

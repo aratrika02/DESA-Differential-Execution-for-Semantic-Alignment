@@ -1,0 +1,108 @@
+{
+  "instance_id": "django__django-11333",
+  "status": "reproduced",
+  "agent_status": "reproduced",
+  "ended_by": "finish",
+  "script": "\"\"\"Reproduction for the reported issue:\n\n    \"Multiple URLResolvers may be unintentionally be constructed by calls to\n     django.urls.resolvers.get_resolver\"\n\n``get_resolver`` is memoized with ``functools.lru_cache`` on its ``urlconf``\nargument.  Before a request is handled ``get_urlconf()`` is ``None``, so\n``reverse()`` calls ``get_resolver(None)``; during request handling\n``BaseHandler.get_response()`` calls ``set_urlconf(settings.ROOT_URLCONF)``, so\n``reverse()``/``_get_response()`` then call ``get_resolver()`` /\n``get_resolver('repro_urls')`` -- different cache keys for the same URLconf.\nEach distinct URLResolver runs the expensive ``URLResolver._populate()`` again.\n\"\"\"\nimport sys\nimport types\n\nfrom django.conf import settings\n\nsettings.configure(\n    DEBUG=True,\n    SECRET_KEY='repro',\n    ALLOWED_HOSTS=['*'],\n    ROOT_URLCONF='repro_urls',\n    INSTALLED_APPS=[],\n    MIDDLEWARE=[],\n    DATABASES={},\n    USE_TZ=True,\n)\n\nimport django  # noqa: E402\n\ndjango.setup()\n\nfrom django.http import HttpResponse  # noqa: E402\nfrom django.urls import path, reverse  # noqa: E402\nfrom django.urls.resolvers import URLResolver  # noqa: E402\n\n# --- instrumentation: record every top-level URLResolver built and populated ---\nbuilt_resolvers = []\npopulate_calls = []\n\noriginal_init = URLResolver.__init__\noriginal_populate = URLResolver._populate\n\n\ndef counting_init(self, *args, **kwargs):\n    original_init(self, *args, **kwargs)\n    if self.__class__ is URLResolver:\n        built_resolvers.append(self)\n\n\ndef counting_populate(self):\n    if self.__class__ is URLResolver:\n        populate_calls.append(self.urlconf_name)\n        print('URLResolver._populate() ran for urlconf_name=%r' % (self.urlconf_name,))\n    return original_populate(self)\n\n\nURLResolver.__init__ = counting_init\nURLResolver._populate = counting_populate\n\n\ndef view(request):\n    # Inside request handling get_urlconf() is settings.ROOT_URLCONF.\n    print('inside view: get_urlconf() ->', repr(get_urlconf()))\n    print('inside view: reverse(\"test\") ->', reverse('test'))\n    return HttpResponse('ok')\n\n\nurlconf = types.ModuleType('repro_urls')\nurlconf.urlpatterns = [path('test/', view, name='test')]\nsys.modules['repro_urls'] = urlconf\n\nfrom django.test import Client  # noqa: E402\nfrom django.urls import get_resolver, get_urlconf, set_urlconf  # noqa: E402\n\n# Start from a clean state, as in a fresh process before any request is handled.\nset_urlconf(None)\nget_resolver.cache_clear()\n\nprint('get_urlconf() before any request ->', repr(get_urlconf()))\nprint('reverse(\"test\") before any request ->', reverse('test'))\nresolver_before = get_resolver()\nprint('resolver built before request: urlconf_name=%r' % (resolver_before.urlconf_name,))\nprint('get_resolver.cache_info() ->', get_resolver.cache_info())\n\nresponse = Client().get('/test/')\nprint('response status code ->', response.status_code)\nprint('get_urlconf() after the request finished ->', repr(get_urlconf()))\n\nresolver_after = get_resolver(settings.ROOT_URLCONF)\ninfo = get_resolver.cache_info()\nprint('get_resolver.cache_info() ->', info)\nprint('resolver after request: urlconf_name=%r' % (resolver_after.urlconf_name,))\nprint('same URLResolver instance before/after request? ->', resolver_before is resolver_after)\nprint('URLResolver instances constructed ->', len(built_resolvers))\nprint('  their urlconf_names ->', [r.urlconf_name for r in built_resolvers])\nprint('URLResolver._populate() calls, by urlconf_name ->', populate_calls)\n\nduplicate_populate = populate_calls.count(settings.ROOT_URLCONF) > 1\nif resolver_before is not resolver_after and duplicate_populate:\n    print('BUG: get_resolver returned two different URLResolver objects for the same '\n          'URLconf %r (%r before the request, %r after it) and URLResolver._populate '\n          'ran %d times for it (get_resolver cache: %s).'\n          % (settings.ROOT_URLCONF, resolver_before.urlconf_name,\n             resolver_after.urlconf_name,\n             populate_calls.count(settings.ROOT_URLCONF), info))\n    print('BUG_REPRODUCED')\nelse:\n    print('Only one URLResolver was built and populated for %r.' % (settings.ROOT_URLCONF,))\n    print('BUG_NOT_REPRODUCED')\n",
+  "script_path": "/tmp/sdsl_work/repro_get_resolver.py",
+  "summary": "The script configures Django with an in-memory setup (settings.configure + django.setup, ROOT_URLCONF pointing at a synthetic 'repro_urls' module with one named path), instruments URLResolver.__init__ and URLResolver._populate to count resolver construction and population, then reproduces the issue's scenario: (1) reverse() is called before any request is handled, when get_urlconf() is None, so get_resolver(None) caches a URLResolver and _populate runs; (2) a request is handled through django.test.Client, which makes BaseHandler.get_response() call set_urlconf(settings.ROOT_URLCONF), so during the request get_urlconf() is 'repro_urls' and reverse()/get_resolver() use a different lru_cache key, constructing a second URLResolver for the same URLconf and running URLResolver._populate a second time. The script prints the observed cache_info, the two distinct resolver objects, the populate calls, and then BUG_REPRODUCED. It does not modify the repository and does not catch any exception.",
+  "observed": "get_urlconf() before any request -> None\nURLResolver._populate() ran for urlconf_name='repro_urls'\nreverse(\"test\") before any request -> /test/\nresolver built before request: urlconf_name='repro_urls'\nget_resolver.cache_info() -> CacheInfo(hits=0, misses=2, maxsize=None, currsize=2)\ninside view: get_urlconf() -> 'repro_urls'\nURLResolver._populate() ran for urlconf_name='repro_urls'\ninside view: reverse(\"test\") -> /test/\nresponse status code -> 200\nget_urlconf() after the request finished -> None\nget_resolver.cache_info() -> CacheInfo(hits=2, misses=3, maxsize=None, currsize=3)\nresolver after request: urlconf_name='repro_urls'\nsame URLResolver instance before/after request? -> False\nURLResolver instances constructed -> 3\n  their urlconf_names -> ['repro_urls', 'repro_urls', 'repro_urls']\nURLResolver._populate() calls, by urlconf_name -> ['repro_urls', 'repro_urls']\nBUG: get_resolver returned two different URLResolver objects for the same URLconf 'repro_urls' ('repro_urls' before the request, 'repro_urls' after it) and URLResolver._populate ran 2 times for it (get_resolver cache: CacheInfo(hits=2, misses=3, maxsize=None, currsize=3)).\nBUG_REPRODUCED",
+  "checks": [
+    {
+      "script": "/tmp/sdsl_work/repro_get_resolver.py",
+      "copied_to": "/tmp/repro/reproduce.py",
+      "script_text": "\"\"\"Reproduction for the reported issue:\n\n    \"Multiple URLResolvers may be unintentionally be constructed by calls to\n     django.urls.resolvers.get_resolver\"\n\n``get_resolver`` is memoized with ``functools.lru_cache`` on its ``urlconf``\nargument.  Before a request is handled ``get_urlconf()`` is ``None``, so\n``reverse()`` calls ``get_resolver(None)``; during request handling\n``BaseHandler.get_response()`` calls ``set_urlconf(settings.ROOT_URLCONF)``, so\n``reverse()``/``_get_response()`` then call ``get_resolver()`` /\n``get_resolver('repro_urls')`` -- different cache keys for the same URLconf.\nEach distinct URLResolver runs the expensive ``URLResolver._populate()`` again.\n\"\"\"\nimport sys\nimport types\n\nfrom django.conf import settings\n\nsettings.configure(\n    DEBUG=True,\n    SECRET_KEY='repro',\n    ALLOWED_HOSTS=['*'],\n    ROOT_URLCONF='repro_urls',\n    INSTALLED_APPS=[],\n    MIDDLEWARE=[],\n    DATABASES={},\n    USE_TZ=True,\n)\n\nimport django  # noqa: E402\n\ndjango.setup()\n\nfrom django.http import HttpResponse  # noqa: E402\nfrom django.urls import path, reverse  # noqa: E402\nfrom django.urls.resolvers import URLResolver  # noqa: E402\n\n# --- instrumentation: record every top-level URLResolver built and populated ---\nbuilt_resolvers = []\npopulate_calls = []\n\noriginal_init = URLResolver.__init__\noriginal_populate = URLResolver._populate\n\n\ndef counting_init(self, *args, **kwargs):\n    original_init(self, *args, **kwargs)\n    if self.__class__ is URLResolver:\n        built_resolvers.append(self)\n\n\ndef counting_populate(self):\n    if self.__class__ is URLResolver:\n        populate_calls.append(self.urlconf_name)\n        print('URLResolver._populate() ran for urlconf_name=%r' % (self.urlconf_name,))\n    return original_populate(self)\n\n\nURLResolver.__init__ = counting_init\nURLResolver._populate = counting_populate\n\n\ndef view(request):\n    # Inside request handling get_urlconf() is settings.ROOT_URLCONF.\n    print('inside view: get_urlconf() ->', repr(get_urlconf()))\n    print('inside view: reverse(\"test\") ->', reverse('test'))\n    return HttpResponse('ok')\n\n\nurlconf = types.ModuleType('repro_urls')\nurlconf.urlpatterns = [path('test/', view, name='test')]\nsys.modules['repro_urls'] = urlconf\n\nfrom django.test import Client  # noqa: E402\nfrom django.urls import get_resolver, get_urlconf, set_urlconf  # noqa: E402\n\n# Start from a clean state, as in a fresh process before any request is handled.\nset_urlconf(None)\nget_resolver.cache_clear()\n\nprint('get_urlconf() before any request ->', repr(get_urlconf()))\nprint('reverse(\"test\") before any request ->', reverse('test'))\nresolver_before = get_resolver()\nprint('resolver built before request: urlconf_name=%r' % (resolver_before.urlconf_name,))\nprint('get_resolver.cache_info() ->', get_resolver.cache_info())\n\nresponse = Client().get('/test/')\nprint('response status code ->', response.status_code)\nprint('get_urlconf() after the request finished ->', repr(get_urlconf()))\n\nresolver_after = get_resolver(settings.ROOT_URLCONF)\ninfo = get_resolver.cache_info()\nprint('get_resolver.cache_info() ->', info)\nprint('resolver after request: urlconf_name=%r' % (resolver_after.urlconf_name,))\nprint('same URLResolver instance before/after request? ->', resolver_before is resolver_after)\nprint('URLResolver instances constructed ->', len(built_resolvers))\nprint('  their urlconf_names ->', [r.urlconf_name for r in built_resolvers])\nprint('URLResolver._populate() calls, by urlconf_name ->', populate_calls)\n\nduplicate_populate = populate_calls.count(settings.ROOT_URLCONF) > 1\nif resolver_before is not resolver_after and duplicate_populate:\n    print('BUG: get_resolver returned two different URLResolver objects for the same '\n          'URLconf %r (%r before the request, %r after it) and URLResolver._populate '\n          'ran %d times for it (get_resolver cache: %s).'\n          % (settings.ROOT_URLCONF, resolver_before.urlconf_name,\n             resolver_after.urlconf_name,\n             populate_calls.count(settings.ROOT_URLCONF), info))\n    print('BUG_REPRODUCED')\nelse:\n    print('Only one URLResolver was built and populated for %r.' % (settings.ROOT_URLCONF,))\n    print('BUG_NOT_REPRODUCED')\n",
+      "runs": [
+        {
+          "exit_code": 0,
+          "timed_out": false,
+          "marker": "BUG_REPRODUCED",
+          "last_line": "BUG_REPRODUCED",
+          "markers_elsewhere": 0,
+          "stdout_tail": "get_urlconf() before any request -> None\nURLResolver._populate() ran for urlconf_name='repro_urls'\nreverse(\"test\") before any request -> /test/\nresolver built before request: urlconf_name='repro_urls'\nget_resolver.cache_info() -> CacheInfo(hits=0, misses=2, maxsize=None, currsize=2)\ninside view: get_urlconf() -> 'repro_urls'\nURLResolver._populate() ran for urlconf_name='repro_urls'\ninside view: reverse(\"test\") -> /test/\nresponse status code -> 200\nget_urlconf() after the request finished -> None\nget_resolver.cache_info() -> CacheInfo(hits=2, misses=3, maxsize=None, currsize=3)\nresolver after request: urlconf_name='repro_urls'\nsame URLResolver instance before/after request? -> False\nURLResolver instances constructed -> 3\n  their urlconf_names -> ['repro_urls', 'repro_urls', 'repro_urls']\nURLResolver._populate() calls, by urlconf_name -> ['repro_urls', 'repro_urls']\nBUG: get_resolver returned two different URLResolver objects for the same URLconf 'repro_urls' ('repro_urls' before the request, 'repro_urls' after it) and URLResolver._populate ran 2 times for it (get_resolver cache: CacheInfo(hits=2, misses=3, maxsize=None, currsize=3)).\nBUG_REPRODUCED\n",
+          "stderr_tail": "",
+          "seconds": 0.9
+        },
+        {
+          "exit_code": 0,
+          "timed_out": false,
+          "marker": "BUG_REPRODUCED",
+          "last_line": "BUG_REPRODUCED",
+          "markers_elsewhere": 0,
+          "stdout_tail": "get_urlconf() before any request -> None\nURLResolver._populate() ran for urlconf_name='repro_urls'\nreverse(\"test\") before any request -> /test/\nresolver built before request: urlconf_name='repro_urls'\nget_resolver.cache_info() -> CacheInfo(hits=0, misses=2, maxsize=None, currsize=2)\ninside view: get_urlconf() -> 'repro_urls'\nURLResolver._populate() ran for urlconf_name='repro_urls'\ninside view: reverse(\"test\") -> /test/\nresponse status code -> 200\nget_urlconf() after the request finished -> None\nget_resolver.cache_info() -> CacheInfo(hits=2, misses=3, maxsize=None, currsize=3)\nresolver after request: urlconf_name='repro_urls'\nsame URLResolver instance before/after request? -> False\nURLResolver instances constructed -> 3\n  their urlconf_names -> ['repro_urls', 'repro_urls', 'repro_urls']\nURLResolver._populate() calls, by urlconf_name -> ['repro_urls', 'repro_urls']\nBUG: get_resolver returned two different URLResolver objects for the same URLconf 'repro_urls' ('repro_urls' before the request, 'repro_urls' after it) and URLResolver._populate ran 2 times for it (get_resolver cache: CacheInfo(hits=2, misses=3, maxsize=None, currsize=3)).\nBUG_REPRODUCED\n",
+          "stderr_tail": "",
+          "seconds": 0.9
+        },
+        {
+          "exit_code": 0,
+          "timed_out": false,
+          "marker": "BUG_REPRODUCED",
+          "last_line": "BUG_REPRODUCED",
+          "markers_elsewhere": 0,
+          "stdout_tail": "get_urlconf() before any request -> None\nURLResolver._populate() ran for urlconf_name='repro_urls'\nreverse(\"test\") before any request -> /test/\nresolver built before request: urlconf_name='repro_urls'\nget_resolver.cache_info() -> CacheInfo(hits=0, misses=2, maxsize=None, currsize=2)\ninside view: get_urlconf() -> 'repro_urls'\nURLResolver._populate() ran for urlconf_name='repro_urls'\ninside view: reverse(\"test\") -> /test/\nresponse status code -> 200\nget_urlconf() after the request finished -> None\nget_resolver.cache_info() -> CacheInfo(hits=2, misses=3, maxsize=None, currsize=3)\nresolver after request: urlconf_name='repro_urls'\nsame URLResolver instance before/after request? -> False\nURLResolver instances constructed -> 3\n  their urlconf_names -> ['repro_urls', 'repro_urls', 'repro_urls']\nURLResolver._populate() calls, by urlconf_name -> ['repro_urls', 'repro_urls']\nBUG: get_resolver returned two different URLResolver objects for the same URLconf 'repro_urls' ('repro_urls' before the request, 'repro_urls' after it) and URLResolver._populate ran 2 times for it (get_resolver cache: CacheInfo(hits=2, misses=3, maxsize=None, currsize=3)).\nBUG_REPRODUCED\n",
+          "stderr_tail": "",
+          "seconds": 0.9
+        }
+      ],
+      "passed": true,
+      "consistent": true,
+      "repo_changes_undone": [],
+      "attempt": 1,
+      "agent_status": "reproduced"
+    }
+  ],
+  "retries_used": 0,
+  "turns_used": 25,
+  "max_turns": 25,
+  "seconds": 151.5,
+  "time_limit_seconds": 600,
+  "repo_changes_undone_at_end": [],
+  "llm_errors": [],
+  "llm_totals": {
+    "calls": 26,
+    "cached_calls": 0,
+    "prompt_tokens": 418468,
+    "completion_tokens": 22766,
+    "reasoning_tokens": 17036,
+    "cost_usd": 0.012168535199999999,
+    "failures": 0,
+    "retries": 0,
+    "seconds_waiting": 0.0,
+    "provider_mismatches": 0,
+    "loops_aborted": 0,
+    "loop_seconds": 0.0,
+    "served_providers": {
+      "DeepInfra": 19,
+      "Relace": 7
+    },
+    "by_role": {
+      "reproducer": {
+        "calls": 26,
+        "cached_calls": 0,
+        "prompt_tokens": 418468,
+        "completion_tokens": 22766,
+        "cost_usd": 0.012168535199999999
+      }
+    }
+  },
+  "prompt_version": "reproduce-v2",
+  "prompt_sha256": "044be6d5afe32d73eaa5a7bb57b4cd0eb484cef9b0ab82cf09b7762417599c57",
+  "model": {
+    "model": "deepseek/deepseek-v4.1-flash-1017",
+    "reasoning": "high",
+    "max_tokens": 32000,
+    "temperature": 0,
+    "seed": null,
+    "provider": null,
+    "timeout_seconds": 300
+  },
+  "setup": {
+    "sandbox_start_seconds": 1.3,
+    "git_problems": [],
+    "index_build": "indexed 6607 classes, 22645 functions; 0 files not parsed",
+    "repo_status_after": []
+  },
+  "attempt": 1,
+  "previous_run": null,
+  "finished_at": "2026-12-12 12:15:25"
+}

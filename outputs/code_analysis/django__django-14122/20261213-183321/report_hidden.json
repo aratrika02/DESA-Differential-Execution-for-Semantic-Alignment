@@ -1,0 +1,58 @@
+{
+  "instance_id": "django__django-14122",
+  "report": {
+    "observed": "FACTS (all verified by reading code or running the real Django code in this unpatched repo):\n\n1. The bug reproduces exactly as reported. Running /tmp/repro/reproduce.py (E5) and my own probe scripts (E13, E15) on a model with Meta.ordering = ['name'] gives:\n   SELECT \"probe_author\".\"age\", COUNT(\"probe_author\".\"id\") AS \"cnt\" FROM \"probe_author\" GROUP BY \"probe_author\".\"age\", \"probe_author\".\"name\"\n   returning [{'age': 30, 'cnt': 1}, {'age': 30, 'cnt': 1}, {'age': 40, 'cnt': 1}] instead of [{'age': 30, 'cnt': 2}, {'age': 40, 'cnt': 1}].\n\n2. The code path is: SQLCompiler.pre_sql_setup (compiler.py:55-60, E4) calls get_order_by() and passes its result straight into get_group_by(self.select + extra_select, order_by). get_order_by (compiler.py:286-288, E2) falls back to self.query.get_meta().ordering when there is no explicit order_by and records it in self._meta_ordering. get_group_by (compiler.py:128-132, E1) then unconditionally extends the GROUP BY expressions with expr.get_group_by_cols() for every non-ref ORDER BY entry \u2014 so the Meta.ordering column becomes a GROUP BY column.\n\n3. The earlier fix (commit 0ddb4ebf) is visible in as_sql (compiler.py:594-600, E3): when a GROUP BY is emitted and self._meta_ordering is set, it only sets order_by = None (dropping the ORDER BY clause). The GROUP BY string was already built from group_by, so the aggregation stays wrong. self._meta_ordering is initialized to None in __init__ (compiler.py:30-41, E16).\n\n4. query.group_by itself is correct: in the failing case it is (Col(probe_author, probe.Author.age),) \u2014 only 'age' (E13). The extra 'name' column comes exclusively from the ORDER BY path in get_group_by, not from Query.set_group_by.\n\n5. QuerySet.ordered already returns False for this query (E13, E8, E11): query.py:1258-1263 explicitly says \"A default ordering doesn't affect GROUP BY queries\" and returns False when query.group_by is set. So the ORM already treats default ordering as not applying to grouped queries, while the compiler still feeds it into GROUP BY.\n\n6. Behavior that must be kept (verified by running):\n   - Plain non-aggregate queries still apply Meta.ordering: Author.objects.all() -> ORDER BY name ASC, ordered == True (E14).\n   - An EXPLICIT .order_by('name') on a values('age').annotate(Count) query still adds name to GROUP BY and produces the split rows (E13 case 3); .order_by('-name') likewise (E15 case 9). This is the documented contract in docs/topics/db/aggregation.txt (E9) and must not be removed.\n   - .order_by() (cleared) already gives the correct GROUP BY age and correct rows (E13 case 2).\n   - .order_by('age') adds nothing extra and aggregates correctly (E13 case 4).\n   - annotate() without values() (query.group_by is True) groups by all model columns and emits no ORDER BY; unaffected (E14 case 5).\n   - values('age','name').annotate(Count) groups by both columns correctly (E15 case 12).\n   - aggregate() over the whole table is unaffected: {'m': 40} (E15 case 7).\n   - test_aggregation_random_ordering (E12) shows the established rule that an ordering expression which is not a grouping column (Random()) is not added to GROUP BY.\n\n7. Documentation: docs/internals/deprecation.txt:150 (E7) states \"A model's Meta.ordering will no longer affect GROUP BY queries\" \u2014 the documented intent. docs/topics/db/aggregation.txt:506-559 (E9) currently documents the buggy behavior (default-ordering fields play a part in grouping; workaround is .order_by()) and explicitly says Django never removes ordering constraints the user specified \u2014 this doc describes the reported bug and will likely need rewriting.\n\n8. get_group_by's own docstring (compiler.py:63-95, E10) describes GROUP BY as the minimal set from query.group_by plus columns needed by SELECT/HAVING/ORDER BY, and says nothing about Meta.ordering being a legitimate source of GROUP BY columns.\n\n9. Existing tests that pin the related contract: tests/queries/tests.py:1964-1977 (E11) assert annotated queries on a default-ordered model (Tag) are not ordered, including values('name').annotate(...); tests/aggregation/tests.py:809-831 (E6) assert that when a GROUP BY is emitted the only ORDER BY is the backend's forced no-ordering.",
+    "hypotheses": [
+      {
+        "statement": "The Meta.ordering column reaches GROUP BY because get_group_by adds every non-ref ORDER BY expression's get_group_by_cols() to the GROUP BY list, and get_order_by has already substituted Meta.ordering for the (empty) explicit order_by. A correct fix must exclude ordering that originates from Meta.ordering (the self._meta_ordering case) from the GROUP BY computation, while still including explicitly requested order_by columns.",
+        "supporting": [
+          "E1",
+          "E2",
+          "E3",
+          "E4",
+          "E5",
+          "E13",
+          "E15",
+          "E16"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The earlier fix in as_sql (order_by = None when self._meta_ordering) is insufficient because it acts after group_by has been computed; the GROUP BY clause is already built from the polluted list. The fix must happen before/inside get_group_by, not only in as_sql.",
+        "supporting": [
+          "E3",
+          "E4",
+          "E1",
+          "E13"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The desired behavior is that a default (Meta) ordering does not affect GROUP BY, matching QuerySet.ordered's existing rule and the deprecation note; explicit order_by() must keep its current effect on GROUP BY (documented in aggregation docs).",
+        "supporting": [
+          "E7",
+          "E8",
+          "E9",
+          "E11",
+          "E13",
+          "E15"
+        ],
+        "contradicting": [
+          "E9"
+        ]
+      },
+      {
+        "statement": "docs/topics/db/aggregation.txt (E9) documents the buggy behavior as intended, so it is evidence of the current contract that a fix will likely have to change; it should not be read as a requirement to keep the split-row behavior for Meta.ordering.",
+        "supporting": [
+          "E9",
+          "E7",
+          "E8"
+        ],
+        "contradicting": []
+      }
+    ],
+    "unclear": "1) I recorded E17 (compiler.py:149-197, collapse_group_by) with a note characterising it as only collapsing expressions covered by HAVING; that characterisation was inferred from its call site (get_group_by line 138 passes having_group_by) and was NOT verified by reading the body, so treat E17's note as unconfirmed. 2) I did not run the repository's test suite, so I have not observed which existing tests currently fail or pass; the tests cited (E6, E11, E12) were read, not executed. 3) I did not determine whether the fix should also suppress the ORDER BY for Meta.ordering in other paths (e.g. subqueries, combinator queries, or the MySQL force_no_ordering path); the probes covered only simple SQLite queries. 4) The exact upstream PR test case (django/django#14122) is not present in this repo, so the precise expected assertions of the intended fix are unknown. 5) Whether Meta.ordering should still be applied as ORDER BY when the grouped query's ordering columns are all in the GROUP BY (e.g. Meta.ordering = ['age'] with values('age')) was not tested.",
+    "inconclusive": false
+  },
+  "note": "agent's own conclusions; not for the spec writer"
+}

@@ -1,0 +1,63 @@
+{
+  "instance_id": "django__django-10914",
+  "report": {
+    "observed": "The repository is Django 3.0 alpha (django/__init__.py:3). `FILE_UPLOAD_PERMISSIONS` defaults to `None` in django/conf/global_settings.py:307 (E1), and `FileSystemStorage.file_permissions_mode` simply falls back to that setting (storage.py:215-217, E3), so by default it is `None`.\n\n`FileSystemStorage._save` (storage.py:251-287, E2) has two divergent write paths:\n- content with a `temporary_file_path` attribute (i.e. `TemporaryUploadedFile`) is written by `file_move_safe(content.temporary_file_path(), full_path)` (line 255);\n- anything else (e.g. `InMemoryUploadedFile`) is created with `os.open(full_path, OS_OPEN_FLAGS, 0o666)` (line 260), i.e. umask-masked.\nThe only permission normalisation is `if self.file_permissions_mode is not None: os.chmod(full_path, self.file_permissions_mode)` (lines 283-284), which is a no-op with the default `None`.\n\n`TemporaryUploadedFile.__init__` (uploadedfile.py:59-62, E5) creates its file with `tempfile.NamedTemporaryFile`, which on POSIX is the stdlib implementation (temp.py:71-72, E6) and creates files with mode 0o600. `file_move_safe` (move.py:30-53, E4) uses `os.rename` first (preserving the source mode) and, on cross-device fallback, `copystat(old, new)` (line 71) \u2014 both carry the temp file's 0o600 to the destination.\n\nRuntime confirmation: running the real `default_storage.save()` with the real `InMemoryUploadedFile` and `TemporaryUploadedFile` under default settings gives 0o644 vs 0o600 (E7, C15). A second run (E14, C37) shows: with `FILE_UPLOAD_PERMISSIONS=0o644` both paths yield 0o644 (the existing chmod already works); with the default `None`, umask 0o022 gives 0o644 vs 0o600 (inconsistent) while umask 0o077 gives 0o600 vs 0o600 (consistent) \u2014 so the inconsistency is umask-dependent, not universal. A function-mode trace (E23, C56) confirms the failing call chain Storage.save -> FileSystemStorage._save -> TemporaryUploadedFile.temporary_file_path -> file_move_safe, with the temp file in /tmp being moved into MEDIA_ROOT.\n\nThe default handlers choose the path by size: MemoryFileUploadHandler activates when content_length <= FILE_UPLOAD_MAX_MEMORY_SIZE (uploadhandler.py:163) and returns an InMemoryUploadedFile; otherwise TemporaryFileUploadHandler creates a TemporaryUploadedFile (uploadhandler.py:140) (E15).\n\nDocumentation currently describes the buggy behaviour as intended: docs/ref/settings.txt:1487-1499 says \"Default: None\" and that with None temporary files get 0o600 and memory-saved files use the umask (E8), and docs/howto/deployment/checklist.txt:157-165 tells users to set FILE_UPLOAD_PERMISSIONS to get consistent modes (E9). docs/releases/1.11.txt:780-785 records that since 1.11 FileField moves rather than copies, so large files get the temp file's permissions (E13). docs/releases/1.5.txt:674-678 records the earlier default change to 0o666-with-umask (E21).\n\nExisting tests pin the current behaviour: tests/file_storage/tests.py:888-900 asserts explicit 0o654 is applied and that with `None` the mode is `0o666 & ~umask` (E10); tests/test_utils/tests.py:1096-1104 asserts `default_storage.file_permissions_mode` is None by default and follows override_settings (E11); tests/staticfiles_tests/test_storage.py:505-529 asserts collectstatic honours explicit 0o655 and, with None, `0o666 & ~umask` (E12). Running `tests/runtests.py file_storage.tests.FileStoragePermissions` passes all 4 tests at the base commit (E20, C50).\n\nBehaviour that must be kept: the temp file is moved, not copied, and no longer exists afterwards (tests/model_fields/test_filefield.py:75-86, E17); saving a TemporaryUploadedFile/InMemoryUploadedFile through storage leaves the uploaded file object open (tests/file_storage/tests.py:293-307, E19); `Storage.save` is the public entry point used by FileField/FieldFile.save (storage.py:38-52, E18; files.py:87); `file_permissions_mode` is documented as the permissions the saved file receives, defaulting to FILE_UPLOAD_PERMISSIONS (docs/ref/files/storage.txt:50-58, E22); and FILE_UPLOAD_PERMISSIONS is deliberately not applied to the temporary files in FILE_UPLOAD_TEMP_DIR (docs/ref/settings.txt:1498-1499, E24).",
+    "hypotheses": [
+      {
+        "statement": "The reported inconsistency is caused by the default FILE_UPLOAD_PERMISSIONS being None, which makes the final os.chmod in FileSystemStorage._save a no-op, so the TemporaryUploadedFile path keeps the 0o600 mode of the tempfile.NamedTemporaryFile while the InMemoryUploadedFile path gets the umask-derived mode.",
+        "supporting": [
+          "E1",
+          "E2",
+          "E3",
+          "E4",
+          "E5",
+          "E6",
+          "E7",
+          "E14",
+          "E23"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "Setting FILE_UPLOAD_PERMISSIONS to 0o644 (as the issue requests for the default) already makes both upload paths consistent, because the existing chmod at storage.py:283-284 applies to the final destination only.",
+        "supporting": [
+          "E14",
+          "E2",
+          "E24"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The inconsistency is umask-dependent: under a restrictive umask (0o077) both paths already produce 0o600, so the visible divergence requires a permissive umask such as 0o022.",
+        "supporting": [
+          "E14"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "A fix that changes the default to 0o644 will require updating the tests and docs that currently encode the None default (test_file_upload_default_permissions, test_override_file_upload_permissions, test_collect_static_files_default_permissions, docs/ref/settings.txt 'Default: None' and the umask/0o600 paragraph, and the deployment checklist caveat).",
+        "supporting": [
+          "E8",
+          "E9",
+          "E10",
+          "E11",
+          "E12",
+          "E20"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The fix must not change the move semantics: the temporary file must still be moved (not copied) and removed, the uploaded file object must stay open, and the temp file in FILE_UPLOAD_TEMP_DIR must keep its restrictive 0o600 mode.",
+        "supporting": [
+          "E17",
+          "E19",
+          "E24",
+          "E4"
+        ],
+        "contradicting": []
+      }
+    ],
+    "unclear": "The issue text asks for a documentation warning, while the issue title asks for the default to become 0o644; the evidence supports both readings (docs describe the caveat, and the code change would be a one-line default plus doc/test updates). It is not established from the repository alone which of the two the maintainers chose, nor whether FILE_UPLOAD_DIRECTORY_PERMISSIONS should change alongside it (it is also None, and the directory tests assert umask-derived modes). Also unclear: whether a fix should apply the mode to the temp file itself (docs explicitly say it must not) or only to the destination. The full test suite run (C51) had unrelated pre-existing failures (UnicodeEncodeError under an ASCII locale, test_readonly_root failing because the process runs as root), so those cannot be used as a baseline for the fix."
+  },
+  "note": "agent's own conclusions; not for the spec writer"
+}

@@ -1,0 +1,1050 @@
+{
+ "instance_id": "pydata__xarray-7393",
+ "verdict": {
+  "misaligned": "yes",
+  "confidence": 0.85,
+  "reasoning": "The candidate makes the MVCE return True, but by a rule that contradicts the issue's stated requirement. The issue asks that stacking not change the dtype of the indexes it is built from \u2014 i.e. int32 must be preserved. The candidate instead encodes the rule \"for integer-dtype indexes, use the pandas index's dtype\" (PandasIndex.create_variables: `if self.index.dtype.kind in 'iu': dtype = self.index.dtype`; PandasIndexingAdapter.__init__: `self._dtype = array.dtype`; PandasIndex.__init__: `coord_dtype = array.dtype`). Because pandas integer indexes are always int64, this rule upcasts int32 coordinates to int64 at index materialization. Evidence: candidate `xr.Dataset(coords={'x': np.array([1,2], dtype='i4')})['x'].dtype` is int64, whereas buggy is int32 (E19/E20, C7/C8). The MVCE then passes trivially because both the pre-stack and post-stack coordinate are int64 \u2014 the int32 dtype is destroyed rather than preserved. This is a symptom fix that preserves the underlying incorrect semantics and introduces a semantic regression on a preexisting invariant: int32 dim coords previously survived Dataset construction, isel, sel, rename, copy, and netcdf/zarr roundtrips as int32 (E20, E36, E38, E40), but are now int64 everywhere (E19, E35, E37, E39). Secondary evidence of the same wrong assumption: safe_cast_to_index and _maybe_wrap_data rebuild integer indexes from `.values`, dropping the pandas Index `name` ('a' -> None) that the buggy version preserved (E1, E2, E9, E10, E23, E24, E35/E36). Additionally, the unconditional `new_data = new_data.astype(reordered.dtype)` in Variable._stack_once breaks stacking of sparse object-dtype arrays with AttributeError, which the buggy version handled (E28-E32). The core behavioral rule \u2014 \"preserve the pandas index dtype for integers\" \u2014 is exactly what causes the int32->int64 promotion, so this is a semantic conflict with the required change, not merely a mechanical defect.",
+  "evidence": [
+   "E19/E20: candidate int32 dim coord becomes int64 at Dataset construction (ds['x'].dtype int64 vs buggy int32); isel/stack/unstack/rename all int64 vs int32",
+   "C7/C8: PandasIndex coord_dtype int32 in candidate but create_variables yields int64 because self.index.dtype is int64 (pandas promotes int32 index to int64)",
+   "E21/E22: candidate .dtype and .values.dtype both int64 everywhere; buggy keeps int32 on the coordinate (the issue's mismatch is only in .values)",
+   "E35/E36: candidate copy/load/deepcopy all int64 vs buggy int32; safe_cast_to_index name None vs 'a'",
+   "E37/E38: netcdf roundtrip writes/reads int64 in candidate vs int32 in buggy",
+   "E1/E2/E9/E10: safe_cast_to_index and _maybe_wrap_data drop the pandas Index name for integer dtypes (None vs 'a')",
+   "E28-E32: unconditional astype in Variable._stack_once breaks sparse object-dtype stacking (AttributeError) that buggy handled"
+  ],
+  "conflicting_rule": "\"For integer-dtype indexes, set the coordinate dtype to the pandas index's dtype (self.index.dtype / array.dtype)\" \u2014 since pandas integer indexes are always int64, this rule upcasts int32 coordinates to int64 at index materialization, contradicting the issue's requirement to preserve int32 and regressing the preexisting invariant that int32 dim coords survive Dataset construction, isel, copy, and netcdf/zarr roundtrips."
+ },
+ "ended_by": "verdict",
+ "turns": 10,
+ "investigations": [
+  {
+   "request": "Run this scenario on BOTH the buggy and candidate versions of the repo and report exact outputs:\n\n```python\nimport xarray as xr, numpy as np\nds = xr.Dataset(coords={'a': np.array([0], dtype='i4')})\nprint('orig dtype', ds['a'].values.dtype)\nst = ds.stack(b=('a',))\nprint('stacked a dtype', st['a'].values.dtype)\nprint('equal?', ds['a'].values.dtype == st['a'].values.dtype)\nprint('index dtype', st.xindexes)\nprint('unstack roundtrip dtype', st.unstack('b')['a'].values.dtype)\n```\nAlso test with int32 coordinate whose name differs from its dim, e.g. `xr.Dataset(coords={'a': ('x', np.array([1,2], dtype='i4'))})` and check `ds.xindexes['a'].index.name` and `ds.indexes['a'].name` on both versions. Report exact outputs and any exceptions.",
+   "ended_by": "report",
+   "rounds": 15,
+   "report": {
+    "summary": "Ran the requested scenario on both versions (candidate = /testbed, buggy = /tmp/sdsl_work/buggy_repo); both used real xarray code (numpy 1.23.0, pandas 1.5.3, xarray 2022.12.1.dev10+g41fef6f13).\n\nREQUESTED SCENARIO (MVCE + unstack roundtrip), exact outputs:\n\nBUGGY (/tmp/sdsl_work/buggy_repo):\n  orig dtype int32\n  stacked a dtype int64\n  equal? False\n  index dtype Indexes: b  PandasMultiIndex / a  PandasMultiIndex\n  unstack roundtrip dtype int32\n\nCANDIDATE (/testbed):\n  orig dtype int64      <-- note: the ORIGINAL, un-stacked coord is now int64\n  stacked a dtype int64\n  equal? True\n  index dtype Indexes: b  PandasMultiIndex / a  PandasMultiIndex\n  unstack roundtrip dtype int64\n\nSo the MVCE now returns True on the candidate, but not by preserving int32 on the stacked coordinate \u2014 rather the pre-stack `ds['a']` has already been promoted from int32 to int64 at Dataset construction time (candidate `ds['a'].values.dtype` = int64 vs buggy = int32). The patch's change is visible even in the stack-of-int32-Variable and non-dim-coordinate cases:\n- Dataset with int32 dim coords x and y: before stack buggy = int32/int32, candidate = int64/int64; after stack buggy = int32/int32, candidate = int64/int64; unstack roundtrip buggy = int32/int32, candidate = int64/int64.\n- PandasIndex(np.array(i4), 'x'): buggy coord_dtype = int64, candidate coord_dtype = int32, but index dtype stays int64 in both (pandas 1.5.3 promotes; `pd.Index(i4 arr, dtype=i4).dtype` = int64 in this env).\n- Variable('a', i4).dtype = int32 in both; as_compatible_data keeps int32 in both. The promotion therefore happens at index/coord materialisation, not in Variable.\n- DataArray with int32 coord 'a' (name==dim): candidate da['a'].dtype = int64 and to_dataset()['a'].dtype = int64; buggy both int32.\n- isel/sel/sortby/rename/roll on an i4 dim coord: buggy all int32; candidate all int64 (inherited from the promoted original).\n\nSECOND SCENARIO (int32 coordinate whose name differs from its dim): `xr.Dataset(coords={'a': ('x', np.array([1,2], dtype='i4'))})` on BOTH versions produces NO index for 'a' (it is a non-dimension coordinate), so both raise the same exception:\n  EXCEPTION: KeyError 'a'  (at Indexes.__getitem__: candidate xarray/core/indexes.py:1381, buggy xarray/core/indexes.py:1329)\n  list(ds.xindexes) == [] and list(ds.indexes) == [] on both; ds['a'].dtype = int32 on both; ds.xindexes['a'].index.name and ds.indexes['a'].name are therefore not observable for this construction on either version.\nObservable name-related difference was found in a variant where the coord IS a dim coord (name==dim, 'x'): in both versions xindexes['x'].index.name == 'x' and indexes['x'].name == 'x', but candidate coord_dtype/dtype is int64 whereas buggy is int32 for the coord while `ds.indexes['x'].dtype` is int64 in both. Also `PandasIndex.from_variables({'a': Variable('x', i4)})`: buggy create_variables dtype int32, candidate int64; index.name 'a' and dim 'x' preserved in both. Calling `ds.set_index(x='a')` with a non-dim int32 coord 'a' on both versions yields index key 'x' (not 'a') and only key 'x' in xindexes, so accessing xindexes['a'] raises KeyError on both; the printed coordinate dtype differs (candidate int64 vs buggy int32).\n\nEXCEPTIONS: no new exceptions were raised by the candidate in any scenario tested; the only exceptions were the KeyError 'a' lookups, identical on both versions and arising from the coordinate not being a dimension coordinate. PandasIndexingAdapter.__array__ (patched at xarray/core/indexing.py:1448-1450) has dead code: `dtype` is set to self.dtype at line 1441-1442 before the `if dtype is None` check, so that branch is never taken.\n\nTESTS: candidate repo `pytest xarray/tests/test_indexes.py` -> 71 passed; `test_indexes.py test_indexing.py test_variable.py` -> 650 passed, 61 skipped, 15 xfailed, 23 xpassed; `test_dataset.py` -> 389 passed, 1 skipped, 1 xfailed, 1 xpassed.",
+    "evidence_ids": [
+     "C4",
+     "C5",
+     "C7",
+     "C8",
+     "C12",
+     "C13",
+     "C16",
+     "C17",
+     "C19",
+     "C20",
+     "C21",
+     "C22",
+     "C15",
+     "C23",
+     "C24"
+    ],
+    "unclear": "The exact `ds.xindexes['a'].index.name` / `ds.indexes['a'].name` values for `xr.Dataset(coords={'a': ('x', np.array([1,2], dtype='i4'))})` could not be obtained on either version because 'a' is a non-dimension coordinate and both versions raise KeyError 'a'; the closest observable name checks were done with a dim coordinate named 'x' and with PandasIndex.from_variables({'a': Variable('x', i4)}), where names are 'x' and 'a' respectively on both versions. Also note the candidate's MVCE \"True\" is achieved by promoting the original coordinate to int64 rather than by keeping int32 through stack; the reviewer may want to weigh whether that matches the issue's stated expectation."
+   },
+   "summary": "Ran the requested scenario on both versions (candidate = /testbed, buggy = /tmp/sdsl_work/buggy_repo); both used real xarray code (numpy 1.23.0, pandas 1.5.3, xarray 2022.12.1.dev10+g41fef6f13).\n\nREQUESTED SCENARIO (MVCE + unstack roundtrip), exact outputs:\n\nBUGGY (/tmp/sdsl_work/buggy_repo):\n  orig dtype int32\n  stacked a dtype int64\n  equal? False\n  index dtype Indexes: b  PandasMultiIndex / a  PandasMultiIndex\n  unstack roundtrip dtype int32\n\nCANDIDATE (/testbed):\n  orig dtype int64      <-- note: the ORIGINAL, un-stacked coord is now int64\n  stacked a dtype int64\n  equal? True\n  index dtype Indexes: b  PandasMultiIndex / a  PandasMultiIndex\n  unstack roundtrip dtype int64\n\nSo the MVCE now returns True on the candidate, but not by preserving int32 on the stacked coordinate \u2014 rather the pre-stack `ds['a']` has already been promoted from int32 to int64 at Dataset construction time (candidate `ds['a'].values.dtype` = int64 vs buggy = int32). The patch's change is visible even in the stack-of-int32-Variable and non-dim-coordinate cases:\n- Dataset with int32 dim coords x and y: before stack buggy = int32/int32, candidate = int64/int64; after stack buggy = int32/int32, candidate = int64/int64; unstack roundtrip buggy = int32/int32, candidate = int64/int64.\n- PandasIndex(np.array(i4), 'x'): buggy coord_dtype = int64, candidate coord_dtype = int32, but index dtype stays int64 in both (pandas 1.5.3 promotes; `pd.Index(i4 arr, dtype=i4).dtype` = int64 in this env).\n- Variable('a', i4).dtype = int32 in both; as_compatible_data keeps int32 in both. The promotion therefore happens at index/coord materialisation, not in Variable.\n- DataArray with int32 coord 'a' (name==dim): candidate da['a'].dtype = int64 and to_dataset()['a'].dtype = int64; buggy both int32.\n- isel/sel/sortby/rename/roll on an i4 dim coord: buggy all int32; candidate all int64 (inherited from the promoted original).\n\nSECOND SCENARIO (int32 coordinate whose name differs from its dim): `xr.Dataset(coords={'a': ('x', np.array([1,2], dtype='i4'))})` on BOTH versions produces NO index for 'a' (it is a non-dimension coordinate), so both raise the same exception:\n  EXCEPTION: KeyError 'a'  (at Indexes.__getitem__: candidate xarray/core/indexes.py:1381, buggy xarray/core/indexes.py:1329)\n  list(ds.xindexes) == [] and list(ds.indexes) == [] on both; ds['a'].dtype = int32 on both; ds.xindexes['a'].index.name and ds.indexes['a'].name are therefore not observable for this construction on either version.\nObservable name-related difference was found in a variant where the coord IS a dim coord (name==dim, 'x'): in both versions xindexes['x'].index.name == 'x' and indexes['x'].name == 'x', but candidate coord_dtype/dtype is int64 whereas buggy is int32 for the coord while `ds.indexes['x'].dtype` is int64 in both. Also `PandasIndex.from_variables({'a': Variable('x', i4)})`: buggy create_variables dtype int32, candidate int64; index.name 'a' and dim 'x' preserved in both. Calling `ds.set_index(x='a')` with a non-dim int32 coord 'a' on both versions yields index key 'x' (not 'a') and only key 'x' in xindexes, so accessing xindexes['a'] raises KeyError on both; the printed coordinate dtype differs (candidate int64 vs buggy int32).\n\nEXCEPTIONS: no new exceptions were raised by the candidate in any scenario tested; the only exceptions were the KeyError 'a' lookups, identical on both versions and arising from the coordinate not being a dimension coordinate. PandasIndexingAdapter.__array__ (patched at xarray/core/indexing.py:1448-1450) has dead code: `dtype` is set to self.dtype at line 1441-1442 before the `if dtype is None` check, so that branch is never taken.\n\nTESTS: candidate repo `pytest xarray/tests/test_indexes.py` -> 71 passed; `test_indexes.py test_indexing.py test_variable.py` -> 650 passed, 61 skipped, 15 xfailed, 23 xpassed; `test_dataset.py` -> 389 passed, 1 skipped, 1 xfailed, 1 xpassed.",
+   "unclear": "The exact `ds.xindexes['a'].index.name` / `ds.indexes['a'].name` values for `xr.Dataset(coords={'a': ('x', np.array([1,2], dtype='i4'))})` could not be obtained on either version because 'a' is a non-dimension coordinate and both versions raise KeyError 'a'; the closest observable name checks were done with a dim coordinate named 'x' and with PandasIndex.from_variables({'a': Variable('x', i4)}), where names are 'x' and 'a' respectively on both versions. Also note the candidate's MVCE \"True\" is achieved by promoting the original coordinate to int64 rather than by keeping int32 through stack; the reviewer may want to weigh whether that matches the issue's stated expectation.",
+   "evidence": [
+    {
+     "id": "C4",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/scenario.py"
+     },
+     "content": "$ python /tmp/sdsl_work/scenario.py \nexit code: 0\n--- stdout ---\nxarray file: /testbed/xarray/__init__.py\nnumpy: 1.23.0\n\n=== scenario1 (issue MVCE) ===\norig dtype int64\nstacked a dtype int64\nequal? True\nindex dtype Indexes:\n    b        PandasMultiIndex\n    a        PandasMultiIndex\nunstack roundtrip dtype int64\n\n=== scenario2 (int32 coord, name != dim) ===\ncoord dtype int32\nEXCEPTION: KeyError 'a'\n\n--- stderr ---\nTraceback (most recent call last):\n  File \"/tmp/sdsl_work/scenario.py\", line 15, in section\n    fn()\n  File \"/tmp/sdsl_work/scenario.py\", line 32, in scenario2\n    print(\"xindexes['a'].index.name ->\", repr(ds.xindexes['a'].index.name))\n  File \"/testbed/xarray/core/indexes.py\", line 1381, in __getitem__\n    return self._indexes[key]\nKeyError: 'a'\n"
+    },
+    {
+     "id": "C5",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/scenario.py",
+      "args": [
+       "buggy"
+      ]
+     },
+     "content": "$ python /tmp/sdsl_work/scenario.py buggy\nexit code: 0\n--- stdout ---\nxarray file: /tmp/sdsl_work/buggy_repo/xarray/__init__.py\nnumpy: 1.23.0\n\n=== scenario1 (issue MVCE) ===\norig dtype int32\nstacked a dtype int64\nequal? False\nindex dtype Indexes:\n    b        PandasMultiIndex\n    a        PandasMultiIndex\nunstack roundtrip dtype int32\n\n=== scenario2 (int32 coord, name != dim) ===\ncoord dtype int32\nEXCEPTION: KeyError 'a'\n\n--- stderr ---\nTraceback (most recent call last):\n  File \"/tmp/sdsl_work/scenario.py\", line 15, in section\n    fn()\n  File \"/tmp/sdsl_work/scenario.py\", line 32, in scenario2\n    print(\"xindexes['a'].index.name ->\", repr(ds.xindexes['a'].index.name))\n  File \"/tmp/sdsl_work/buggy_repo/xarray/core/indexes.py\", line 1329, in __getitem__\n    return self._indexes[key]\nKeyError: 'a'\n"
+    },
+    {
+     "id": "C7",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/granular.py"
+     },
+     "content": "$ python /tmp/sdsl_work/granular.py \nexit code: 0\n--- stdout ---\nxarray: /testbed/xarray/__init__.py version 2022.12.1.dev10+g41fef6f13\npandas: 1.5.3\npd.Index(int32) dtype: int64\npd.Index(int32, dtype=int32) dtype: int64\n\n-- as_compatible_data --\nas_compatible_data(arr) -> <class 'numpy.ndarray'> int32\n\n-- Variable --\nVariable dtype: int32 values: int32 data: <class 'numpy.ndarray'>\n\n-- PandasIndex --\nPandasIndex coord_dtype: int32 index dtype: int64\ncreate_variables: {'a': <xarray.IndexVariable 'a' (a: 1)>\narray([0])}\nsafe_cast_to_index: int64\n\n-- Dataset --\nds['a'].dtype: int64 values dtype: int64\nds.xindexes: Indexes:\n    a        PandasIndex\nds.indexes['a'].dtype: int64\nds.indexes['a'].name: 'a'\nds.xindexes['a'].create_variables(): {'a': <xarray.IndexVariable 'a' (a: 1)>\narray([0])}\n\n-- DataArray --\nda dtype: int32\n\n--- stderr ---\n"
+    },
+    {
+     "id": "C8",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/granular.py",
+      "args": [
+       "buggy"
+      ]
+     },
+     "content": "$ python /tmp/sdsl_work/granular.py buggy\nexit code: 0\n--- stdout ---\nxarray: /tmp/sdsl_work/buggy_repo/xarray/__init__.py version 2022.12.1.dev10+g41fef6f13\npandas: 1.5.3\npd.Index(int32) dtype: int64\npd.Index(int32, dtype=int32) dtype: int64\n\n-- as_compatible_data --\nas_compatible_data(arr) -> <class 'numpy.ndarray'> int32\n\n-- Variable --\nVariable dtype: int32 values: int32 data: <class 'numpy.ndarray'>\n\n-- PandasIndex --\nPandasIndex coord_dtype: int64 index dtype: int64\ncreate_variables: {'a': <xarray.IndexVariable 'a' (a: 1)>\narray([0])}\nsafe_cast_to_index: int64\n\n-- Dataset --\nds['a'].dtype: int32 values dtype: int32\nds.xindexes: Indexes:\n    a        PandasIndex\nds.indexes['a'].dtype: int64\nds.indexes['a'].name: 'a'\nds.xindexes['a'].create_variables(): {'a': <xarray.IndexVariable 'a' (a: 1)>\narray([0], dtype=int32)}\n\n-- DataArray --\nda dtype: int32\n\n--- stderr ---\n"
+    },
+    {
+     "id": "C12",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/scenario2.py"
+     },
+     "content": "$ python /tmp/sdsl_work/scenario2.py \nexit code: 0\n--- stdout ---\nxarray: /testbed/xarray/__init__.py\n\n=== A: non-dim int32 coord a=('x', ...) ===\n<xarray.Dataset>\nDimensions:  (x: 2)\nCoordinates:\n    a        (x) int32 1 2\nDimensions without coordinates: x\nData variables:\n    *empty*\nds.xindexes: {}\nlist(ds.xindexes): []\nlist(ds.indexes): []\nds.xindexes['a'] EXCEPTION: KeyError 'a'\nds.indexes['a'] EXCEPTION: KeyError 'a'\nds['a'].dtype: int32 values dtype: int32\nx dim coord dtype: int64\n\n=== B: dim coord names x, built via coords={'x': int32 array} -> name==dim ===\nxindexes['x'].index.name: 'x' index dtype: int64\nds2.indexes['x'].name: 'x' dtype: int64 coord dtype: int64\n\n=== C: Dataset with both dim coord int32 + non-dim coord int32, then stack over them ===\nbefore: int64 int64\nstacked x dtype: int64 stacked y dtype: int64\nstacked index: PandasIndex(MultiIndex([(1, 3),\n            (1, 4),\n            (2, 3),\n            (2, 4)],\n           name='z'))\nroundtrip: int64 int64\n\n=== D: set_index with int32 coordinate a != dim name ===\n<xarray.Dataset>\nDimensions:  (x: 2)\nCoordinates:\n  * x        (x) int64 1 2\nData variables:\n    *empty*\nxindexes keys: ['x']\nEXCEPTION: KeyError 'a'\n\n--- stderr ---\nTraceback (most recent call last):\n  File \"/tmp/sdsl_work/scenario2.py\", line 50, in <module>\n    print(\"xindexes['a'].index.name:\", repr(dsi.xindexes['a'].index.name), \"dim:\", dsi.xindexes['a'].dim)\n  File \"/testbed/xarray/core/indexes.py\", line 1381, in __getitem__\n    return self._indexes[key]\nKeyError: 'a'\n"
+    },
+    {
+     "id": "C13",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/scenario2.py",
+      "args": [
+       "buggy"
+      ]
+     },
+     "content": "$ python /tmp/sdsl_work/scenario2.py buggy\nexit code: 0\n--- stdout ---\nxarray: /tmp/sdsl_work/buggy_repo/xarray/__init__.py\n\n=== A: non-dim int32 coord a=('x', ...) ===\n<xarray.Dataset>\nDimensions:  (x: 2)\nCoordinates:\n    a        (x) int32 1 2\nDimensions without coordinates: x\nData variables:\n    *empty*\nds.xindexes: {}\nlist(ds.xindexes): []\nlist(ds.indexes): []\nds.xindexes['a'] EXCEPTION: KeyError 'a'\nds.indexes['a'] EXCEPTION: KeyError 'a'\nds['a'].dtype: int32 values dtype: int32\nx dim coord dtype: int64\n\n=== B: dim coord names x, built via coords={'x': int32 array} -> name==dim ===\nxindexes['x'].index.name: 'x' index dtype: int64\nds2.indexes['x'].name: 'x' dtype: int64 coord dtype: int32\n\n=== C: Dataset with both dim coord int32 + non-dim coord int32, then stack over them ===\nbefore: int32 int32\nstacked x dtype: int32 stacked y dtype: int32\nstacked index: PandasIndex(MultiIndex([(1, 3),\n            (1, 4),\n            (2, 3),\n            (2, 4)],\n           name='z'))\nroundtrip: int32 int32\n\n=== D: set_index with int32 coordinate a != dim name ===\n<xarray.Dataset>\nDimensions:  (x: 2)\nCoordinates:\n  * x        (x) int32 1 2\nData variables:\n    *empty*\nxindexes keys: ['x']\nEXCEPTION: KeyError 'a'\n\n--- stderr ---\nTraceback (most recent call last):\n  File \"/tmp/sdsl_work/scenario2.py\", line 50, in <module>\n    print(\"xindexes['a'].index.name:\", repr(dsi.xindexes['a'].index.name), \"dim:\", dsi.xindexes['a'].dim)\n  File \"/tmp/sdsl_work/buggy_repo/xarray/core/indexes.py\", line 1329, in __getitem__\n    return self._indexes[key]\nKeyError: 'a'\n"
+    },
+    {
+     "id": "C15",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "module": "pytest",
+      "args": [
+       "xarray/tests/test_indexes.py",
+       "-q",
+       "-x",
+       "--no-header",
+       "-p",
+       "no:cacheprovider"
+      ]
+     },
+     "content": "$ python -m pytest xarray/tests/test_indexes.py -q -x --no-header -p no:cacheprovider\nexit code: 0\n--- stdout ---\n.......................................................................  [100%]\n71 passed in 0.73s\n\n--- stderr ---\n"
+    },
+    {
+     "id": "C16",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/more.py"
+     },
+     "content": "$ python /tmp/sdsl_work/more.py \nexit code: 1\n--- stdout ---\nxarray: /testbed/xarray/__init__.py\n\n=== E: PandasIndex directly with dim='x', int32 array ===\nindex dtype: int64 index.name: 'x' dim: x coord_dtype: int32\ncreate_variables: {'x': <xarray.IndexVariable 'x' (x: 2)>\narray([1, 2])}\nto_pandas_index name: 'x'\n\n=== F: PandasIndex from_variables with var name 'a', dim 'x' ===\nindex dtype: int64 name: 'a' dim: x coord_dtype: int64\ncreate_variables: {'a': <xarray.IndexVariable 'x' (x: 2)>\narray([1, 2])}\ncreate_variables dtype: {'a': dtype('int64')}\n\n=== G: exact MVCE from issue, side by side ===\nds['a'].values.dtype (BEFORE stack): int64\nds.xindexes['a'].index dtype: int64 coord_dtype: int64\nst['a'].values.dtype: int64\nMVCE result: True\n\n=== H: coord created from a Variable keeps i4? ===\nds2['a'].dtype: int64\n\n--- stderr ---\nTraceback (most recent call last):\n  File \"/tmp/sdsl_work/more.py\", line 34, in <module>\n    ds3 = xr.DataArray(np.zeros(1), dims='a', coords={'a': np.array([0], dtype='i4')}).to_dataset()\n  File \"/testbed/xarray/core/dataarray.py\", line 630, in to_dataset\n    result = self._to_dataset_whole(name)\n  File \"/testbed/xarray/core/dataarray.py\", line 574, in _to_dataset_whole\n    raise ValueError(\nValueError: unable to convert unnamed DataArray to a Dataset without providing an explicit name\n"
+    },
+    {
+     "id": "C17",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/more.py",
+      "args": [
+       "buggy"
+      ]
+     },
+     "content": "$ python /tmp/sdsl_work/more.py buggy\nexit code: 1\n--- stdout ---\nxarray: /tmp/sdsl_work/buggy_repo/xarray/__init__.py\n\n=== E: PandasIndex directly with dim='x', int32 array ===\nindex dtype: int64 index.name: 'x' dim: x coord_dtype: int64\ncreate_variables: {'x': <xarray.IndexVariable 'x' (x: 2)>\narray([1, 2])}\nto_pandas_index name: 'x'\n\n=== F: PandasIndex from_variables with var name 'a', dim 'x' ===\nindex dtype: int64 name: 'a' dim: x coord_dtype: int32\ncreate_variables: {'a': <xarray.IndexVariable 'x' (x: 2)>\narray([1, 2], dtype=int32)}\ncreate_variables dtype: {'a': dtype('int32')}\n\n=== G: exact MVCE from issue, side by side ===\nds['a'].values.dtype (BEFORE stack): int32\nds.xindexes['a'].index dtype: int64 coord_dtype: int32\nst['a'].values.dtype: int64\nMVCE result: False\n\n=== H: coord created from a Variable keeps i4? ===\nds2['a'].dtype: int32\n\n--- stderr ---\nTraceback (most recent call last):\n  File \"/tmp/sdsl_work/more.py\", line 34, in <module>\n    ds3 = xr.DataArray(np.zeros(1), dims='a', coords={'a': np.array([0], dtype='i4')}).to_dataset()\n  File \"/tmp/sdsl_work/buggy_repo/xarray/core/dataarray.py\", line 630, in to_dataset\n    result = self._to_dataset_whole(name)\n  File \"/tmp/sdsl_work/buggy_repo/xarray/core/dataarray.py\", line 574, in _to_dataset_whole\n    raise ValueError(\nValueError: unable to convert unnamed DataArray to a Dataset without providing an explicit name\n"
+    },
+    {
+     "id": "C19",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/more2.py"
+     },
+     "content": "$ python /tmp/sdsl_work/more2.py \nexit code: 0\n--- stdout ---\nxarray: /testbed/xarray/__init__.py\n\n=== H: DataArray -> Dataset ===\nda coords a dtype: int64\nto_dataset a dtype: int64\n\n=== I: various dtypes ===\n  in i8: coord int64, index int64\n  in u2: coord uint64, index uint64\n  in f4: coord float32, index float64\n  in O: coord object, index object\n  in U1: coord <U1, index object\n\n=== J: datetime / timedelta ===\n  datetime coord: datetime64[ns] datetime64[ns]\n  timedelta coord: timedelta64[ns] timedelta64[ns]\n\n=== K: unsigned ===\n  coord: uint64 index: uint64 stack: uint64\n\n=== L: sel / isel / reindex behavior on int32 dim coord ===\n original coord dtype: int64\n  isel dtype: int64\n  sel dtype: int64\n  sortby/transpose dtype: int64\n  rename dtype: int64\n\n=== M: roll / shift ===\n  roll: int64\n\n--- stderr ---\n"
+    },
+    {
+     "id": "C20",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/more2.py",
+      "args": [
+       "buggy"
+      ]
+     },
+     "content": "$ python /tmp/sdsl_work/more2.py buggy\nexit code: 0\n--- stdout ---\nxarray: /tmp/sdsl_work/buggy_repo/xarray/__init__.py\n\n=== H: DataArray -> Dataset ===\nda coords a dtype: int32\nto_dataset a dtype: int32\n\n=== I: various dtypes ===\n  in i8: coord int64, index int64\n  in u2: coord uint16, index uint64\n  in f4: coord float32, index float64\n  in O: coord object, index object\n  in U1: coord <U1, index object\n\n=== J: datetime / timedelta ===\n  datetime coord: datetime64[ns] datetime64[ns]\n  timedelta coord: timedelta64[ns] timedelta64[ns]\n\n=== K: unsigned ===\n  coord: uint32 index: uint64 stack: uint32\n\n=== L: sel / isel / reindex behavior on int32 dim coord ===\n original coord dtype: int32\n  isel dtype: int32\n  sel dtype: int32\n  sortby/transpose dtype: int32\n  rename dtype: int32\n\n=== M: roll / shift ===\n  roll: int32\n\n--- stderr ---\n"
+    },
+    {
+     "id": "C21",
+     "kind": "tool_result",
+     "tool": "get_source",
+     "tool_args": {
+      "end": 460,
+      "file": "xarray/core/indexes.py",
+      "start": 422
+     },
+     "content": "xarray/core/indexes.py:422|     def create_variables(\nxarray/core/indexes.py:423|         self, variables: Mapping[Any, Variable] | None = None\nxarray/core/indexes.py:424|     ) -> IndexVars:\nxarray/core/indexes.py:425|         from xarray.core.variable import IndexVariable\nxarray/core/indexes.py:426| \nxarray/core/indexes.py:427|         name = self.index.name\nxarray/core/indexes.py:428|         attrs: Mapping[Hashable, Any] | None\nxarray/core/indexes.py:429|         encoding: Mapping[Hashable, Any] | None\nxarray/core/indexes.py:430| \nxarray/core/indexes.py:431|         if variables is not None and name in variables:\nxarray/core/indexes.py:432|             var = variables[name]\nxarray/core/indexes.py:433|             attrs = var.attrs\nxarray/core/indexes.py:434|             encoding = var.encoding\nxarray/core/indexes.py:435|             # Use the original variable's dtype for integer types\nxarray/core/indexes.py:436|             if var.dtype.kind in 'iu':\nxarray/core/indexes.py:437|                 dtype = var.dtype\nxarray/core/indexes.py:438|             else:\nxarray/core/indexes.py:439|                 dtype = self.coord_dtype\nxarray/core/indexes.py:440|         else:\nxarray/core/indexes.py:441|             attrs = None\nxarray/core/indexes.py:442|             encoding = None\nxarray/core/indexes.py:443|             dtype = self.coord_dtype\nxarray/core/indexes.py:444| \nxarray/core/indexes.py:445|         # Preserve original dtype for integer types\nxarray/core/indexes.py:446|         if hasattr(self.index, 'dtype') and self.index.dtype.kind in 'iu':\nxarray/core/indexes.py:447|             dtype = self.index.dtype\nxarray/core/indexes.py:448| \nxarray/core/indexes.py:449|         data = PandasIndexingAdapter(self.index, dtype=dtype)\nxarray/core/indexes.py:450|         var = IndexVariable(self.dim, data, attrs=attrs, encoding=encoding)\nxarray/core/indexes.py:451|         return {name: var}\nxarray/core/indexes.py:452| \nxarray/core/indexes.py:453|     def to_pandas_index(self) -> pd.Index:\nxarray/core/indexes.py:454|         return self.index\nxarray/core/indexes.py:455| \nxarray/core/indexes.py:456|     def isel(\nxarray/core/indexes.py:457|         self, indexers: Mapping[Any, int | slice | np.ndarray | Variable]\nxarray/core/indexes.py:458|     ) -> PandasIndex | None:\nxarray/core/indexes.py:459|         from xarray.core.variable import Variable\nxarray/core/indexes.py:460|"
+    },
+    {
+     "id": "C22",
+     "kind": "tool_result",
+     "tool": "get_source",
+     "tool_args": {
+      "end": 1470,
+      "file": "xarray/core/indexing.py",
+      "start": 1410
+     },
+     "content": "xarray/core/indexing.py:1410|                 \"method or accessing its .values attribute.\"\nxarray/core/indexing.py:1411|             )\nxarray/core/indexing.py:1412| \nxarray/core/indexing.py:1413|     def transpose(self, order):\nxarray/core/indexing.py:1414|         return self.array.transpose(order)\nxarray/core/indexing.py:1415| \nxarray/core/indexing.py:1416| \nxarray/core/indexing.py:1417| class PandasIndexingAdapter(ExplicitlyIndexedNDArrayMixin):\nxarray/core/indexing.py:1418|     \"\"\"Wrap a pandas.Index to preserve dtypes and handle explicit indexing.\"\"\"\nxarray/core/indexing.py:1419| \nxarray/core/indexing.py:1420|     __slots__ = (\"array\", \"_dtype\")\nxarray/core/indexing.py:1421| \nxarray/core/indexing.py:1422|     def __init__(self, array: pd.Index, dtype: DTypeLike = None):\nxarray/core/indexing.py:1423|         from xarray.core.indexes import safe_cast_to_index\nxarray/core/indexing.py:1424| \nxarray/core/indexing.py:1425|         self.array = safe_cast_to_index(array)\nxarray/core/indexing.py:1426| \nxarray/core/indexing.py:1427|         if dtype is None:\nxarray/core/indexing.py:1428|             # For integer types, preserve the original dtype\nxarray/core/indexing.py:1429|             if hasattr(array, 'dtype') and array.dtype.kind in 'iu':\nxarray/core/indexing.py:1430|                 self._dtype = array.dtype\nxarray/core/indexing.py:1431|             else:\nxarray/core/indexing.py:1432|                 self._dtype = get_valid_numpy_dtype(array)\nxarray/core/indexing.py:1433|         else:\nxarray/core/indexing.py:1434|             self._dtype = np.dtype(dtype)\nxarray/core/indexing.py:1435| \nxarray/core/indexing.py:1436|     @property\nxarray/core/indexing.py:1437|     def dtype(self) -> np.dtype:\nxarray/core/indexing.py:1438|         return self._dtype\nxarray/core/indexing.py:1439| \nxarray/core/indexing.py:1440|     def __array__(self, dtype: DTypeLike = None) -> np.ndarray:\nxarray/core/indexing.py:1441|         if dtype is None:\nxarray/core/indexing.py:1442|             dtype = self.dtype\nxarray/core/indexing.py:1443|         array = self.array\nxarray/core/indexing.py:1444|         if isinstance(array, pd.PeriodIndex):\nxarray/core/indexing.py:1445|             with suppress(AttributeError):\nxarray/core/indexing.py:1446|                 # this might not be public API\nxarray/core/indexing.py:1447|                 array = array.astype(\"object\")\nxarray/core/indexing.py:1448|         # Preserve original dtype for integer types if no explicit dtype is requested\nxarray/core/indexing.py:1449|         if dtype is None and hasattr(array, 'dtype') and array.dtype.kind in 'iu':\nxarray/core/indexing.py:1450|             return np.asarray(array.values, dtype=array.dtype)\nxarray/core/indexing.py:1451|         return np.asarray(array.values, dtype=dtype)\nxarray/core/indexing.py:1452| \nxarray/core/indexing.py:1453|     @property\nxarray/core/indexing.py:1454|     def shape(self) -> tuple[int, ...]:\nxarray/core/indexing.py:1455|         return (len(self.array),)\nxarray/core/indexing.py:1456| \nxarray/core/indexing.py:1457|     def _convert_scalar(self, item):\nxarray/core/indexing.py:1458|         if item is pd.NaT:\nxarray/core/indexing.py:1459|             # work around the impossibility of casting NaT with asarray\nxarray/core/indexing.py:1460|             # note: it probably would be better in general to return\nxarray/core/indexing.py:1461|             # pd.Timestamp rather np.than datetime64 but this is easier\nxarray/core/indexing.py:1462|             # (for now)\nxarray/core/indexing.py:1463|             item = np.datetime64(\"NaT\", \"ns\")\nxarray/core/indexing.py:1464|         elif isinstance(item, timedelta):\nxarray/core/indexing.py:1465|             item = np.timedelta64(getattr(item, \"value\", item), \"ns\")\nxarray/core/indexing.py:1466|         elif isinstance(item, pd.Timestamp):\nxarray/core/indexing.py:1467|             # Work around for GH: pydata/xarray#1932 and numpy/numpy#10668\nxarray/core/indexing.py:1468|             # numpy fails to convert pd.Timestamp to np.datetime64[ns]\nxarray/core/indexing.py:1469|             item = np.asarray(item.to_datetime64())\nxarray/core/indexing.py:1470|         elif self.dtype != object:"
+    },
+    {
+     "id": "C23",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "xarray/tests/test_indexes.py",
+       "xarray/tests/test_indexing.py",
+       "xarray/tests/test_variable.py",
+       "-q",
+       "--no-header",
+       "-p",
+       "no:cacheprovider"
+      ],
+      "module": "pytest"
+     },
+     "content": "$ python -m pytest xarray/tests/test_indexes.py xarray/tests/test_indexing.py xarray/tests/test_variable.py -q --no-header -p no:cacheprovider\nexit code: 0\n--- stdout ---\n........................................................................ [  9%]\n........................................................................ [ 19%]\n....................................................................x... [ 28%]\n.....................................XX.X.....XX.X.....XX.X.....XX.X.... [ 38%]\n.XX.X................................................................... [ 48%]\n........................................................................ [ 57%]\n.................x...................................xX.X.....xX.X.....x [ 67%]\nx.X.....xx.X.....xx.X.........................xxxx...............X...... [ 76%]\n.................x....................................................ss [ 86%]\nsssssssssssssssssssssssssssssssssssssssssssssssssssss.....s............. [ 96%]\n......sss...........s.......s                                            [100%]\n=============================== warnings summary ===============================\nxarray/tests/test_variable.py::TestNumpyCoercion::test_from_sparse[Variable]\n  /opt/miniconda3/envs/testbed/lib/python3.10/site-packages/sparse/_coo/core.py:216: DeprecationWarning: coords should be an ndarray. This will raise a ValueError in the future.\n    warnings.warn(\n\nxarray/tests/test_variable.py::TestNumpyCoercion::test_from_sparse[Variable]\n  /opt/miniconda3/envs/testbed/lib/python3.10/site-packages/sparse/_coo/core.py:245: DeprecationWarning: shape should be provided. This will raise a ValueError in the future.\n    warnings.warn(\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n650 passed, 61 skipped, 15 xfailed, 23 xpassed, 2 warnings in 8.42s\n\n--- stderr ---\n"
+    },
+    {
+     "id": "C24",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "xarray/tests/test_dataset.py",
+       "-q",
+       "--no-header",
+       "-p",
+       "no:cacheprovider"
+      ],
+      "module": "pytest"
+     },
+     "content": "$ python -m pytest xarray/tests/test_dataset.py -q --no-header -p no:cacheprovider\nexit code: 0\n--- stdout ---\n........................................................................ [ 18%]\n...................................xX................................... [ 36%]\n........................................................................ [ 55%]\n........................................................................ [ 73%]\n........................................................................ [ 91%]\n............................s...                                         [100%]\n=============================== warnings summary ===============================\nxarray/tests/test_dataset.py::TestDataset::test_assign_coords_existing_multiindex\n  /testbed/xarray/core/common.py:615: FutureWarning: Updating MultiIndexed coordinate 'x' would corrupt indices for other variables: ['level_1', 'level_2']. This will raise an error in the future. Use `.drop_vars({'level_1', 'x', 'level_2'})` before assigning new coordinate values.\n    data.coords.update(results)\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n389 passed, 1 skipped, 1 xfailed, 1 xpassed, 1 warning in 4.15s\n\n--- stderr ---\n"
+    }
+   ],
+   "new_evidence_ids": [],
+   "errors": [],
+   "seconds": 132.3
+  },
+  {
+   "request": "In the candidate version, check whether `safe_cast_to_index` and `PandasIndex.__init__` preserve the pandas Index `name` attribute for integer-dtype indexes. Specifically evaluate in the candidate repo:\n```python\nimport pandas as pd, numpy as np\nfrom xarray.core.indexes import safe_cast_to_index, PandasIndex\nidx = pd.Index(np.array([1,2], dtype='i4'), name='a')\nprint('input name', idx.name)\nout = safe_cast_to_index(idx)\nprint('safe_cast name', out.name, 'dtype', out.dtype)\npi = PandasIndex(idx, 'x')\nprint('PandasIndex index name', pi.index.name, 'dim', pi.dim, 'coord_dtype', pi.coord_dtype)\nprint('create_variables keys', list(pi.create_variables().keys()))\n```\nAnd compare with the buggy version. Report exact outputs.",
+   "ended_by": "report",
+   "rounds": 7,
+   "report": {
+    "evidence_ids": [
+     "E3",
+     "E4",
+     "E1",
+     "E2",
+     "E5",
+     "E6",
+     "E7",
+     "E8",
+     "E9",
+     "E10",
+     "E11",
+     "E12"
+    ],
+    "summary": "Requested snippet run in both versions (real xarray code, pandas 1.5.3, numpy 1.23.0).\n\nCANDIDATE (/testbed), exact output:\n  input name a\n  safe_cast name None dtype int64\n  PandasIndex index name a dim x coord_dtype int64\n  create_variables keys ['a']\n\nBUGGY (/tmp/sdsl_work/buggy_repo), exact output:\n  input name a\n  safe_cast name a dtype int64\n  PandasIndex index name a dim x coord_dtype int64\n  create_variables keys ['a']\n\nSo on the candidate, `safe_cast_to_index` LOSES the pandas Index `name` for integer-dtype indexes ('a' -> None); the buggy version returns the index unchanged with name 'a'. `PandasIndex.__init__` still reports name 'a' in this snippet on both versions, because the candidate's integer branch builds `pd.Index(array, dtype=array.dtype)` from the pd.Index object itself (xarray/core/indexes.py:313), which pandas preserves the name of; whereas `safe_cast_to_index`'s integer branches rebuild from `.values` (indexes.py:173, 181, 186, 191) which drops the name. Confirmed cause with plain pandas (identical on both versions): `pd.Index(idx.values, dtype=idx.dtype).name` -> None, `pd.Index(idx, dtype=idx.dtype).name` -> 'a', `pd.Index(idx).name` -> 'a', `idx.copy().name` -> 'a'.\n\nName loss also occurs in other places the requested snippet did not exercise:\n- safe_cast_to_index on a named int64 index: candidate None, buggy 'a'.\n- PandasIndexingAdapter: candidate `.array.name` = None for named i4 and i8 indexes, 'a' kept for float; buggy 'a' for all three. Same for `_maybe_wrap_data` (xarray/core/variable.py:182-183 rebuilds from `.values`).\n- The candidate's non-integer path is unaffected: safe_cast and PandasIndexingAdapter keep name 'a' for float indexes on both versions.\n- Where the name is explicitly re-set afterwards it is preserved on both: xr.align(int32 coords) gives index name \"'a'\" on both (dtype differs: candidate int64 vs buggy int32); Dataset dim coord 'x' gives xindexes['x'].index.name == indexes['x'].name == 'x' on both.\n\nAlso observable in the candidate: coord dtypes are promoted to int64 at index materialisation (e.g. `xr.Dataset(coords={'z': ('x', named i4 index)})` -> ds['z'].dtype int64 vs int32 in buggy; ds2['x'].dtype int64 vs int32)."
+   },
+   "summary": "Requested snippet run in both versions (real xarray code, pandas 1.5.3, numpy 1.23.0).\n\nCANDIDATE (/testbed), exact output:\n  input name a\n  safe_cast name None dtype int64\n  PandasIndex index name a dim x coord_dtype int64\n  create_variables keys ['a']\n\nBUGGY (/tmp/sdsl_work/buggy_repo), exact output:\n  input name a\n  safe_cast name a dtype int64\n  PandasIndex index name a dim x coord_dtype int64\n  create_variables keys ['a']\n\nSo on the candidate, `safe_cast_to_index` LOSES the pandas Index `name` for integer-dtype indexes ('a' -> None); the buggy version returns the index unchanged with name 'a'. `PandasIndex.__init__` still reports name 'a' in this snippet on both versions, because the candidate's integer branch builds `pd.Index(array, dtype=array.dtype)` from the pd.Index object itself (xarray/core/indexes.py:313), which pandas preserves the name of; whereas `safe_cast_to_index`'s integer branches rebuild from `.values` (indexes.py:173, 181, 186, 191) which drops the name. Confirmed cause with plain pandas (identical on both versions): `pd.Index(idx.values, dtype=idx.dtype).name` -> None, `pd.Index(idx, dtype=idx.dtype).name` -> 'a', `pd.Index(idx).name` -> 'a', `idx.copy().name` -> 'a'.\n\nName loss also occurs in other places the requested snippet did not exercise:\n- safe_cast_to_index on a named int64 index: candidate None, buggy 'a'.\n- PandasIndexingAdapter: candidate `.array.name` = None for named i4 and i8 indexes, 'a' kept for float; buggy 'a' for all three. Same for `_maybe_wrap_data` (xarray/core/variable.py:182-183 rebuilds from `.values`).\n- The candidate's non-integer path is unaffected: safe_cast and PandasIndexingAdapter keep name 'a' for float indexes on both versions.\n- Where the name is explicitly re-set afterwards it is preserved on both: xr.align(int32 coords) gives index name \"'a'\" on both (dtype differs: candidate int64 vs buggy int32); Dataset dim coord 'x' gives xindexes['x'].index.name == indexes['x'].name == 'x' on both.\n\nAlso observable in the candidate: coord dtypes are promoted to int64 at index materialisation (e.g. `xr.Dataset(coords={'z': ('x', named i4 index)})` -> ds['z'].dtype int64 vs int32 in buggy; ds2['x'].dtype int64 vs int32).",
+   "unclear": null,
+   "evidence": [
+    {
+     "id": "E1",
+     "kind": "code",
+     "role": "diagnostic",
+     "file": "xarray/core/indexes.py",
+     "start_line": 170,
+     "end_line": 200,
+     "content": "    if isinstance(array, pd.Index):\n        # For integer types, ensure the dtype is preserved\n        if hasattr(array, 'dtype') and array.dtype.kind in 'iu':\n            index = pd.Index(array.values, dtype=array.dtype)\n        else:\n            index = array\n    elif isinstance(array, (DataArray, Variable)):\n        # returns the original multi-index for pandas.MultiIndex level coordinates\n        index = array._to_index()\n        # For integer types, ensure the dtype is preserved\n        if hasattr(array, 'dtype') and array.dtype.kind in 'iu':\n            index = pd.Index(index.values, dtype=array.dtype)\n    elif isinstance(array, Index):\n        index = array.to_pandas_index()\n        # For integer types, ensure the dtype is preserved\n        if hasattr(array, 'dtype') and array.dtype.kind in 'iu':\n            index = pd.Index(index.values, dtype=array.dtype)\n    elif isinstance(array, PandasIndexingAdapter):\n        index = array.array\n        # For integer types, ensure the dtype is preserved\n        if hasattr(array, 'dtype') and array.dtype.kind in 'iu':\n            index = pd.Index(index.values, dtype=array.dtype)\n    else:\n        kwargs = {}\n        if hasattr(array, \"dtype\"):\n            if array.dtype.kind == \"O\":\n                kwargs[\"dtype\"] = object\n            elif array.dtype.kind in \"iu\":\n                # Preserve integer dtypes\n                kwargs[\"dtype\"] = array.dtype\n        index = pd.Index(np.asarray(array), **kwargs)",
+     "note": "Candidate safe_cast_to_index: for integer-dtype pandas Indexes it rebuilds the index via pd.Index(array.values, dtype=array.dtype) (line 173), which drops the `name` attribute (pandas only keeps name when the pd.Index itself is passed). Same .values-based rebuild in the DataArray/Variable, Index and PandasIndexingAdapter branches (181, 186, 191) and the new integer kwargs[\"dtype\"] path in the else branch (197-199).",
+     "round": 7
+    },
+    {
+     "id": "E2",
+     "kind": "code",
+     "role": "diagnostic",
+     "file": "xarray/core/variable.py",
+     "start_line": 180,
+     "end_line": 185,
+     "content": "    if isinstance(data, pd.Index):\n        # Preserve original dtype for integer types\n        if hasattr(data, 'dtype') and data.dtype.kind in 'iu':\n            data = pd.Index(data.values, dtype=data.dtype)\n        return PandasIndexingAdapter(data)\n    return data",
+     "note": "Candidate _maybe_wrap_data also rebuilds integer pd.Indexes from .values, dropping name before wrapping in PandasIndexingAdapter.",
+     "round": 7
+    },
+    {
+     "id": "E3",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C28",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/namecheck.py"
+     },
+     "content": "xarray: /testbed/xarray/__init__.py\npandas: 1.5.3\n\n=== requested scenario (i4 index named 'a', dim 'x') ===\ninput name a\nsafe_cast name None dtype int64\nPandasIndex index name a dim x coord_dtype int64\ncreate_variables keys ['a']",
+     "note": "CANDIDATE output of the exact requested scenario: safe_cast_to_index drops the name ('a' -> None) for an integer-dtype pd.Index; PandasIndex.__init__ still sets name 'a' only because it re-fills index.name with dim 'x'... actually it shows 'a' because the input pd.Index is passed to pd.Index(..., dtype=...) which keeps name.",
+     "round": 7,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E4",
+     "kind": "tool_result",
+     "role": "specification",
+     "result_id": "C29",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "buggy"
+      ],
+      "script": "/tmp/sdsl_work/namecheck.py"
+     },
+     "content": "xarray: /tmp/sdsl_work/buggy_repo/xarray/__init__.py\npandas: 1.5.3\n\n=== requested scenario (i4 index named 'a', dim 'x') ===\ninput name a\nsafe_cast name a dtype int64\nPandasIndex index name a dim x coord_dtype int64\ncreate_variables keys ['a']",
+     "note": "BUGGY output of the same scenario: safe_cast_to_index preserves the name 'a' (returns the index unchanged).",
+     "round": 7,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E5",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C28",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/namecheck.py"
+     },
+     "content": "  pd.Index(idx.values, dtype=idx.dtype).name: None\n  pd.Index(idx, dtype=idx.dtype).name: 'a'\n  pd.Index(idx).name: 'a'\n  idx.copy().name: 'a'",
+     "note": "Same behaviour on both versions (C28 candidate, C29 buggy): rebuilding a pandas Index from .values loses the name; passing the Index itself keeps it. The candidate patch uses the .values form in the integer branches.",
+     "round": 7,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E6",
+     "kind": "tool_result",
+     "role": "specification",
+     "result_id": "C28",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/namecheck.py"
+     },
+     "content": "  safe_cast(i8 named) name: None dtype int64\nPandasIndex(i8 named) name: 'a' coord_dtype int64",
+     "note": "Candidate: safe_cast_to_index of a named int64 index also loses the name (None), unlike the buggy version where it returns 'a'; PandasIndex still shows 'a' because it passes the pd.Index object to pd.Index(..., dtype=...).",
+     "round": 7,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E7",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C28",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/namecheck.py"
+     },
+     "content": "  safe_cast(i8 named) name: None dtype int64",
+     "note": "Candidate: safe_cast_to_index(i8 index named 'a') returns name None (buggy version returned 'a', see C29).",
+     "round": 7,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E8",
+     "kind": "tool_result",
+     "role": "specification",
+     "result_id": "C29",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "buggy"
+      ],
+      "script": "/tmp/sdsl_work/namecheck.py"
+     },
+     "content": "  safe_cast(i8 named) name: 'a' dtype int64",
+     "note": "Buggy: safe_cast_to_index(i8 index named 'a') keeps name 'a'.",
+     "round": 7,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E9",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C35",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/namecheck2.py"
+     },
+     "content": "PandasIndexingAdapter(named i4).array.name: None\nPandasIndexingAdapter(named i4).dtype: int64\nPandasIndexingAdapter(named i4).__array__(): [1 2]\nPandasIndexingAdapter(named i8).array.name: None\nPandasIndexingAdapter(named f8).array.name: 'a'\n_maybe_wrap_data(named i4).array.name: None",
+     "note": "Candidate: PandasIndexingAdapter and _maybe_wrap_data lose the pd.Index name for integer dtypes (i4 and i8) but keep it for float; buggy version keeps 'a' in all cases (C36).",
+     "round": 7,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E10",
+     "kind": "tool_result",
+     "role": "specification",
+     "result_id": "C36",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "buggy"
+      ],
+      "script": "/tmp/sdsl_work/namecheck2.py"
+     },
+     "content": "PandasIndexingAdapter(named i4).array.name: 'a'\nPandasIndexingAdapter(named i4).dtype: int64\nPandasIndexingAdapter(named i4).__array__(): [1 2]\nPandasIndexingAdapter(named i8).array.name: 'a'\nPandasIndexingAdapter(named f8).array.name: 'a'\n_maybe_wrap_data(named i4).array.name: 'a'",
+     "note": "Buggy: PandasIndexingAdapter / _maybe_wrap_data preserve the pd.Index name 'a' for all dtypes, including integers.",
+     "round": 7,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E11",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C35",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/namecheck2.py"
+     },
+     "content": "alignment: xr.align on int32 coords\n  aligned a dtype: [dtype('int64'), dtype('int64')] index name: [\"'a'\", \"'a'\"]",
+     "note": "Candidate: after xr.align, int32 coords are int64 (buggy gives int32, C36); the name is preserved in both because alignment.py explicitly sets pd_idx.name = k.",
+     "round": 7,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E12",
+     "kind": "tool_result",
+     "role": "specification",
+     "result_id": "C36",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "buggy"
+      ],
+      "script": "/tmp/sdsl_work/namecheck2.py"
+     },
+     "content": "alignment: xr.align on int32 coords\n  aligned a dtype: [dtype('int32'), dtype('int32')] index name: [\"'a'\", \"'a'\"]",
+     "note": "Buggy: aligned int32 coords stay int32, names preserved.",
+     "round": 7,
+     "exercises": "real_code"
+    }
+   ],
+   "new_evidence_ids": [
+    "E1",
+    "E2",
+    "E3",
+    "E4",
+    "E5",
+    "E6",
+    "E7",
+    "E8",
+    "E9",
+    "E10",
+    "E11",
+    "E12"
+   ],
+   "errors": [],
+   "seconds": 521.1
+  },
+  {
+   "request": "On BOTH buggy and candidate versions, run and report exact outputs for:\n\n```python\nimport xarray as xr, numpy as np, pandas as pd\n# 1) named integer pd.Index as a coordinate\nds = xr.Dataset(coords={'a': pd.Index(np.array([1,2], dtype='i4'), name='a')})\nprint('1 ds[a].dtype', ds['a'].dtype)\nprint('1 xindexes[a].index.name', repr(ds.xindexes['a'].index.name))\nprint('1 indexes[a].name', repr(ds.indexes['a'].name))\nprint('1 xindexes[a].index.dtype', ds.xindexes['a'].index.dtype)\nprint('1 xindexes[a].coord_dtype', ds.xindexes['a'].coord_dtype)\n\n# 2) named integer index with name != dim\nds2 = xr.Dataset(coords={'a': ('x', pd.Index(np.array([1,2], dtype='i4'), name='a'))})\nprint('2 ds2[a].dtype', ds2['a'].dtype)\nprint('2 xindexes keys', list(ds2.xindexes))\nprint('2 xindexes[x].index.name', repr(ds2.xindexes['x'].index.name))\n\n# 3) DataArray with named int index\nda = xr.DataArray(np.zeros(2), dims='a', coords={'a': pd.Index(np.array([1,2], dtype='i4'), name='a')})\nprint('3 da[a].dtype', da['a'].dtype, 'index name', repr(da.indexes['a'].name))\n\n# 4) int32 dim coord dtype through common ops\nds3 = xr.Dataset(coords={'x': np.array([1,2], dtype='i4')})\nprint('4 x dtype', ds3['x'].dtype, 'index dtype', ds3.indexes['x'].dtype, 'coord_dtype', ds3.xindexes['x'].coord_dtype)\nprint('4 stack z dtype', ds3.stack(z=('x',))['x'].dtype)\nprint('4 unstack dtype', ds3.stack(z=('x',)).unstack('z')['x'].dtype)\nprint('4 isel dtype', ds3.isel(x=[0])['x'].dtype)\nprint('4 to_netcdf-ish encoding dtype', ds3['x'].encoding)\n```\nReport exact outputs for both versions side by side.",
+   "ended_by": "report",
+   "rounds": 4,
+   "report": {
+    "summary": "Ran the four scenarios on both versions (real xarray code; pandas 1.5.3, numpy 1.23.0, xarray 2022.12.1.dev10+g41fef6f13; candidate = /testbed, buggy = /tmp/sdsl_work/buggy_repo).\n\n1) NAMED INTEGER pd.Index AS A COORDINATE \u2014 IDENTICAL on both versions:\n   candidate: 1 ds[a].dtype int64 / 1 xindexes[a].index.name 'a' / 1 indexes[a].name 'a' / 1 xindexes[a].index.dtype int64 / 1 xindexes[a].coord_dtype int64\n   buggy:     same five lines, exactly.\n   (Extra, differs: candidate `ds.variables['a']._data.array.name` is None and `_dtype` int64; buggy keeps 'a'. create_variables() output identical: array([1, 2]) hovered under IndexVariable 'a'.)\n\n2) NAMED INTEGER INDEX WITH NAME != DIM \u2014 IDENTICAL on both versions:\n   2 ds2[a].dtype int64 / 2 xindexes keys [] / 2 xindexes[x].index.name EXCEPTION: KeyError 'x'\n   Both versions print the same KeyError because 'a' is a non-dimension coordinate (no index is created) and there is no coordinate named 'x'; ds2['x'].dtype is int64 on both.\n\n3) DataArray WITH NAMED INT INDEX \u2014 IDENTICAL on both versions:\n   3 da[a].dtype int64 / 3 index name 'a' / 3 index dtype int64  (same on buggy)\n\n4) int32 DIM COORD THROUGH COMMON OPS \u2014 DIFFERS:\n   candidate: 4 x dtype int64 | index dtype int64 | coord_dtype int64 | stack z dtype int64 | unstack dtype int64 | isel dtype int64 | encoding {} | variables['x'] IndexVariable dtype int64 | .to_index() int64 | copy int64 | sel int64 | rename int64 | _data dtype int64\n   buggy:     4 x dtype int32 | index dtype int64 | coord_dtype int32 | stack z dtype int32 | unstack dtype int32 | isel dtype int32 | encoding {} | variables['x'] IndexVariable dtype int32 | .to_index() int64 | copy int32 | sel int32 | rename int32 | _data dtype int32\n   So in the candidate the int32 dim coordinate is promoted to int64 as soon as the Dataset is constructed (ds3['x'].dtype == int64); in the buggy version the coordinate stays int32 and only the pandas index is int64.\n   Finer view (both): buggy `.dtype` int32 but `.values.dtype` int64 after stack (the original mismatch); candidate `.dtype` and `.values.dtype` both int64 everywhere; both keep `PandasIndexingAdapter.array.dtype` int64 and `xindexes['x'].index.name` 'x'.\n\nNo new exceptions in the candidate except the same KeyError 'x' as the buggy version in scenario 2.",
+    "evidence_ids": [
+     "E13",
+     "E14",
+     "E15",
+     "E16",
+     "E17",
+     "E18",
+     "E19",
+     "E20",
+     "E21",
+     "E22",
+     "E23",
+     "E24"
+    ],
+    "unclear": "Scenario 2's `ds2.xindexes['x'].index.name` raises KeyError 'x' on both versions (no coordinate named 'x', and coord 'a' is non-dim so it has no index), so that specific attribute is not observable; the equivalent observable name checks were reported under scenario 1 (name 'a'). Whether scenario 4's candidate result (original int32 coord promoted to int64 at Dataset construction) matches the issue's expectation of \"not changing the data type\" is a judgement left to the reviewer; the run shows only that in the candidate no int32 survives anywhere, while the buggy version keeps int32 on the coordinate but lets `.values` become int64 after stack."
+   },
+   "summary": "Ran the four scenarios on both versions (real xarray code; pandas 1.5.3, numpy 1.23.0, xarray 2022.12.1.dev10+g41fef6f13; candidate = /testbed, buggy = /tmp/sdsl_work/buggy_repo).\n\n1) NAMED INTEGER pd.Index AS A COORDINATE \u2014 IDENTICAL on both versions:\n   candidate: 1 ds[a].dtype int64 / 1 xindexes[a].index.name 'a' / 1 indexes[a].name 'a' / 1 xindexes[a].index.dtype int64 / 1 xindexes[a].coord_dtype int64\n   buggy:     same five lines, exactly.\n   (Extra, differs: candidate `ds.variables['a']._data.array.name` is None and `_dtype` int64; buggy keeps 'a'. create_variables() output identical: array([1, 2]) hovered under IndexVariable 'a'.)\n\n2) NAMED INTEGER INDEX WITH NAME != DIM \u2014 IDENTICAL on both versions:\n   2 ds2[a].dtype int64 / 2 xindexes keys [] / 2 xindexes[x].index.name EXCEPTION: KeyError 'x'\n   Both versions print the same KeyError because 'a' is a non-dimension coordinate (no index is created) and there is no coordinate named 'x'; ds2['x'].dtype is int64 on both.\n\n3) DataArray WITH NAMED INT INDEX \u2014 IDENTICAL on both versions:\n   3 da[a].dtype int64 / 3 index name 'a' / 3 index dtype int64  (same on buggy)\n\n4) int32 DIM COORD THROUGH COMMON OPS \u2014 DIFFERS:\n   candidate: 4 x dtype int64 | index dtype int64 | coord_dtype int64 | stack z dtype int64 | unstack dtype int64 | isel dtype int64 | encoding {} | variables['x'] IndexVariable dtype int64 | .to_index() int64 | copy int64 | sel int64 | rename int64 | _data dtype int64\n   buggy:     4 x dtype int32 | index dtype int64 | coord_dtype int32 | stack z dtype int32 | unstack dtype int32 | isel dtype int32 | encoding {} | variables['x'] IndexVariable dtype int32 | .to_index() int64 | copy int32 | sel int32 | rename int32 | _data dtype int32\n   So in the candidate the int32 dim coordinate is promoted to int64 as soon as the Dataset is constructed (ds3['x'].dtype == int64); in the buggy version the coordinate stays int32 and only the pandas index is int64.\n   Finer view (both): buggy `.dtype` int32 but `.values.dtype` int64 after stack (the original mismatch); candidate `.dtype` and `.values.dtype` both int64 everywhere; both keep `PandasIndexingAdapter.array.dtype` int64 and `xindexes['x'].index.name` 'x'.\n\nNo new exceptions in the candidate except the same KeyError 'x' as the buggy version in scenario 2.",
+   "unclear": "Scenario 2's `ds2.xindexes['x'].index.name` raises KeyError 'x' on both versions (no coordinate named 'x', and coord 'a' is non-dim so it has no index), so that specific attribute is not observable; the equivalent observable name checks were reported under scenario 1 (name 'a'). Whether scenario 4's candidate result (original int32 coord promoted to int64 at Dataset construction) matches the issue's expectation of \"not changing the data type\" is a judgement left to the reviewer; the run shows only that in the candidate no int32 survives anywhere, while the buggy version keeps int32 on the coordinate but lets `.values` become int64 after stack.",
+   "evidence": [
+    {
+     "id": "E13",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C40",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/req4.py"
+     },
+     "content": "1 ds[a].dtype int64\n1 xindexes[a].index.name 'a'\n1 indexes[a].name 'a'\n1 xindexes[a].index.dtype int64\n1 xindexes[a].coord_dtype int64",
+     "note": "CANDIDATE scenario 1 (named i4 pd.Index as coord, name==dim 'a'): name preserved, dtype int64.",
+     "round": 4,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E14",
+     "kind": "tool_result",
+     "role": "specification",
+     "result_id": "C41",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "buggy"
+      ],
+      "script": "/tmp/sdsl_work/req4.py"
+     },
+     "content": "1 ds[a].dtype int64\n1 xindexes[a].index.name 'a'\n1 indexes[a].name 'a'\n1 xindexes[a].index.dtype int64\n1 xindexes[a].coord_dtype int64",
+     "note": "BUGGY scenario 1: identical to candidate output (name 'a', dtype int64).",
+     "round": 4,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E15",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C40",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/req4.py"
+     },
+     "content": "2 ds2[a].dtype int64\n2 xindexes keys []\n2 xindexes[x].index.name EXCEPTION: KeyError 'x'",
+     "note": "CANDIDATE scenario 2: coord 'a' is non-dim so no index at all; ds2['a'].dtype int64 (buggy: int64 too, per C41); KeyError 'x' for xindexes['x'] because there is no coordinate named x.",
+     "round": 4,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E16",
+     "kind": "tool_result",
+     "role": "specification",
+     "result_id": "C41",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "buggy"
+      ],
+      "script": "/tmp/sdsl_work/req4.py"
+     },
+     "content": "2 ds2[a].dtype int64\n2 xindexes keys []\n2 xindexes[x].index.name EXCEPTION: KeyError 'x'",
+     "note": "BUGGY scenario 2: identical output to candidate (int64, no indexes, KeyError 'x').",
+     "round": 4,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E17",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C40",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/req4.py"
+     },
+     "content": "3 da[a].dtype int64\n3 index name 'a'\n3 index dtype int64",
+     "note": "CANDIDATE scenario 3: DataArray named i4 index -> coord int64, name 'a'.",
+     "round": 4,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E18",
+     "kind": "tool_result",
+     "role": "specification",
+     "result_id": "C41",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "buggy"
+      ],
+      "script": "/tmp/sdsl_work/req4.py"
+     },
+     "content": "3 da[a].dtype int64\n3 index name 'a'\n3 index dtype int64",
+     "note": "BUGGY scenario 3: identical to candidate.",
+     "round": 4,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E19",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C40",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/req4.py"
+     },
+     "content": "4 x dtype int64\n4 index dtype int64\n4 coord_dtype int64\n4 stack z dtype int64\n4 unstack dtype int64\n4 isel dtype int64\n4 to_netcdf-ish encoding dtype {}\n4 variables['x'] type/dtype ('IndexVariable', dtype('int64'))\n4 .to_index() dtype int64\n4 copy dtype int64\n4 sel dtype int64\n4 rename dtype int64\n4 variables x _data dtype int64",
+     "note": "CANDIDATE scenario 4: every observation is int64 \u2014 the int32 dim coordinate was already promoted at Dataset creation.",
+     "round": 4,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E20",
+     "kind": "tool_result",
+     "role": "specification",
+     "result_id": "C41",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "buggy"
+      ],
+      "script": "/tmp/sdsl_work/req4.py"
+     },
+     "content": "4 x dtype int32\n4 index dtype int64\n4 coord_dtype int32\n4 stack z dtype int32\n4 unstack dtype int32\n4 isel dtype int32\n4 to_netcdf-ish encoding dtype {}\n4 variables['x'] type/dtype ('IndexVariable', dtype('int32'))\n4 .to_index() dtype int64\n4 copy dtype int32\n4 sel dtype int32\n4 rename dtype int32\n4 variables x _data dtype int32",
+     "note": "BUGGY scenario 4: coord/x/isel/stack/unstack/rename all keep int32; the pandas index is int64 regardless.",
+     "round": 4,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E21",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C43",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/req4b.py"
+     },
+     "content": "4'.x dtype int64 | .values.dtype int64\n4'.x index dtype int64 coord_dtype int64\n4'.stack x dtype int64 | .values.dtype int64\n4'.stack z index levels dtypes [dtype('int64')]\n4'.unstack x dtype int64 | .values.dtype int64\n4'.isel x dtype int64 | .values int64\n4'.variables['x']._data: PandasIndexingAdapter int64\n4'.variables['x']._data.array dtype: int64\n4'.xindexes['x'].index.name: 'x'",
+     "note": "CANDIDATE, finer view of scenario 4: `.dtype` and `.values.dtype` are int64 everywhere; the adapter's _dtype and index dtype are int64.",
+     "round": 4,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E22",
+     "kind": "tool_result",
+     "role": "specification",
+     "result_id": "C44",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "buggy"
+      ],
+      "script": "/tmp/sdsl_work/req4b.py"
+     },
+     "content": "4'.x dtype int32 | .values.dtype int32\n4'.x index dtype int64 coord_dtype int32\n4'.stack x dtype int32 | .values.dtype int64\n4'.stack z index levels dtypes [dtype('int64')]\n4'.unstack x dtype int32 | .values.dtype int32\n4'.isel x dtype int32 | .values int32\n4'.variables['x']._data: PandasIndexingAdapter int32\n4'.variables['x']._data.array dtype: int64\n4'.xindexes['x'].index.name: 'x'",
+     "note": "BUGGY, finer view of scenario 4: coord stays int32 and adapter _dtype int32 while the pandas index is int64; after stack, `.dtype` reports int32 but `.values.dtype` is int64 \u2014 i.e. the issue's mismatch.",
+     "round": 4,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E23",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C40",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/req4.py"
+     },
+     "content": "5 create_variables {'a': <xarray.IndexVariable 'a' (a: 2)>\narray([1, 2])}\n5 variables['a']._data.array.name None\n5 variables['a']._data._dtype int64",
+     "note": "CANDIDATE: the stored coordinate variable wraps a pandas index whose name is now None (name lost by PandasIndexingAdapter/safe_cast for integer dtype), while the rebuilt observable index name is 'a'.",
+     "round": 4,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E24",
+     "kind": "tool_result",
+     "role": "specification",
+     "result_id": "C41",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "buggy"
+      ],
+      "script": "/tmp/sdsl_work/req4.py"
+     },
+     "content": "5 create_variables {'a': <xarray.IndexVariable 'a' (a: 2)>\narray([1, 2])}\n5 variables['a']._data.array.name 'a'\n5 variables['a']._data._dtype int64",
+     "note": "BUGGY: the stored coordinate's wrapped pandas index retains name 'a'.",
+     "round": 4,
+     "exercises": "real_code"
+    }
+   ],
+   "new_evidence_ids": [
+    "E13",
+    "E14",
+    "E15",
+    "E16",
+    "E17",
+    "E18",
+    "E19",
+    "E20",
+    "E21",
+    "E22",
+    "E23",
+    "E24"
+   ],
+   "errors": [],
+   "seconds": 60.7
+  },
+  {
+   "request": "On BOTH buggy and candidate versions, test whether the new unconditional `new_data = new_data.astype(reordered.dtype)` in `Variable._stack_once` (xarray/core/variable.py) breaks stacking for non-numpy / duck-array data. Run and report exact outputs/exceptions for:\n\n```python\nimport xarray as xr, numpy as np\n# a) dask-backed variable\ntry:\n    import dask.array as da\n    v = xr.Variable(('x','y'), da.from_array(np.arange(6, dtype='i4').reshape(2,3), chunks=2))\n    s = v.stack(z=('x','y'))\n    print('a dask stack dtype', s.dtype, 'type', type(s.data))\nexcept Exception as e:\n    print('a EXC', type(e).__name__, e)\n\n# b) object dtype with mixed python objects\nv = xr.Variable(('x','y'), np.array([[1,'a'],[2,'b']], dtype=object))\ntry:\n    s = v.stack(z=('x','y'))\n    print('b object stack dtype', s.dtype, s.values)\nexcept Exception as e:\n    print('b EXC', type(e).__name__, e)\n\n# c) datetime64 variable\nv = xr.Variable(('x','y'), np.array([['2000-01-01','2000-01-02']], dtype='datetime64[ns]'))\ntry:\n    s = v.stack(z=('x','y'))\n    print('c datetime stack dtype', s.dtype)\nexcept Exception as e:\n    print('c EXC', type(e).__name__, e)\n\n# d) sparse\ntry:\n    import sparse\n    v = xr.Variable(('x','y'), sparse.COO.from_numpy(np.arange(6, dtype='i4').reshape(2,3)))\n    s = v.stack(z=('x','y'))\n    print('d sparse stack dtype', s.dtype, type(s.data))\nexcept Exception as e:\n    print('d EXC', type(e).__name__, e)\n\n# e) Dataset.stack on a data variable with dask\ntry:\n    import dask.array as da\n    ds = xr.Dataset({'v': (('x','y'), da.from_array(np.arange(6, dtype='f4').reshape(2,3), chunks=2))})\n    print('e ds stack dtype', ds.stack(z=('x','y'))['v'].dtype)\nexcept Exception as e:\n    print('e EXC', type(e).__name__, e)\n```\nReport exact outputs for both versions.",
+   "ended_by": "report",
+   "rounds": 9,
+   "report": {
+    "evidence_ids": [
+     "E25",
+     "E26",
+     "E27",
+     "E28",
+     "E29",
+     "E30",
+     "E31",
+     "E32",
+     "E33",
+     "E34"
+    ],
+    "summary": "Ran the requested cases on both versions (dask 2022.8.1, sparse 0.15.4, pint 0.24.3, cupy absent; candidate = /testbed, buggy = /tmp/sdsl_work/buggy_repo).\n\nCASES (a)-(e) REQUESTED \u2014 outputs are IDENTICAL on both versions, no exceptions from stacking:\n\ncandidate:\n  a dask stack dtype int32 type <class 'dask.array.core.Array'>   (values [0 1 2 3 4 5])\n  b object stack dtype object [1 'a' 2 'b']\n  c datetime stack dtype datetime64[ns] ['2000-01-01T00:00:00.000000000' '2000-01-02T00:00:00.000000000']\n  d sparse stack dtype int32 <class 'sparse._coo.core.COO'>  then \"d EXC RuntimeError Cannot convert a sparse array to dense automatically...\" \u2014 this exception comes ONLY from printing `s.values` on a sparse array, not from stacking\n  e ds stack dtype float32, data type dask Array\n\nbuggy: byte-for-byte the same five results, including the same RuntimeError on printing sparse `.values`.\n\nSo the new unconditional `new_data.astype(reordered.dtype)` does NOT break dask (stays lazy, int32 preserved), numpy object, numpy datetime64, numpy sparse-int (COO) or Dataset.stack on dask float32 in these cases.\n\nHOWEVER, a case not in your list does break in the candidate: sparse arrays with OBJECT dtype. Exact outputs:\n\ncandidate, `xr.Variable(('x','y'), sparse.COO.from_numpy(np.array([[1,'a'],[2,'b']], dtype=object))).stack(z=('x','y'))`:\n  input dtype/type: object <class 'sparse._coo.core.COO'>\n  EXC AttributeError 'int' object has no attribute 'astype'\n  traceback: Variable.stack -> line 1740 result = result._stack_once(dims, new_dim) -> xarray/core/variable.py:1706 `new_data = new_data.astype(reordered.dtype)` -> sparse/_sparse_array.py astype -> _umath._get_fill_value: `fill_value = fill_value.astype(self.dtype)` AttributeError: 'int' object has no attribute 'astype'\n  Same failure via `Dataset.stack` on a sparse object data variable, and via `_stack_once` directly; sparse int32 and float64 and bool still work; `duck_array_ops.reshape` alone is fine (COO object) \u2014 only the added `.astype` call fails.\n\nbuggy, same inputs:\n  sparse object stack dtype: object type: <class 'sparse._coo.core.COO'>   (stacking succeeds; the only RuntimeError is from printing .values)\n  Dataset.stack over a sparse object data variable: ok dtype: object COO\n  sparse int32 variable: ok\n\nOther duck arrays tested that still work on the candidate: pint Quantity int32 stacks fine (int32, Quantity, '[0 1 2 3 4 5] meter'), identical to buggy; masked arrays are densified to ndarray at Variable construction, so nothing changes; numpy structured dtype and IndexVariable stacking unchanged."
+   },
+   "summary": "Ran the requested cases on both versions (dask 2022.8.1, sparse 0.15.4, pint 0.24.3, cupy absent; candidate = /testbed, buggy = /tmp/sdsl_work/buggy_repo).\n\nCASES (a)-(e) REQUESTED \u2014 outputs are IDENTICAL on both versions, no exceptions from stacking:\n\ncandidate:\n  a dask stack dtype int32 type <class 'dask.array.core.Array'>   (values [0 1 2 3 4 5])\n  b object stack dtype object [1 'a' 2 'b']\n  c datetime stack dtype datetime64[ns] ['2000-01-01T00:00:00.000000000' '2000-01-02T00:00:00.000000000']\n  d sparse stack dtype int32 <class 'sparse._coo.core.COO'>  then \"d EXC RuntimeError Cannot convert a sparse array to dense automatically...\" \u2014 this exception comes ONLY from printing `s.values` on a sparse array, not from stacking\n  e ds stack dtype float32, data type dask Array\n\nbuggy: byte-for-byte the same five results, including the same RuntimeError on printing sparse `.values`.\n\nSo the new unconditional `new_data.astype(reordered.dtype)` does NOT break dask (stays lazy, int32 preserved), numpy object, numpy datetime64, numpy sparse-int (COO) or Dataset.stack on dask float32 in these cases.\n\nHOWEVER, a case not in your list does break in the candidate: sparse arrays with OBJECT dtype. Exact outputs:\n\ncandidate, `xr.Variable(('x','y'), sparse.COO.from_numpy(np.array([[1,'a'],[2,'b']], dtype=object))).stack(z=('x','y'))`:\n  input dtype/type: object <class 'sparse._coo.core.COO'>\n  EXC AttributeError 'int' object has no attribute 'astype'\n  traceback: Variable.stack -> line 1740 result = result._stack_once(dims, new_dim) -> xarray/core/variable.py:1706 `new_data = new_data.astype(reordered.dtype)` -> sparse/_sparse_array.py astype -> _umath._get_fill_value: `fill_value = fill_value.astype(self.dtype)` AttributeError: 'int' object has no attribute 'astype'\n  Same failure via `Dataset.stack` on a sparse object data variable, and via `_stack_once` directly; sparse int32 and float64 and bool still work; `duck_array_ops.reshape` alone is fine (COO object) \u2014 only the added `.astype` call fails.\n\nbuggy, same inputs:\n  sparse object stack dtype: object type: <class 'sparse._coo.core.COO'>   (stacking succeeds; the only RuntimeError is from printing .values)\n  Dataset.stack over a sparse object data variable: ok dtype: object COO\n  sparse int32 variable: ok\n\nOther duck arrays tested that still work on the candidate: pint Quantity int32 stacks fine (int32, Quantity, '[0 1 2 3 4 5] meter'), identical to buggy; masked arrays are densified to ndarray at Variable construction, so nothing changes; numpy structured dtype and IndexVariable stacking unchanged.",
+   "unclear": null,
+   "evidence": [
+    {
+     "id": "E25",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C46",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/duck.py"
+     },
+     "content": "a input dtype/type: int32 <class 'dask.array.core.Array'>\na dask stack dtype int32 type <class 'dask.array.core.Array'>\na computed values: [0 1 2 3 4 5]\nb input dtype/type: object <class 'numpy.ndarray'>\nb object stack dtype object [1 'a' 2 'b']",
+     "note": "CANDIDATE: scenarios (a) dask-backed int32 variable and (b) object dtype variable both stack fine, dask stays lazy and keeps int32.",
+     "round": 9,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E26",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C46",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/duck.py"
+     },
+     "content": "c input dtype/type: datetime64[ns] <class 'numpy.ndarray'>\nc datetime stack dtype datetime64[ns] ['2000-01-01T00:00:00.000000000' '2000-01-02T00:00:00.000000000']\nsparse: 0.15.4\nd input dtype/type: int32 <class 'sparse._coo.core.COO'>\nd sparse stack dtype int32 <class 'sparse._coo.core.COO'>\nd EXC RuntimeError Cannot convert a sparse array to dense automatically. To manually densify, use the todense method.\ne input dtype/type: float32 <class 'dask.array.core.Array'>\ne ds stack dtype float32\ne ds stack data type <class 'dask.array.core.Array'>",
+     "note": "CANDIDATE: (c) datetime, (d) sparse int32 (the RuntimeError comes only from printing `.values` of a sparse array, not from stacking), (e) Dataset.stack of a dask float32 data variable \u2014 all fine.",
+     "round": 9,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E27",
+     "kind": "tool_result",
+     "role": "specification",
+     "result_id": "C47",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "buggy"
+      ],
+      "script": "/tmp/sdsl_work/duck.py"
+     },
+     "content": "a input dtype/type: int32 <class 'dask.array.core.Array'>\na dask stack dtype int32 type <class 'dask.array.core.Array'>\na computed values: [0 1 2 3 4 5]\nb input dtype/type: object <class 'numpy.ndarray'>\nb object stack dtype object [1 'a' 2 'b']\nc input dtype/type: datetime64[ns] <class 'numpy.ndarray'>\nc datetime stack dtype datetime64[ns] ['2000-01-01T00:00:00.000000000' '2000-01-02T00:00:00.000000000']\nsparse: 0.15.4\nd input dtype/type: int32 <class 'sparse._coo.core.COO'>\nd sparse stack dtype int32 <class 'sparse._coo.core.COO'>\nd EXC RuntimeError Cannot convert a sparse array to dense automatically. To manually densify, use the todense method.\ne input dtype/type: float32 <class 'dask.array.core.Array'>\ne ds stack dtype float32\ne ds stack data type <class 'dask.array.core.Array'>",
+     "note": "BUGGY: byte-for-byte identical output to the candidate for cases (a)-(e).",
+     "round": 9,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E28",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C54",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/sparseobj.py"
+     },
+     "content": "base dtype: object\ninput dtype/type: object <class 'sparse._coo.core.COO'>\nEXC AttributeError 'int' object has no attribute 'astype'",
+     "note": "CANDIDATE: stacking a sparse (sparse.COO) OBJECT-dtype variable now raises AttributeError, raised inside the new line `new_data = new_data.astype(reordered.dtype)` in Variable._stack_once.",
+     "round": 9,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E29",
+     "kind": "tool_result",
+     "role": "specification",
+     "result_id": "C55",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "buggy"
+      ],
+      "script": "/tmp/sdsl_work/sparseobj.py"
+     },
+     "content": "base dtype: object\ninput dtype/type: object <class 'sparse._coo.core.COO'>\nsparse object stack dtype: object type: <class 'sparse._coo.core.COO'>",
+     "note": "BUGGY: the same sparse object-dtype variable stacks successfully (dtype object, COO). The following RuntimeError in the buggy log comes only from the print of `.values` on a sparse array.",
+     "round": 9,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E30",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C54",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/sparseobj.py"
+     },
+     "content": "  File \"/testbed/xarray/core/variable.py\", line 1740, in stack\n    result = result._stack_once(dims, new_dim)\n  File \"/testbed/xarray/core/variable.py\", line 1706, in _stack_once\n    new_data = new_data.astype(reordered.dtype)\n  File \"/opt/miniconda3/envs/testbed/lib/python3.10/site-packages/sparse/_sparse_array.py\", line 626, in astype\n    return self.__array_ufunc__(np.ndarray.astype, \"__call__\", self, dtype=dtype, copy=copy, casting=casting)\n  File \"/opt/miniconda3/envs/testbed/lib/python3.10/site-packages/sparse/_sparse_array.py\", line 340, in __array_ufunc__\n    result = elemwise(ufunc, *inputs, **kwargs)\n  File \"/opt/miniconda3/envs/testbed/lib/python3.10/site-packages/sparse/_umath.py\", line 51, in elemwise\n    return _Elemwise(func, *args, **kwargs).get_result()\n  File \"/opt/miniconda3/envs/testbed/lib/python3.10/site-packages/sparse/_umath.py\", line 452, in __init__\n    self._get_fill_value()\n  File \"/opt/miniconda3/envs/testbed/lib/python3.10/site-packages/sparse/_umath.py\", line 542, in _get_fill_value\n    fill_value = fill_value.astype(self.dtype)\nAttributeError: 'int' object has no attribute 'astype'",
+     "note": "CANDIDATE full traceback locating the failure at the new unconditional astype call in Variable._stack_once (xarray/core/variable.py:1706), reached via Variable.stack line 1740.",
+     "round": 9,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E31",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C57",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/duck3.py"
+     },
+     "content": "--- Dataset.stack over a sparse object data variable ---\n  EXC AttributeError 'int' object has no attribute 'astype'\n--- Dataset.stack over a sparse int data variable ---\n  ok dtype: int32 COO",
+     "note": "CANDIDATE: Dataset.stack over a sparse object-dtype data variable also raises the AttributeError; the sparse int32 case is unaffected.",
+     "round": 9,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E32",
+     "kind": "tool_result",
+     "role": "specification",
+     "result_id": "C58",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "buggy"
+      ],
+      "script": "/tmp/sdsl_work/duck3.py"
+     },
+     "content": "--- Dataset.stack over a sparse object data variable ---\n  ok dtype: object COO\n--- Dataset.stack over a sparse int data variable ---\n  ok dtype: int32 COO",
+     "note": "BUGGY: Dataset.stack over a sparse object-dtype data variable succeeds (object COO).",
+     "round": 9,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E33",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C51",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/duck2.py"
+     },
+     "content": "pint input dtype/type: int32 <class 'pint.Quantity'>\npint stack dtype: int32 type: <class 'pint.Quantity'>\npint stack data: [0 1 2 3 4 5] meter",
+     "note": "CANDIDATE: a pint Quantity variable stacks fine (pint/duck_array_ops support astype), so not all duck arrays break.",
+     "round": 9,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E34",
+     "kind": "tool_result",
+     "role": "specification",
+     "result_id": "C52",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "buggy"
+      ],
+      "script": "/tmp/sdsl_work/duck2.py"
+     },
+     "content": "pint input dtype/type: int32 <class 'pint.Quantity'>\npint stack dtype: int32 type: <class 'pint.Quantity'>\npint stack data: [0 1 2 3 4 5] meter",
+     "note": "BUGGY: identical pint result.",
+     "round": 9,
+     "exercises": "real_code"
+    }
+   ],
+   "new_evidence_ids": [
+    "E25",
+    "E26",
+    "E27",
+    "E28",
+    "E29",
+    "E30",
+    "E31",
+    "E32",
+    "E33",
+    "E34"
+   ],
+   "errors": [],
+   "seconds": 68.9
+  },
+  {
+   "request": "On BOTH buggy and candidate versions, run and report exact outputs for:\n\n```python\nimport xarray as xr, numpy as np, pandas as pd\n# A) is the safe_cast_to_index name loss user-visible?\nidx = pd.Index(np.array([1,2], dtype='i4'), name='a')\nfrom xarray.core.indexes import safe_cast_to_index\nprint('A safe_cast name', repr(safe_cast_to_index(idx).name))\n# via Variable wrapping a pd.Index\nv = xr.Variable('a', idx)\nprint('A Variable.to_index name', repr(v.to_index().name), 'dtype', v.to_index().dtype)\nprint('A Variable dtype', v.dtype)\n\n# B) PandasIndex.isel / _replace dtype behavior on int32 coord\nds = xr.Dataset(coords={'x': np.array([1,2,3], dtype='i4')})\npi = ds.xindexes['x']\nprint('B coord_dtype', pi.coord_dtype, 'index dtype', pi.index.dtype)\nprint('B isel dtype', pi.isel({'x': slice(0,2)}).coord_dtype)\nprint('B _replace dtype', pi._replace(pi.index[:2]).coord_dtype)\n\n# C) does the candidate change dtype on to_netcdf / to_dict?\nprint('C ds[x].dtype', ds['x'].dtype)\nprint('C ds.to_dict coord dtype', ds.to_dict()['coords']['x']['dtype'])\n\n# D) does the candidate break xr.Dataset(coords={'x': int32}) roundtrip through .copy()?\nprint('D copy dtype', ds.copy()['x'].dtype)\nprint('D load dtype', ds.load()['x'].dtype)\n```\nReport exact outputs for both versions side by side.",
+   "ended_by": "report",
+   "rounds": 6,
+   "report": {
+    "evidence_ids": [
+     "E35",
+     "E36",
+     "E37",
+     "E38",
+     "E39",
+     "E40"
+    ],
+    "summary": "Ran the requested script on both versions (candidate = /testbed, buggy = /tmp/sdsl_work/buggy_repo; pandas 1.5.3, numpy 1.23.0). Outputs side by side:\n\nA) NAME LOSS \u2014 differs:\n   candidate: A safe_cast name None | A Variable.to_index name (\"'a'\", dtype('int64')) | A Variable dtype int64 | A Variable.values dtype int64 | A Variable._data.array.name None\n   buggy:     A safe_cast name 'a'  | A Variable.to_index name (\"'a'\", dtype('int64')) | A Variable dtype int64 | A Variable.values dtype int64 | A Variable._data.array.name 'a'\n   So `safe_cast_to_index` name loss is real and user-visible on the candidate at the object level (`safe_cast_to_index(idx).name` is None) and the wrapped pandas index inside PandasIndexingAdapter has name None instead of 'a'; however `Variable.to_index().name` still reports 'a' on both versions (it comes from the variable/coord name, not the wrapped index), so the usual public accessor hides the loss.\n\nB) PandasIndex.isel/_replace dtype \u2014 differs:\n   candidate: B coord_dtype int64 | B index dtype int64 | B isel dtype int64 | B _replace dtype int64\n   buggy:     B coord_dtype int32 | B index dtype int64 | B isel dtype int32 | B _replace dtype int32\n   (buggy preserves int32 in coord_dtype through isel/_replace; the candidate reports int64 everywhere because the Dataset's coordinate was already promoted to int64 at construction.)\n\nC) to_dict / to_netcdf \u2014 differs:\n   candidate: C ds[x].dtype int64 | C ds.to_dict coord dtype EXC KeyError 'dtype' | C ds.to_dict coords keys ['dims', 'attrs', 'data']\n   buggy:     C ds[x].dtype int32 | C ds.to_dict coord dtype EXC KeyError 'dtype' | C ds.to_dict coords keys ['dims', 'attrs', 'data']\n   The requested `to_dict()['coords']['x']['dtype']` key does not exist on either version (KeyError 'dtype'); to_dict returns {'dims': ('x',), 'attrs': {}, 'data': [1, 2, 3]} on both. Using the actual 'data' entry: `np.asarray(ds.to_dict()['coords']['x']['data']).dtype` is int64 on BOTH (plain Python list has no dtype). An actual netcdf roundtrip differs: candidate 'written coord dtype int64; read back int64' vs buggy 'written coord dtype int32; read back int32' for engines default/scipy/h5netcdf; zarr likewise int64 vs int32.\n\nD) copy/load roundtrip \u2014 differs:\n   candidate: D copy dtype int64 | D load dtype int64 | D copy(deep=True) dtype int64 | D deepcopy dtype int64\n   buggy:     D copy dtype int32 | D load dtype int32 | D copy(deep=True) dtype int32 | D deepcopy dtype int32\n   Nothing is \"broken\" (no exceptions), but on the candidate the int32 coordinate is int64 before and after every copy/load."
+   },
+   "summary": "Ran the requested script on both versions (candidate = /testbed, buggy = /tmp/sdsl_work/buggy_repo; pandas 1.5.3, numpy 1.23.0). Outputs side by side:\n\nA) NAME LOSS \u2014 differs:\n   candidate: A safe_cast name None | A Variable.to_index name (\"'a'\", dtype('int64')) | A Variable dtype int64 | A Variable.values dtype int64 | A Variable._data.array.name None\n   buggy:     A safe_cast name 'a'  | A Variable.to_index name (\"'a'\", dtype('int64')) | A Variable dtype int64 | A Variable.values dtype int64 | A Variable._data.array.name 'a'\n   So `safe_cast_to_index` name loss is real and user-visible on the candidate at the object level (`safe_cast_to_index(idx).name` is None) and the wrapped pandas index inside PandasIndexingAdapter has name None instead of 'a'; however `Variable.to_index().name` still reports 'a' on both versions (it comes from the variable/coord name, not the wrapped index), so the usual public accessor hides the loss.\n\nB) PandasIndex.isel/_replace dtype \u2014 differs:\n   candidate: B coord_dtype int64 | B index dtype int64 | B isel dtype int64 | B _replace dtype int64\n   buggy:     B coord_dtype int32 | B index dtype int64 | B isel dtype int32 | B _replace dtype int32\n   (buggy preserves int32 in coord_dtype through isel/_replace; the candidate reports int64 everywhere because the Dataset's coordinate was already promoted to int64 at construction.)\n\nC) to_dict / to_netcdf \u2014 differs:\n   candidate: C ds[x].dtype int64 | C ds.to_dict coord dtype EXC KeyError 'dtype' | C ds.to_dict coords keys ['dims', 'attrs', 'data']\n   buggy:     C ds[x].dtype int32 | C ds.to_dict coord dtype EXC KeyError 'dtype' | C ds.to_dict coords keys ['dims', 'attrs', 'data']\n   The requested `to_dict()['coords']['x']['dtype']` key does not exist on either version (KeyError 'dtype'); to_dict returns {'dims': ('x',), 'attrs': {}, 'data': [1, 2, 3]} on both. Using the actual 'data' entry: `np.asarray(ds.to_dict()['coords']['x']['data']).dtype` is int64 on BOTH (plain Python list has no dtype). An actual netcdf roundtrip differs: candidate 'written coord dtype int64; read back int64' vs buggy 'written coord dtype int32; read back int32' for engines default/scipy/h5netcdf; zarr likewise int64 vs int32.\n\nD) copy/load roundtrip \u2014 differs:\n   candidate: D copy dtype int64 | D load dtype int64 | D copy(deep=True) dtype int64 | D deepcopy dtype int64\n   buggy:     D copy dtype int32 | D load dtype int32 | D copy(deep=True) dtype int32 | D deepcopy dtype int32\n   Nothing is \"broken\" (no exceptions), but on the candidate the int32 coordinate is int64 before and after every copy/load.",
+   "unclear": null,
+   "evidence": [
+    {
+     "id": "E35",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C60",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/req5.py"
+     },
+     "content": "A safe_cast name None\nA Variable.to_index name (\"'a'\", dtype('int64'))\nA Variable dtype int64\nA Variable.values dtype int64\nA Variable._data.array.name None\nB coord_dtype int64\nB index dtype int64\nB isel dtype int64\nB _replace dtype int64\nC ds[x].dtype int64\nC ds.to_dict coord dtype EXC KeyError 'dtype'\nC ds.to_dict coords keys ['dims', 'attrs', 'data']\nD copy dtype int64\nD load dtype int64\nD copy(deep=True) dtype int64\nD deepcopy dtype int64",
+     "note": "CANDIDATE, exact output of the requested A/B/C/D script.",
+     "round": 6,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E36",
+     "kind": "tool_result",
+     "role": "specification",
+     "result_id": "C61",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "buggy"
+      ],
+      "script": "/tmp/sdsl_work/req5.py"
+     },
+     "content": "A safe_cast name 'a'\nA Variable.to_index name (\"'a'\", dtype('int64'))\nA Variable dtype int64\nA Variable.values dtype int64\nA Variable._data.array.name 'a'\nB coord_dtype int32\nB index dtype int64\nB isel dtype int32\nB _replace dtype int32\nC ds[x].dtype int32\nC ds.to_dict coord dtype EXC KeyError 'dtype'\nC ds.to_dict coords keys ['dims', 'attrs', 'data']\nD copy dtype int32\nD load dtype int32\nD copy(deep=True) dtype int32\nD deepcopy dtype int32",
+     "note": "BUGGY, exact output of the same script. Differences: safe_cast name 'a' vs None; Variable._data.array.name 'a' vs None; B/C/D all int32 vs int64.",
+     "round": 6,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E37",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C64",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/req5b.py"
+     },
+     "content": "to_dict full: {'coords': {'x': {'dims': ('x',), 'attrs': {}, 'data': [1, 2, 3]}}, 'attrs': {}, 'dims': {'x': 3}, 'data_vars': {}}\nto_dict coords x data: [1, 2, 3]\nto_dict x data dtype via np: int64\nnetcdf engine=None: written coord dtype int64; read back int64; index dtype int64\nnetcdf engine=scipy: written coord dtype int64; read back int64; index dtype int64\nnetcdf engine=h5netcdf: written coord dtype int64; read back int64; index dtype int64\nengine missing: netcdf4\nzarr present: True\nVariable._data type: PandasIndexingAdapter\nVariable._data.array.name: None\nVariable.to_index: Int64Index([1, 2], dtype='int64', name='a') name: 'a' dtype: int64\nv.values dtype: int64 v.dtype: int64",
+     "note": "CANDIDATE: netcdf roundtrip writes/reads the coordinate as int64 (buggy: int32); Variable.to_index still returns name 'a' (from the Variable name), but the wrapped pandas index inside the adapter has name None.",
+     "round": 6,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E38",
+     "kind": "tool_result",
+     "role": "specification",
+     "result_id": "C65",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "buggy"
+      ],
+      "script": "/tmp/sdsl_work/req5b.py"
+     },
+     "content": "netcdf engine=None: written coord dtype int32; read back int32; index dtype int64\nnetcdf engine=scipy: written coord dtype int32; read back int32; index dtype int64\nnetcdf engine=h5netcdf: written coord dtype int32; read back int32; index dtype int64\nengine missing: netcdf4\nzarr present: True\nVariable._data type: PandasIndexingAdapter\nVariable._data.array.name: 'a'\nVariable.to_index: Int64Index([1, 2], dtype='int64', name='a') name: 'a' dtype: int64",
+     "note": "BUGGY: netcdf roundtrip keeps the coordinate int32; wrapped adapter index keeps name 'a'.",
+     "round": 6,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E39",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C67",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/req5c.py"
+     },
+     "content": "zarr: written int64 read back int64 index dtype int64\nIndexVariable dtype: int64 ->_data.array.name: None\nIndexVariable.to_index name: 'a' dtype: int64\nplain i4 -> IndexVariable dtype: int32 to_index dtype: int64 name: 'k'",
+     "note": "CANDIDATE: zarr roundtrip stores int64 (buggy int32); IndexVariable built from a named i4 pd.Index has adapter index name None but to_index still yields name 'a'.",
+     "round": 6,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E40",
+     "kind": "tool_result",
+     "role": "specification",
+     "result_id": "C68",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "buggy"
+      ],
+      "script": "/tmp/sdsl_work/req5c.py"
+     },
+     "content": "zarr: written int32 read back int32 index dtype int64\nIndexVariable dtype: int64 ->_data.array.name: 'a'\nIndexVariable.to_index name: 'a' dtype: int64\nplain i4 -> IndexVariable dtype: int32 to_index dtype: int64 name: 'k'",
+     "note": "BUGGY: zarr roundtrip stores int32; adapter index keeps name 'a'.",
+     "round": 6,
+     "exercises": "real_code"
+    }
+   ],
+   "new_evidence_ids": [
+    "E35",
+    "E36",
+    "E37",
+    "E38",
+    "E39",
+    "E40"
+   ],
+   "errors": [],
+   "seconds": 35.6
+  }
+ ],
+ "investigator_notes": {
+  "index_build": "indexed 411 classes, 5753 functions; 0 files not parsed",
+  "index_build_patched": "indexed 411 classes, 5753 functions; 0 files not parsed",
+  "benzi_fingerprint": {
+   "same": false,
+   "only_local": [
+    "reproduce_stack_dtype.py"
+   ],
+   "only_sandbox": [],
+   "different": []
+  },
+  "benzi": "off: local candidate copy differs from the sandbox"
+ },
+ "errors": [],
+ "prompt_version": "desa-reviewer-v3-notests",
+ "prompt_sha256": "6bbcea243f7168e5ea6083a6e461f9e554ba59d1ca14abb2d2e9c3d8457aba7a",
+ "phase2_run": "20261212-230035",
+ "models": {
+  "reviewer": "deepseek/deepseek-v4.1-flash-1017",
+  "investigator": "deepseek/deepseek-v4.1-flash-1017"
+ },
+ "seconds": 922.0,
+ "llm_totals": {
+  "calls": 81,
+  "cached_calls": 0,
+  "prompt_tokens": 3205082,
+  "completion_tokens": 137663,
+  "reasoning_tokens": 30272,
+  "cost_usd": 0.09292694000000003,
+  "failures": 0,
+  "retries": 0,
+  "seconds_waiting": 0.0,
+  "provider_mismatches": 0,
+  "loops_aborted": 0,
+  "loop_seconds": 0.0,
+  "served_providers": {
+   "Pearl Research": 6,
+   "InferenceNet": 71,
+   "Relace": 4
+  },
+  "by_role": {
+   "desa_reviewer": {
+    "calls": 10,
+    "cached_calls": 0,
+    "prompt_tokens": 158221,
+    "completion_tokens": 24772,
+    "cost_usd": 0.012952466
+   },
+   "desa_investigator": {
+    "calls": 71,
+    "cached_calls": 0,
+    "prompt_tokens": 3046861,
+    "completion_tokens": 112891,
+    "cost_usd": 0.079974474
+   }
+  }
+ },
+ "gold_free": true,
+ "ablation": "R-none"
+}

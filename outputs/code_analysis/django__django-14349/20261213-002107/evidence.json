@@ -1,0 +1,251 @@
+{
+  "instance_id": "django__django-14349",
+  "evidence": [
+    {
+      "id": "E1",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/core/validators.py",
+      "start_line": 101,
+      "end_line": 142,
+      "content": "    def __call__(self, value):\n        if not isinstance(value, str):\n            raise ValidationError(self.message, code=self.code, params={'value': value})\n        # Check if the scheme is valid.\n        scheme = value.split('://')[0].lower()\n        if scheme not in self.schemes:\n            raise ValidationError(self.message, code=self.code, params={'value': value})\n\n        # Then check full URL\n        try:\n            super().__call__(value)\n        except ValidationError as e:\n            # Trivial case failed. Try for possible IDN domain\n            if value:\n                try:\n                    scheme, netloc, path, query, fragment = urlsplit(value)\n                except ValueError:  # for example, \"Invalid IPv6 URL\"\n                    raise ValidationError(self.message, code=self.code, params={'value': value})\n                try:\n                    netloc = punycode(netloc)  # IDN -> ACE\n                except UnicodeError:  # invalid domain part\n                    raise e\n                url = urlunsplit((scheme, netloc, path, query, fragment))\n                super().__call__(url)\n            else:\n                raise\n        else:\n            # Now verify IPv6 in the netloc part\n            host_match = re.search(r'^\\[(.+)\\](?::\\d{2,5})?$', urlsplit(value).netloc)\n            if host_match:\n                potential_ip = host_match[1]\n                try:\n                    validate_ipv6_address(potential_ip)\n                except ValidationError:\n                    raise ValidationError(self.message, code=self.code, params={'value': value})\n\n        # The maximum length of a full host name is 253 characters per RFC 1034\n        # section 3.1. It's defined to be 255 bytes or less, but this includes\n        # one byte for the length of the name and one byte for the trailing dot\n        # that's used to indicate absolute names in DNS.\n        if len(urlsplit(value).hostname) > 253:\n            raise ValidationError(self.message, code=self.code, params={'value': value})",
+      "note": "URLValidator.__call__: the failing code path. The regex check (super().__call__ at line 111) rejects 'http://www.djangoproject.com/\\n' because the regex ends with \\Z and the path part is [^\\s]*; the except branch then re-splits the value with urlsplit() (line 116), punycodes the netloc and re-runs the regex on the re-joined URL (lines 120-124). On Pythons with the bpo-43882 fix, urlsplit() strips \\t\\r\\n, so the re-joined URL no longer contains the newline and the second regex check passes -> no ValidationError. Line 129/141 also call urlsplit(value) again.",
+      "round": 5
+    },
+    {
+      "id": "E2",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/validators/tests.py",
+      "start_line": 229,
+      "end_line": 234,
+      "content": "    # Trailing newlines not accepted\n    (URLValidator(), 'http://www.djangoproject.com/\\n', ValidationError),\n    (URLValidator(), 'http://[::ffff:192.9.5.5]\\n', ValidationError),\n    # Trailing junk does not take forever to reject\n    (URLValidator(), 'http://www.asdasdasdasdsadfm.com.br ', ValidationError),\n    (URLValidator(), 'http://www.asdasdasdasdsadfm.com.br z', ValidationError),",
+      "note": "Existing test expectations that define required behavior: URLValidator() must raise ValidationError for 'http://www.djangoproject.com/\\n' and 'http://[::ffff:192.9.5.5]\\n' (\"Trailing newlines not accepted\"), and for trailing space/junk. These are the two cases the issue reports as failing.",
+      "round": 5
+    },
+    {
+      "id": "E3",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/validators/tests.py",
+      "start_line": 317,
+      "end_line": 330,
+      "content": "class TestValidators(SimpleTestCase):\n\n    def test_validators(self):\n        for validator, value, expected in TEST_DATA:\n            name = validator.__name__ if isinstance(validator, types.FunctionType) else validator.__class__.__name__\n            exception_expected = expected is not None and issubclass(expected, Exception)\n            with self.subTest(name, value=value):\n                if validator is validate_image_file_extension and not PILLOW_IS_INSTALLED:\n                    self.skipTest('Pillow is required to test validate_image_file_extension.')\n                if exception_expected:\n                    with self.assertRaises(expected):\n                        validator(value)\n                else:\n                    self.assertEqual(expected, validator(value))",
+      "note": "The test harness that exercises the table: test_validators iterates TEST_DATA and asserts ValidationError is raised (assertRaises) for entries whose expected value is an exception class, otherwise asserts the validator returns None. This is the exact code path that fails in the issue traceback (tests/validators/tests.py:328).",
+      "round": 5
+    },
+    {
+      "id": "E4",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C6",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/repro/reproduce.py"
+      },
+      "content": "Python version: 3.8.20\nBUG no ValidationError raised for 'http://www.djangoproject.com/\\n'\nBUG no ValidationError raised for 'http://[::ffff:192.9.5.5]\\n'\nURLValidator accepted 2 URL(s) with a trailing newline that it must reject: ['http://www.djangoproject.com/\\n', 'http://[::ffff:192.9.5.5]\\n']\nBUG_REPRODUCED",
+      "note": "Running the provided reproduction script against the real django.core.validators.URLValidator on this environment's Python 3.8.20 (which has the bpo-43882 fix) shows both URLs are accepted instead of raising ValidationError, matching the issue.",
+      "round": 5,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E5",
+      "kind": "code",
+      "role": "specification",
+      "file": "docs/ref/validators.txt",
+      "start_line": 161,
+      "end_line": 177,
+      "content": "``URLValidator``\n----------------\n\n.. class:: URLValidator(schemes=None, regex=None, message=None, code=None)\n\n    A :class:`RegexValidator` subclass that ensures a value looks like a URL,\n    and raises an error code of ``'invalid'`` if it doesn't.\n\n    Loopback addresses and reserved IP spaces are considered valid. Literal\n    IPv6 addresses (:rfc:`3986#section-3.2.2`) and Unicode domains are both\n    supported.\n\n    In addition to the optional arguments of its parent :class:`RegexValidator`\n    class, ``URLValidator`` accepts an extra optional attribute:\n\n    .. attribute:: schemes\n",
+      "note": "Documented contract of URLValidator: a RegexValidator subclass that \"ensures a value looks like a URL, and raises an error code of 'invalid' if it doesn't\", with an optional schemes attribute. Any fix must keep this public API (schemes kwarg, 'invalid' code, RegexValidator parentage) intact.",
+      "round": 5
+    },
+    {
+      "id": "E6",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C15",
+      "tool": "trace_execution",
+      "tool_args": {
+        "mode": "line",
+        "script": "/tmp/sdsl_work/trace_lines.py",
+        "files": [
+          "django/core/validators.py"
+        ],
+        "functions": [
+          "URLValidator.__call__"
+        ]
+      },
+      "content": "django/core/validators.py::URLValidator.__call__: executed lines 102x2, 105x2, 106x2, 110x2, 111x2, 112x2, 114x2, 115x2, 116x2, 119x2, 120x2, 123x2, 124x2, 141x2\ndjango/core/validators.py::RegexValidator.__call__: executed lines 48x4, 49x4, 50x4, 51x2",
+      "note": "Line trace of the real URLValidator.__call__ on the two newline URLs: the first regex check (line 111) raises ValidationError (2 raises at RegexValidator.__call__:51), the except branch runs urlsplit/punycode/urlunsplit (lines 116,120,123) and the second regex check at line 124 does NOT raise (only 2 of 4 RegexValidator.__call__ invocations raise), so the validator falls through to line 141 and returns None. This pinpoints the failing path: the newline is lost by urlsplit() before the re-check.",
+      "round": 10,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E7",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C12",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/trace_urlvalidator.py"
+      },
+      "content": "_UNSAFE_URL_BYTES_TO_REMOVE = ['\\t', '\\r', '\\n']\n---- value='http://www.djangoproject.com/\\n'\n  urlsplit -> SplitResult(scheme='http', netloc='www.djangoproject.com', path='/', query='', fragment='')\n  urlunsplit(urlsplit) -> 'http://www.djangoproject.com/'\n  RESULT: accepted (no error)\n---- value='http://[::ffff:192.9.5.5]\\n'\n  urlsplit -> SplitResult(scheme='http', netloc='[::ffff:192.9.5.5]', path='', query='', fragment='')\n  urlunsplit(urlsplit) -> 'http://[::ffff:192.9.5.5]'\n  RESULT: accepted (no error)\n---- value='http://www.djangoproject.com/\\t'\n  urlsplit -> SplitResult(scheme='http', netloc='www.djangoproject.com', path='/', query='', fragment='')\n  urlunsplit(urlsplit) -> 'http://www.djangoproject.com/'\n  RESULT: accepted (no error)\n---- value='http://www.djangoproject.com/\\r'\n  urlsplit -> SplitResult(scheme='http', netloc='www.djangoproject.com', path='/', query='', fragment='')\n  urlunsplit(urlsplit) -> 'http://www.djangoproject.com/'\n  RESULT: accepted (no error)\n---- value='http://www.djangoproject.com/ '\n  urlsplit -> SplitResult(scheme='http', netloc='www.djangoproject.com', path='/ ', query='', fragment='')\n  urlunsplit(urlsplit) -> 'http://www.djangoproject.com/ '\n  RESULT: ValidationError invalid {'value': 'http://www.djangoproject.com/ '}\n---- value='http://www.djangoproject.com/'\n  urlsplit -> SplitResult(scheme='http', netloc='www.djangoproject.com', path='/', query='', fragment='')\n  urlunsplit(urlsplit) -> 'http://www.djangoproject.com/'\n  RESULT: accepted (no error)",
+      "note": "Real URLValidator on this Python 3.8.20: trailing \\n, \\t and \\r are all silently stripped by urlsplit() and the URL is accepted, while a trailing space is still rejected (space is not in _UNSAFE_URL_BYTES_TO_REMOVE). So the bug covers all three characters the bpo-43882 fix removes, not just \\n, and the space case shows the rejection path still works when the character survives splitting.",
+      "round": 10,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E8",
+      "kind": "code",
+      "role": "specification",
+      "file": "docs/ref/validators.txt",
+      "start_line": 164,
+      "end_line": 182,
+      "content": ".. class:: URLValidator(schemes=None, regex=None, message=None, code=None)\n\n    A :class:`RegexValidator` subclass that ensures a value looks like a URL,\n    and raises an error code of ``'invalid'`` if it doesn't.\n\n    Loopback addresses and reserved IP spaces are considered valid. Literal\n    IPv6 addresses (:rfc:`3986#section-3.2.2`) and Unicode domains are both\n    supported.\n\n    In addition to the optional arguments of its parent :class:`RegexValidator`\n    class, ``URLValidator`` accepts an extra optional attribute:\n\n    .. attribute:: schemes\n\n        URL/URI scheme list to validate against. If not provided, the default\n        list is ``['http', 'https', 'ftp', 'ftps']``. As a reference, the IANA\n        website provides a full list of `valid URI schemes`_.\n\n        .. _valid URI schemes: https://www.iana.org/assignments/uri-schemes/uri-schemes.xhtml",
+      "note": "Documented behavior a fix must preserve: loopback addresses and reserved IP spaces are valid, literal IPv6 addresses (RFC 3986 3.2.2) and Unicode domains are supported, and the default scheme list is ['http','https','ftp','ftps']. This is why 'http://[::ffff:192.9.5.5]' (without the newline) must stay valid while the newline variant must be rejected.",
+      "round": 11
+    },
+    {
+      "id": "E9",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/contrib/admin/widgets.py",
+      "start_line": 326,
+      "end_line": 344,
+      "content": "class AdminURLFieldWidget(forms.URLInput):\n    template_name = 'admin/widgets/url.html'\n\n    def __init__(self, attrs=None, validator_class=URLValidator):\n        super().__init__(attrs={'class': 'vURLField', **(attrs or {})})\n        self.validator = validator_class()\n\n    def get_context(self, name, value, attrs):\n        try:\n            self.validator(value if value else '')\n            url_valid = True\n        except ValidationError:\n            url_valid = False\n        context = super().get_context(name, value, attrs)\n        context['current_label'] = _('Currently:')\n        context['change_label'] = _('Change:')\n        context['widget']['href'] = smart_urlquote(context['widget']['value']) if value else ''\n        context['url_valid'] = url_valid\n        return context",
+      "note": "Caller of URLValidator: AdminURLFieldWidget.get_context calls self.validator(value) and only distinguishes ValidationError vs no error to set context['url_valid'] (used by the admin template to show a link vs plain text). A fix must keep raising ValidationError (not some other exception) for invalid URLs, and must keep accepting valid ones.",
+      "round": 11
+    },
+    {
+      "id": "E10",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/forms_tests/field_tests/test_urlfield.py",
+      "start_line": 10,
+      "end_line": 60,
+      "content": "    def test_urlfield_1(self):\n        f = URLField()\n        self.assertWidgetRendersTo(f, '<input type=\"url\" name=\"f\" id=\"id_f\" required>')\n        with self.assertRaisesMessage(ValidationError, \"'This field is required.'\"):\n            f.clean('')\n        with self.assertRaisesMessage(ValidationError, \"'This field is required.'\"):\n            f.clean(None)\n        self.assertEqual('http://localhost', f.clean('http://localhost'))\n        self.assertEqual('http://example.com', f.clean('http://example.com'))\n        self.assertEqual('http://example.com.', f.clean('http://example.com.'))\n        self.assertEqual('http://www.example.com', f.clean('http://www.example.com'))\n        self.assertEqual('http://www.example.com:8000/test', f.clean('http://www.example.com:8000/test'))\n        self.assertEqual('http://valid-with-hyphens.com', f.clean('valid-with-hyphens.com'))\n        self.assertEqual('http://subdomain.domain.com', f.clean('subdomain.domain.com'))\n        self.assertEqual('http://200.8.9.10', f.clean('http://200.8.9.10'))\n        self.assertEqual('http://200.8.9.10:8000/test', f.clean('http://200.8.9.10:8000/test'))\n        with self.assertRaisesMessage(ValidationError, \"'Enter a valid URL.'\"):\n            f.clean('foo')\n        with self.assertRaisesMessage(ValidationError, \"'Enter a valid URL.'\"):\n            f.clean('http://')\n        with self.assertRaisesMessage(ValidationError, \"'Enter a valid URL.'\"):\n            f.clean('http://example')\n        with self.assertRaisesMessage(ValidationError, \"'Enter a valid URL.'\"):\n            f.clean('http://example.')\n        with self.assertRaisesMessage(ValidationError, \"'Enter a valid URL.'\"):\n            f.clean('com.')\n        with self.assertRaisesMessage(ValidationError, \"'Enter a valid URL.'\"):\n            f.clean('.')\n        with self.assertRaisesMessage(ValidationError, \"'Enter a valid URL.'\"):\n            f.clean('http://.com')\n        with self.assertRaisesMessage(ValidationError, \"'Enter a valid URL.'\"):\n            f.clean('http://invalid-.com')\n        with self.assertRaisesMessage(ValidationError, \"'Enter a valid URL.'\"):\n            f.clean('http://-invalid.com')\n        with self.assertRaisesMessage(ValidationError, \"'Enter a valid URL.'\"):\n            f.clean('http://inv-.alid-.com')\n        with self.assertRaisesMessage(ValidationError, \"'Enter a valid URL.'\"):\n            f.clean('http://inv-.-alid.com')\n        self.assertEqual('http://valid-----hyphens.com', f.clean('http://valid-----hyphens.com'))\n        self.assertEqual(\n            'http://some.idn.xyz\\xe4\\xf6\\xfc\\xdfabc.domain.com:123/blah',\n            f.clean('http://some.idn.xyz\u00e4\u00f6\u00fc\u00dfabc.domain.com:123/blah')\n        )\n        self.assertEqual(\n            'http://www.example.com/s/http://code.djangoproject.com/ticket/13804',\n            f.clean('www.example.com/s/http://code.djangoproject.com/ticket/13804')\n        )\n        with self.assertRaisesMessage(ValidationError, \"'Enter a valid URL.'\"):\n            f.clean('[a')\n        with self.assertRaisesMessage(ValidationError, \"'Enter a valid URL.'\"):\n            f.clean('http://[a')",
+      "note": "Established behavior of the forms URLField (which uses URLValidator as a default validator): valid URLs are normalized and returned, malformed ones raise ValidationError with 'Enter a valid URL.'. A fix must not change these outcomes. Note URLField.__init__ passes strip=True, so form input is whitespace-stripped before validation \u2014 the validator itself must still reject the raw newline values.",
+      "round": 15
+    },
+    {
+      "id": "E11",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/admin_widgets/tests.py",
+      "start_line": 353,
+      "end_line": 359,
+      "content": "class AdminURLWidgetTest(SimpleTestCase):\n    def test_get_context_validates_url(self):\n        w = widgets.AdminURLFieldWidget()\n        for invalid in ['', '/not/a/full/url/', 'javascript:alert(\"Danger XSS!\")']:\n            with self.subTest(url=invalid):\n                self.assertFalse(w.get_context('name', invalid, {})['url_valid'])\n        self.assertTrue(w.get_context('name', 'http://example.com', {})['url_valid'])",
+      "note": "Test of the AdminURLFieldWidget caller: url_valid must be False for '', '/not/a/full/url/' and 'javascript:alert(\"Danger XSS!\")', and True for 'http://example.com'. Shows the ValidationError-vs-accept contract the validator must keep for its main in-repo consumer.",
+      "round": 15
+    },
+    {
+      "id": "E12",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C28",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/scope_probe.py"
+      },
+      "content": "ACCEPT 'http://www.djangoproject.com/\\n'            \nACCEPT 'http://www.djangoproject.com/a\\nb'          \nACCEPT 'http://www.django\\nproject.com/'            \nACCEPT 'http://www.djangoproject.com/?q=\\nx'        \nACCEPT 'http://www.djangoproject.com/#\\nx'          \nACCEPT 'http://www.djangoproject.com/\\n\\n\\n'        \nACCEPT 'http://www.djangoproject.com/\\t'            \nACCEPT 'http://www.djangoproject.com/\\r'            \nREJECT 'http://www.djangoproject.com/\\x0b'           code=invalid\nREJECT 'http://www.djangoproject.com/\\x0c'           code=invalid\nREJECT 'http://www.djangoproject.com/ '              code=invalid\nACCEPT 'http://[::ffff:192.9.5.5]\\n'                \nACCEPT 'http://[::ffff:192.9.5.5]'                  \nACCEPT 'http://www.djangoproject.com/'              ",
+      "note": "Real URLValidator on Python 3.8.20: the bug is not limited to a trailing newline. Any \\n, \\r or \\t anywhere in the value (path, netloc, query, fragment, repeated) is silently stripped by urlsplit() and the URL is accepted. Characters NOT in _UNSAFE_URL_BYTES_TO_REMOVE (\\x0b, \\x0c, space) are still rejected with code 'invalid', and the plain URLs (with and without the IPv6 literal) are still accepted. This defines the boundary a fix must cover: all three of \\t \\r \\n, anywhere in the value.",
+      "round": 17,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E13",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C37",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/regex_probe.py"
+      },
+      "content": "'http://www.djangoproject.com/\\n'        regex.search -> None\n'http://[::ffff:192.9.5.5]\\n'            regex.search -> None\n'http://www.djangoproject.com/'          regex.search -> 'http://www.djangoproject.com/'\n'http://[::ffff:192.9.5.5]'              regex.search -> 'http://[::ffff:192.9.5.5]'",
+      "note": "The URLValidator regex itself is correct: it does NOT match either newline-terminated value (so the first check at line 111 rightly raises), and it does match the same URLs without the newline. The defect is therefore not in the regex but in the fallback re-check, which validates a urlsplit()-normalized (newline-stripped) copy of the value instead of the original.",
+      "round": 20,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E14",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/core/validators.py",
+      "start_line": 86,
+      "end_line": 92,
+      "content": "    regex = _lazy_re_compile(\n        r'^(?:[a-z0-9.+-]*)://'  # scheme is validated separately\n        r'(?:[^\\s:@/]+(?::[^\\s:@/]*)?@)?'  # user:pass authentication\n        r'(?:' + ipv4_re + '|' + ipv6_re + '|' + host_re + ')'\n        r'(?::\\d{2,5})?'  # port\n        r'(?:[/?#][^\\s]*)?'  # resource path\n        r'\\Z', re.IGNORECASE)",
+      "note": "The URLValidator regex: anchored with ^...\\Z and the resource path is [^\\s]*, so a trailing \\n/\\r/\\t (or any whitespace) makes the whole value fail the regex. This is the check that correctly rejects the newline URLs at line 111 and is then undone by the urlsplit()-based fallback.",
+      "round": 20
+    },
+    {
+      "id": "E15",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/core/validators.py",
+      "start_line": 540,
+      "end_line": 554,
+      "content": "@deconstructible\nclass ProhibitNullCharactersValidator:\n    \"\"\"Validate that the string doesn't contain the null character.\"\"\"\n    message = _('Null characters are not allowed.')\n    code = 'null_characters_not_allowed'\n\n    def __init__(self, message=None, code=None):\n        if message is not None:\n            self.message = message\n        if code is not None:\n            self.code = code\n\n    def __call__(self, value):\n        if '\\x00' in str(value):\n            raise ValidationError(self.message, code=self.code, params={'value': value})",
+      "note": "Established in-repo precedent for the \"reject forbidden characters early\" style of validator: ProhibitNullCharactersValidator checks for the character in the raw value and raises ValidationError with its own code. Shows the codebase's convention for character-prohibition validators (message + code + params={'value': value}), which a fix for URLValidator would be expected to follow.",
+      "round": 20
+    },
+    {
+      "id": "E16",
+      "kind": "code",
+      "role": "specification",
+      "file": "docs/ref/forms/fields.txt",
+      "start_line": 1000,
+      "end_line": 1010,
+      "content": "``URLField``\n------------\n\n.. class:: URLField(**kwargs)\n\n    * Default widget: :class:`URLInput`\n    * Empty value: Whatever you've given as ``empty_value``.\n    * Normalizes to: A string.\n    * Uses :class:`~django.core.validators.URLValidator` to validate that the\n      given value is a valid URL.\n    * Error message keys: ``required``, ``invalid``",
+      "note": "Documented contract of forms.URLField: it \"Uses URLValidator to validate that the given value is a valid URL\" and its error message keys are required/invalid. A fix must keep URLValidator raising ValidationError with code 'invalid' so this field's error mapping keeps working.",
+      "round": 20
+    },
+    {
+      "id": "E17",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C44",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/run_validator_tests2.py",
+        "timeout": 300
+      },
+      "content": "FAIL: test_validators (validators.tests.TestValidators) [URLValidator] (value='http://www.djangoproject.com/\\n')\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/testbed/tests/validators/tests.py\", line 328, in test_validators\n    validator(value)\nAssertionError: ValidationError not raised\n\n======================================================================\nFAIL: test_validators (validators.tests.TestValidators) [URLValidator] (value='http://[::ffff:192.9.5.5]\\n')\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/testbed/tests/validators/tests.py\", line 328, in test_validators\n    validator(value)\nAssertionError: ValidationError not raised\n\n----------------------------------------------------------------------\nRan 1 test in 0.060s\n\nFAILED (failures=2)",
+      "note": "Running the repository's own TestValidators.test_validators (real TEST_DATA table, real URLValidator) reproduces exactly the two failures from the issue report and no others: only the two trailing-newline URL cases fail, all other URL/validator expectations in the table pass. This confirms the failure is narrowly scoped to the newline cases and that the rest of the table is the behavior a fix must keep.",
+      "round": 25,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E18",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/validators/tests.py",
+      "start_line": 307,
+      "end_line": 314,
+      "content": "# Add valid and invalid URL tests.\n# This only tests the validator without extended schemes.\nwith open(create_path('valid_urls.txt'), encoding='utf8') as f:\n    for url in f:\n        TEST_DATA.append((URLValidator(), url.strip(), None))\nwith open(create_path('invalid_urls.txt'), encoding='utf8') as f:\n    for url in f:\n        TEST_DATA.append((URLValidator(), url.strip(), ValidationError))",
+      "note": "The rest of the URL test corpus: valid_urls.txt entries must be accepted and invalid_urls.txt entries rejected (both files are read line-by-line and .strip()ed, so they contain no embedded newlines). Together with the inline table these are the regression expectations a fix must not break.",
+      "round": 25
+    },
+    {
+      "id": "E19",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/forms/fields.py",
+      "start_line": 660,
+      "end_line": 668,
+      "content": "class URLField(CharField):\n    widget = URLInput\n    default_error_messages = {\n        'invalid': _('Enter a valid URL.'),\n    }\n    default_validators = [validators.URLValidator()]\n\n    def __init__(self, **kwargs):\n        super().__init__(strip=True, **kwargs)",
+      "note": "Caller of URLValidator: forms.URLField declares default_validators = [validators.URLValidator()] and constructs itself with strip=True, so form input is whitespace-stripped before validation. A fix inside URLValidator must therefore not depend on the caller stripping, and must keep the 'invalid' error code that URLField maps to 'Enter a valid URL.'.",
+      "round": 25
+    },
+    {
+      "id": "E20",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/models/fields/__init__.py",
+      "start_line": 2310,
+      "end_line": 2316,
+      "content": "class URLField(CharField):\n    default_validators = [validators.URLValidator()]\n    description = _(\"URL\")\n\n    def __init__(self, verbose_name=None, name=None, **kwargs):\n        kwargs.setdefault('max_length', 200)\n        super().__init__(verbose_name, name, **kwargs)",
+      "note": "Caller of URLValidator: models.URLField uses default_validators = [validators.URLValidator()] (max_length defaults to 200) and its formfield() returns forms.URLField, so model validation and form validation both go through URLValidator. A fix must keep URLValidator usable as a deconstructible default validator (it is @deconstructible and compared with __eq__).",
+      "round": 25
+    }
+  ]
+}

@@ -1,0 +1,66 @@
+{
+  "instance_id": "django__django-14349",
+  "report": {
+    "observed": "FACTS (all verified by running the repository's real code on this environment's Python 3.8.20, which has the bpo-43882 fix; urllib.parse._UNSAFE_URL_BYTES_TO_REMOVE == ['\\t', '\\r', '\\n']).\n\n1. The reported failure reproduces exactly. Running the repo's own TestValidators.test_validators (real TEST_DATA, real URLValidator) gives exactly 2 failures and 0 errors, both \"AssertionError: ValidationError not raised\" at tests/validators/tests.py:328, for value='http://www.djangoproject.com/\\n' and value='http://[::ffff:192.9.5.5]\\n' (E17). Every other entry in the table passes.\n\n2. The failing code path is URLValidator.__call__ (django/core/validators.py:101-142, E1). Line 105 checks the scheme; line 111 calls RegexValidator.__call__ on the raw value. The URLValidator regex (lines 86-92, E14) is anchored ^...\\Z with resource path [^\\s]*, so it correctly does NOT match either newline-terminated value (E13: regex.search returns None for both, and matches the same URLs without the newline). So line 111 raises ValidationError as intended.\n\n3. The except branch (lines 112-124) then re-splits the value with urlsplit(value) (line 116), punycodes the netloc (line 120), re-joins with urlunsplit (line 123) and re-runs the regex on the REBUILT string (line 124). Because urlsplit() strips \\t\\r\\n, the rebuilt string no longer contains the newline, so the second regex check passes and __call__ falls through to line 141 and returns None. Line trace confirms this: 2 raises at RegexValidator.__call__:51 (the first check) but only 2 of 4 RegexValidator.__call__ invocations raise, and URLValidator.__call__ executes 116, 120, 123, 124, 141 and returns None (E6).\n\n4. Direct observation of the mechanism (E7): for 'http://www.djangoproject.com/\\n' urlsplit gives path='/' and urlunsplit gives 'http://www.djangoproject.com/' (newline gone); same for the IPv6 literal. Trailing '\\t' and '\\r' are likewise accepted; a trailing space is still rejected with code 'invalid'.\n\n5. Scope is wider than the two test cases (E12): any \\n, \\r or \\t anywhere in the value is accepted \u2014 in the path ('/a\\nb'), in the netloc ('www.django\\nproject.com'), in the query ('?q=\\nx'), in the fragment ('#\\nx'), and repeated ('\\n\\n\\n'). Characters NOT in _UNSAFE_URL_BYTES_TO_REMOVE are still rejected: '\\x0b', '\\x0c' and ' ' all raise ValidationError with code 'invalid'. The plain URLs (with and without the IPv6 literal) are still accepted.\n\n6. The regex itself is not at fault (E13); the defect is that the fallback validates a urlsplit()-normalized copy of the value instead of the original.\n\n7. Callers/consumers found: forms.URLField (default_validators=[URLValidator()], strip=True, error key 'invalid' -> 'Enter a valid URL.', E19); models.URLField (default_validators=[URLValidator()], formfield -> forms.URLField, E20); AdminURLFieldWidget.get_context (calls self.validator(value) and only distinguishes ValidationError vs no error to set context['url_valid'], E9). Tests of those consumers: tests/forms_tests/field_tests/test_urlfield.py (E10), tests/admin_widgets/tests.py:353-359 (E11), tests/forms_tests/tests/test_validators.py:85-92 (URLValidator cases in a form field). Docs: docs/ref/validators.txt:161-182 (E5, E8), docs/ref/forms/fields.txt:1000-1010 (E16). No documentation or code in the repo mentions bpo-43882 or _UNSAFE_URL_BYTES_TO_REMOVE (C29, C30).\n\n8. In-repo precedent for a character-prohibition validator: ProhibitNullCharactersValidator (django/core/validators.py:540-554, E15) checks the raw value for the character and raises ValidationError(message, code=..., params={'value': value}).",
+    "hypotheses": [
+      {
+        "statement": "The bug is caused by URLValidator.__call__'s IDN fallback re-validating a urlsplit()/urlunsplit()-rebuilt copy of the value: on Pythons with the bpo-43882 fix urlsplit() silently removes \\t, \\r and \\n, so the second regex check at line 124 sees a clean URL and the validator returns None instead of raising.",
+        "supporting": [
+          "E1",
+          "E6",
+          "E7",
+          "E12",
+          "E13",
+          "E14",
+          "E17"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "A correct fix must make URLValidator raise ValidationError (code 'invalid', params {'value': value}) for values containing \\t, \\r or \\n anywhere, while continuing to accept the same URLs without those characters and continuing to reject \\x0b, \\x0c and space.",
+        "supporting": [
+          "E2",
+          "E12",
+          "E13",
+          "E17",
+          "E18"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "A correct fix must preserve the public contract: URLValidator stays a RegexValidator subclass with the schemes kwarg and 'invalid' code, so forms.URLField, models.URLField and AdminURLFieldWidget keep working (ValidationError vs no-error is the only signal those callers use).",
+        "supporting": [
+          "E5",
+          "E8",
+          "E9",
+          "E10",
+          "E11",
+          "E16",
+          "E19",
+          "E20"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The issue's second option (silently strip LF/CR/tab and accept) would contradict the existing test expectations at tests/validators/tests.py:229-231 and the documented 'raises an error code of invalid if it doesn't look like a URL' contract, so the tests would have to be changed rather than the validator.",
+        "supporting": [
+          "E2",
+          "E5",
+          "E17"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The URLValidator regex is not the defect; it already rejects the newline values, so a fix confined to the regex would not help and a fix must instead stop the fallback from validating a normalized copy (or reject the characters up front, as ProhibitNullCharactersValidator does).",
+        "supporting": [
+          "E13",
+          "E14",
+          "E15"
+        ],
+        "contradicting": []
+      }
+    ],
+    "unclear": "1) Which of the issue's two options the project intends (reject early vs. silently strip) is not decidable from the repository alone: the existing tests and docs say reject, but the issue author leaves it open. 2) Whether a fix should also cover the same characters in the netloc/query/fragment (E12 shows they are all currently accepted) or only the trailing-newline cases the tests cover \u2014 no test or doc states the intended scope. 3) Whether the fix is expected to change the error message/code (e.g. a new code) or reuse 'invalid'; the docs only promise 'invalid', and forms.URLField maps only 'invalid'. 4) I could not run the full Django test runner (tests/runtests.py fails with ModuleNotFoundError: No module named 'test_sqlite' in this environment), so I ran TestValidators.test_validators directly via unittest with settings.configure(); other suites (admin_widgets, forms_tests) were not executed, only read. 5) The exact Python version behavior on 3.9/3.10 branches could not be tested here (only 3.8.20 available), though it exhibits the same _UNSAFE_URL_BYTES_TO_REMOVE behavior."
+  },
+  "note": "agent's own conclusions; not for the spec writer"
+}

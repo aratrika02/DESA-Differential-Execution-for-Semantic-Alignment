@@ -1,0 +1,50 @@
+{
+  "instance_id": "django__django-12663",
+  "report": {
+    "observed": "The issue reproduces on the unpatched base commit (a2ad2e2b87, which contains the blamed commit 3543129822 \"Refs #27149 -- Moved subquery expression resolving to Query\").\n\nFailing path (confirmed by running the real code, E9/E11, and by reading the source):\n1. `A.objects.annotate(owner_user=Subquery(owner_user)).filter(owner_user=user)` -> `QuerySet.filter` -> `Query.add_q` -> `Query.build_filter` (django/db/models/sql/query.py:1201-1339).\n2. `Query.solve_lookup_type('owner_user')` returns the annotation expression as `reffed_expression` (query.py:1081-1084), so `build_filter` takes the `reffed_expression` branch (query.py:1272-1275) and calls `build_lookup(lookups, reffed_expression, value)`.\n3. `Query.resolve_lookup_value` (query.py:1062-1074) only resolves objects with `resolve_expression` and recurses into list/tuple; a `SimpleLazyObject` is returned unchanged (E3, E9: `resolve_lookup_value(lazy) -> <SimpleLazyObject: <User: testuser>>`).\n4. `Query.build_lookup` (query.py:1163) constructs `lookup_class(lhs, rhs)`; `Lookup.__init__` (lookups.py:22-24) eagerly calls `get_prep_lookup()` (E17).\n5. `Lookup.get_prep_lookup` (lookups.py:70-75) sees the rhs has no `resolve_expression` and calls `self.lhs.output_field.get_prep_value(self.rhs)` (E1).\n6. The lhs is the annotation `Subquery`; `Subquery._resolve_output_field` returns `self.query.output_field` (expressions.py:1037-1038, E6), and `Query.output_field` (query.py:233-238, E5) returns the single annotation's output_field, which is the inner `Subquery(C.objects.values('owner'))`'s output_field, which is `AutoField(id)` (E9: \"nested Subquery output_field: <django.db.models.fields.AutoField: id>\"). `ForeignKey.get_col` is why a FK column's output_field is the target field (related.py:1013-1020, E14).\n7. `Field.get_prep_value` (fields/__init__.py:803-807, E7) only unwraps `Promise` objects; `SimpleLazyObject` is not a `Promise` (functional.py:68-73), so it is passed to `AutoField/IntegerField.get_prep_value` -> `int(value)` -> `TypeError: Field 'id' expected a number but got <SimpleLazyObject: <User: testuser>>.`\n\nImportant extra observation (E9): the same filter with a plain, non-lazy `User` instance also raises `TypeError: Field 'id' expected a number but got <User: testuser>.` So the failure is not specific to SimpleLazyObject; the lazy wrapper only changes the error message. A plain FK filter `C.objects.filter(owner=lazy_user)` works and compiles to `... WHERE \"auth_c\".\"owner_id\" = 1` (E9), i.e. related lookups do normalize model instances (including lazy ones) to their pk.\n\nAlso observed (E11): when the outer Subquery is given `output_field=C._meta.get_field('owner')` (the related ForeignKey), the exact same filter with the SimpleLazyObject succeeds and compiles to `... = 1`. So the failure is caused by the lhs output_field being the FK's target `AutoField(id)` rather than the related field.\n\nGit history: the blamed commit replaced `Subquery._resolve_output_field` (`self.query.select[0].field` when one select column) with `self.query.output_field`, and added `Query.output_field` returning `select[0].field` or the single annotation's output_field (E10).",
+    "hypotheses": [
+      {
+        "statement": "The regression is caused by Subquery._resolve_output_field now delegating to Query.output_field, which for a query whose only select is an annotation returns that annotation's output_field (AutoField id) instead of the related field, so the lookup's lhs output_field is a plain integer field and the rhs model instance/lazy object is passed to int().",
+        "supporting": [
+          "E5",
+          "E6",
+          "E9",
+          "E10",
+          "E14",
+          "E1",
+          "E16"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "A correct fix must make filtering an annotation-subquery against a model instance (lazy or not) work, i.e. resolve the instance to its pk, as related lookups already do (RelatedLookupMixin.get_prep_lookup / get_normalized_value) and as the explicit output_field=C.owner case already does.",
+        "supporting": [
+          "E11",
+          "E12",
+          "E9",
+          "E8"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "Unwrapping SimpleLazyObject is not sufficient by itself: a plain User instance fails identically, so the fix must address the lhs output_field / value normalization, not only lazy proxies.",
+        "supporting": [
+          "E9",
+          "E11"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "get_normalized_value would not unwrap a SimpleLazyObject either, because it tests isinstance(value, Model) and a SimpleLazyObject wrapping a User is not a Model instance; a fix relying on that path alone would still need to handle lazy proxies.",
+        "supporting": [
+          "E13",
+          "E9"
+        ],
+        "contradicting": []
+      }
+    ],
+    "unclear": "Not verified: whether the intended fix is to change Query.output_field/Subquery._resolve_output_field to return the related field (e.g. the Col's target rather than its output_field) or to normalize the rhs value in the lookup; both would satisfy the observed behavior but I did not test either. Also not verified: whether the same failure occurs for non-nested subqueries selecting a FK column (my probe showed the non-nested `Subquery(C.objects.values('owner'))` annotation also fails with the lazy object, but I did not check whether it fails with a plain User instance, nor whether it is the same root cause). No existing test in the repo covers filtering an annotation subquery against a model instance; tests/expressions/tests.py only covers Subquery on the rhs of pk lookups (E19), so there is no test evidence of the pre-regression behavior. I did not run the repository's test suite.",
+    "inconclusive": false
+  },
+  "note": "agent's own conclusions; not for the spec writer"
+}

@@ -1,0 +1,71 @@
+{
+  "instance_id": "sphinx-doc__sphinx-7985",
+  "problem_statement": "linkcheck could also check local (internal) links\nSubject: linkcheck currently doesn't check local (internal) links, but this would be useful.\r\n\r\n<!--\r\n  Important: This is a list of issues for Sphinx, not a forum.\r\n  If you'd like to post a question, please move to sphinx-users group.\r\n  https://groups.google.com/forum/#!forum/sphinx-users\r\n\r\n  Thanks,\r\n-->\r\n\r\n### Problem\r\nSee above.\r\n\r\n#### Procedure to reproduce the problem\r\nCreate a template project with sphinx-quickstart, put the following in index.rst\r\n```\r\nbroken external-link_\r\nbroken local-link_\r\n\r\n.. _external-link: https://lkfqhlkghflkhs\r\n.. _local-link: doesntexist\r\n```\r\n\r\nRun `make linkcheck`\r\n\r\n#### Error logs / results\r\n```\r\nRunning Sphinx v1.7.6\r\nmaking output directory...\r\nloading pickled environment... done\r\nbuilding [mo]: targets for 0 po files that are out of date\r\nbuilding [linkcheck]: targets for 1 source files that are out of date\r\nupdating environment: 0 added, 0 changed, 0 removed\r\nlooking for now-outdated files... none found\r\npreparing documents... done\r\nwriting output... [100%] index                                                                   \r\n(line   14) -local-   doesntexist\r\n(line   14) broken    https://lkfqhlkghflkhs - HTTPSConnectionPool(host='lkfqhlkghflkhs', port=443): Max retries exceeded with url: / (Caused by NewConnectionError('<urllib3.connection.VerifiedHTTPSConnection object at 0x7faed7ddfc88>: Failed to establish a new connection: [Errno -2] Name or service not known',))\r\n\r\nbuild finished with problems.\r\nmake: *** [Makefile:20: linkcheck] Error 1\r\n```\r\n\r\n#### Expected results\r\nAlso a check for the local link.\r\n\r\n### Reproducible project / your project\r\nN/A\r\n\r\n### Environment info\r\n- OS: Arch Linux\r\n- Python version: 3.6\r\n- Sphinx version: 1.7.6\r\n\n",
+  "checklist": [
+    {
+      "id": "FIX-1",
+      "type": "FIX",
+      "weight": 2,
+      "expects": "change",
+      "statement": "The linkcheck builder checks local (internal) links, so a reference to a nonexistent local target (e.g. a reference whose label does not exist) is reported as broken instead of being skipped.",
+      "scored_in_b": true
+    },
+    {
+      "id": "RULE-1",
+      "type": "RULE",
+      "weight": 2,
+      "expects": "change",
+      "statement": "A local (internal) link whose target exists is not reported as broken by linkcheck.",
+      "scored_in_b": true
+    },
+    {
+      "id": "PRES-1",
+      "type": "PRES",
+      "weight": 1,
+      "expects": "keep",
+      "statement": "External links are still checked as before, so a broken external URL is reported as broken with the connection error.",
+      "scored_in_b": true
+    },
+    {
+      "id": "AMB-1",
+      "type": "AMB",
+      "weight": 1,
+      "expects": "compare",
+      "statement": "What status or category label a broken local link is given in the linkcheck output is left open.",
+      "scored_in_b": false,
+      "options": [
+        "Broken local links are reported with the same 'broken' status as external links",
+        "Broken local links get a distinct status/category (e.g. a 'local' or 'unknown document' label) separate from 'broken'",
+        "Broken local links are only listed in the output summary without a per-line status"
+      ]
+    },
+    {
+      "id": "AMB-2",
+      "type": "AMB",
+      "weight": 1,
+      "expects": "compare",
+      "statement": "Whether a broken local link causes the linkcheck build to finish with problems (non-zero exit) is left open.",
+      "scored_in_b": false,
+      "options": [
+        "A broken local link makes the build report problems and exit with an error, like a broken external link",
+        "A broken local link is reported in the output but does not fail the build"
+      ]
+    }
+  ],
+  "candidate_intent": "This patch changes the Sphinx `linkcheck` builder so that local (non-HTTP) links are actually verified against the project's document set instead of being blindly passed over.\n\n**Problem addressed.** Before the patch, the nested function `sphinx.builders.linkcheck.CheckExternalLinksBuilder.check_thread.check` contained an early branch: any URI not starting with `http:` or `https:` immediately returned the status `'local'` with empty info and code 0 (see the removed lines in the diff for DEF-0a11500170). In other words, the linkcheck builder never determined whether a local document reference pointed at a document that actually exists; it just labeled it 'local'. The patch removes that early return and replaces it with a real existence check.\n\n**Behavioral rule established.** The new method `sphinx.builders.linkcheck.CheckExternalLinksBuilder.check_local_link(self, uri)` (DEF-4b5a859f9d) decides whether a local link resolves to a known document. Its rule, in order: (1) take the set of known docnames from `self.env.all_docs` (the linked code `sphinx.environment.BuildEnvironment.__init__` shows `all_docs` is a dict keyed by docname, where docnames are '/'-separated, relative, and exclude the source suffix); (2) strip any `#anchor` portion from the URI; (3) if the URI is empty after stripping the anchor, treat it as a self-reference and return `('working', '')`; (4) return working if the URI is an exact key in `all_docs`; (5) return working if `uri + '.rst'` is a key; (6) return working if any docname ends with `'/' + uri` or `'/' + uri + '.rst'` (a relative-path heuristic); (7) otherwise return `('broken', 'Document not found')`. The docstring (DOC-3117d4d8b3) accurately describes this contract.\n\n**Where it intervenes in the call/data flow.** Inside `check()`, the early `'local'` branch is deleted and a new block is inserted after the `self.to_ignore` regex loop and before the network retry loop: if the URI does not start with `http:`/`https:`, it calls `self.check_local_link(uri)` (new read RD-ff7e7582cb), caches the outcome in the existing `self.good` set or `self.broken` dict, and returns `(status, info, 0)` without touching the network. The result flows out through the unchanged worker loop as `self.rqueue.put((uri, docname, lineno, status, info, code))`, so whatever consumes the result queue now sees 'working' or 'broken' (with 'Document not found') where it previously saw 'local'.\n\n**Ordering changes worth noting.** Because the early 'local' return was removed from the top of the condition chain, local URIs now pass through the `self.good`/`self.broken`/`self.redirected` cache lookups and the `self.to_ignore` regex checks before reaching `check_local_link`. This means (a) local-link results are now memoized in the same caches as web results, and (b) a local URI matching a `linkcheck_ignore` pattern is now reported as 'ignored' rather than 'local' \u2014 both demonstrated by the new control flow.\n\n**Demonstrated vs. inferred.** Demonstrated from the source: the new method exists, is called only from `check()` for non-http(s) URIs after the ignore checks, returns only 'working' or 'broken', and never performs network I/O. The added reproduction script `test_linkcheck.py` (AF-27114e5bb9) builds a minimal project containing a broken external link, a broken local link (`doesntexist`), and a working local link (`valid`) and runs the linkcheck builder; per the packet it was not executed, so it is the author's claim of the intended behavior, not observed behavior.\n\n**Limits and uncertainties visible in the evidence.** (1) The `uri + '.rst'` and `docname.endswith('/' + uri + '.rst')` branches appear unreachable in practice, because `BuildEnvironment.__init__` documents that `all_docs` keys exclude the source suffix; the comments 'Then try with .rst extension' (DOC-b0133520ae) and 'Then try as a relative path' (DOC-47a17d4426) describe code that likely never matches \u2014 a comment/code tension, though harmless. (2) The `endswith('/' + uri)` heuristic can report a link as working when it matches a similarly named document in any directory, not necessarily the intended one. (3) `check_local_link` strips anchors but never verifies the anchor target exists, unlike the HTTP path which optionally checks anchors via `linkcheck_anchors`. (4) The consumer of `rqueue` (the code that writes linkcheck output/summary) is not in the packet, so the downstream effect of the 'local' status disappearing from the result stream cannot be confirmed from this evidence; `affected_symbols` is empty, but the packet's known blind spots say only one step from the edit was examined, so absence of callers here is not proof none exist. (5) The status string 'local' is no longer produced by `check()`; whether any unchanged code still expects it is not traceable from the provided facts.",
+  "provenance": {
+    "problem_statement_sha256": "388fe0c5ce4e1358bcc58e7e4314ba618c2bb432bc814c80f0855adcc3659ec4",
+    "checklist_source": "outputs/intent_scoring/sphinx-doc__sphinx-7985/intent_spec.json",
+    "checklist_prompt_version": "intent-spec-v6",
+    "checklist_sha256": "84eeb78f30463ae59ddb782fb79de9c49e4eb95a13f6bf94bede349020fda627",
+    "amb_items": 2,
+    "intent_source": "outputs/packs/sphinx-doc__sphinx-7985/intent_b_z-ai_glm-5.3_high.json",
+    "intent_prompt_version": "intent-extract-v5",
+    "intent_model": "z-ai/glm-5.3",
+    "intent_pack_sha256": "4cf15c7b5fc9b51d47d37d6f30c30c423502875775bae8fc5bd164ffd4b4bca9",
+    "intent_sha256": "ba5f50d054cd2739753d721ea2cbc4ff27e0543b84bd51d8fa2bb0eb5db24765"
+  },
+  "batch": "batch_03",
+  "role": "eval",
+  "y": 1
+}

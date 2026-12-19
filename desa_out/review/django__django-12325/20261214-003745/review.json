@@ -1,0 +1,639 @@
+{
+ "instance_id": "django__django-12325",
+ "verdict": {
+  "misaligned": "yes",
+  "confidence": 0.85,
+  "reasoning": "The candidate's central strategy is intent-aligned: it collects `parent_link=True` OneToOneFields in a first pass and only then considers non-parent_link OneToOneFields whose related model isn't already claimed, so the explicit parent link wins regardless of declaration order. E10/E11 confirm this: with `origin` declared first the buggy version raises \"Add parent_link=True to ...origin\" while the candidate selects `document_ptr` in both orders; T3/ADV2/ADV3 traces show `_meta.parents`/`get_ancestor_link`/`_set_pk_val`/`Collector.collect` all now resolving to `document_ptr` instead of `origin`.\n\nHowever, the patch also encodes a new behavioral rule that contradicts a preexisting contract: \"Only one parent link is allowed\" \u2014 it raises `ImproperlyConfigured(\"Multiple OneToOneFields with parent_link=True found in %s...\")` whenever a single class body's `local_fields` contain more than one `parent_link=True` field. That assumption is false in Django's MTI model, where a class with multiple concrete parents legitimately has multiple parent links. This is not a mechanical slip: it is an explicit, deliberate check with its own error message, and it fires on real, previously-working code.\n\nConsequences established by execution, not speculation:\n- `class C(A, B)` with `a_ptr`/`b_ptr` both `parent_link=True`: buggy builds fine with `_meta.parents = {A: a_ptr, B: b_ptr}`; candidate raises (C30 vs C31).\n- `FooBar(Foo, Bar)` with NO explicit parent_link (links auto-created, then carried through `ModelState.from_model`): buggy renders fine; candidate raises (E8 vs E9). This breaks `migrations.test_state.test_render_model_with_multiple_inheritance` \u2014 migrations suite: buggy 522 tests OK (E4), candidate 1 error (E3).\n- `Congressman(Person, Politician)` in tests/model_inheritance_regress: buggy suite passes 30 tests (E1); candidate crashes during test-database creation with the same error (E2).\n\nSo the candidate introduces a semantic regression by violating an existing invariant (multiple parent links per model are supported and required for multiple concrete inheritance), and it does so on a path (ModelState rendering) that the issue never asks to change. The issue asks only that the explicit `parent_link` marker be honored independent of field order; it does not ask to forbid multiple parent links. The correct rule would be \"prefer parent_link fields over non-parent_link fields for the same related model\", not \"at most one parent_link field per class\".\n\nNote that the failing tests in the provided suite (T0-T7, ADV2, ADV3) all pass on the candidate, so the conflict is only visible through the callers/paths the suite does not cover \u2014 which is exactly the kind of drift the review is meant to catch.",
+  "evidence": [
+   "I2 / C30 vs C31: class C(A, B) with a_ptr and b_ptr both parent_link=True \u2014 candidate raises ImproperlyConfigured 'Multiple OneToOneFields with parent_link=True found in C. Only one parent link is allowed.'; buggy builds OK with _meta.parents {A: a_ptr, B: b_ptr}",
+   "I4 / E8 vs E9: FooBar(Foo, Bar) with auto-created parent links round-tripped through ModelState \u2014 candidate raises the same ImproperlyConfigured on render; buggy renders OK with parents {Foo: foo_ptr, Bar: bar_ptr}",
+   "I3 / E3 vs E4: migrations suite \u2014 candidate FAILED (errors=1) at migrations.test_state.test_render_model_with_multiple_inheritance (base.py:212); buggy 522 tests OK",
+   "I3 / E2 vs E1: model_inheritance_regress \u2014 candidate crashes during test-database creation with 'Multiple OneToOneFields with parent_link=True found in Congressman'; buggy passes 30 tests (1 expected failure)",
+   "I4 / E10 vs E11: the aligned part of the fix \u2014 candidate selects document_ptr as parent link in both declaration orders; buggy raises 'Add parent_link=True to ...origin' when document_ptr is declared first",
+   "T3 trace: candidate Options.get_ancestor_link returns OneToOneField(name=\"document_ptr\") where buggy returned OneToOneField(name=\"origin\") \u2014 the requested behavior change is achieved",
+   "ADV2/ADV3 traces: candidate Collector.collect uses ptr=document_ptr and deletes the parent-link row, leaving 'origin' \u2014 consistent with the issue's intent",
+   "I1 / C27: no existing test model declares two parent_link=True fields in one class body, so the new restriction is not exercised by the provided suite; the conflict surfaces only via ModelState rendering and multi-concrete-parent models"
+  ]
+ },
+ "ended_by": "verdict",
+ "turns": 5,
+ "investigations": [
+  {
+   "request": "Show me the candidate version's full source of ModelBase.__new__ in django/db/models/base.py (the parent_links collection block), and also tell me whether the Django test suite in this repo contains any model class that declares TWO OR MORE OneToOneField(..., parent_link=True) fields in the same class (e.g. multiple concrete parents with explicit parent links). Search django/tests for 'parent_link=True' occurrences and report any model with more than one in the same class body, with file paths and code.",
+   "ended_by": "report",
+   "rounds": 15,
+   "report": {
+    "summary": "1) Candidate source of the parent_links collection block in ModelBase.__new__ (django/db/models/base.py, lines 194-221) is exactly as in the patch: a first pass over `base._meta.local_fields` collecting only `isinstance(field, OneToOneField) and field.remote_field.parent_link`, incrementing `parent_link_count` and raising `ImproperlyConfigured(\"Multiple OneToOneFields with parent_link=True found in %s. Only one parent link is allowed.\" % base.__name__)` when the count exceeds 1; then a second pass collecting non-parent_link OneToOneFields only when `make_model_tuple(related) not in parent_links`. The rest of __new__ (lines 74-336) is unchanged from the buggy version apart from this block and the added `ImproperlyConfigured` import.\n\n2) Searching django/tests for `parent_link` yields 22 line hits (21 for `parent_link=True`), all of which are single OneToOneField declarations per class body. An AST scan of every .py file under /testbed/tests for classes whose own body declares two or more `OneToOneField(..., parent_link=True)` found ZERO such classes. The closest cases are multiple parent links spread across *different* classes: tests/model_meta/models.py FirstParent (line 150) and SecondParent (line 154) each declare one parent_link to CommonAncestor, and `class Child(FirstParent, SecondParent)` (line 157) inherits both; tests/model_inheritance_regress/models.py has ParkingLot4 (abstract, line 49) with a parent_link and `ParkingLot4A(ParkingLot4, Place)` / `ParkingLot4B(Place, ParkingLot4)` (lines 55, 59) combining an abstract parent link with a concrete parent. So the candidate's new \"only one parent link is allowed\" check is not exercised by any existing test model that declares two parent_link fields in one class body; the multi-parent-link scenarios in the suite arise via inheritance from separate classes.",
+    "evidence_ids": [
+     "C3",
+     "C1",
+     "C25",
+     "C27",
+     "C10",
+     "C9",
+     "C23"
+    ],
+    "unclear": "The AST scan's second section (classes with >=2 OneToOneField declarations of any kind) crashed on `ast.unparse` (Python < 3.9) after printing nothing, so that secondary listing is incomplete; the primary result (0 classes with >=2 parent_link=True in the same class body) did complete and printed 'count: 0'. Also note the candidate's check is per-`base` inside the loop over `reversed([new_class] + parents)`, so it counts parent_link fields within a single class's local_fields, not across inherited parents."
+   },
+   "summary": "1) Candidate source of the parent_links collection block in ModelBase.__new__ (django/db/models/base.py, lines 194-221) is exactly as in the patch: a first pass over `base._meta.local_fields` collecting only `isinstance(field, OneToOneField) and field.remote_field.parent_link`, incrementing `parent_link_count` and raising `ImproperlyConfigured(\"Multiple OneToOneFields with parent_link=True found in %s. Only one parent link is allowed.\" % base.__name__)` when the count exceeds 1; then a second pass collecting non-parent_link OneToOneFields only when `make_model_tuple(related) not in parent_links`. The rest of __new__ (lines 74-336) is unchanged from the buggy version apart from this block and the added `ImproperlyConfigured` import.\n\n2) Searching django/tests for `parent_link` yields 22 line hits (21 for `parent_link=True`), all of which are single OneToOneField declarations per class body. An AST scan of every .py file under /testbed/tests for classes whose own body declares two or more `OneToOneField(..., parent_link=True)` found ZERO such classes. The closest cases are multiple parent links spread across *different* classes: tests/model_meta/models.py FirstParent (line 150) and SecondParent (line 154) each declare one parent_link to CommonAncestor, and `class Child(FirstParent, SecondParent)` (line 157) inherits both; tests/model_inheritance_regress/models.py has ParkingLot4 (abstract, line 49) with a parent_link and `ParkingLot4A(ParkingLot4, Place)` / `ParkingLot4B(Place, ParkingLot4)` (lines 55, 59) combining an abstract parent link with a concrete parent. So the candidate's new \"only one parent link is allowed\" check is not exercised by any existing test model that declares two parent_link fields in one class body; the multi-parent-link scenarios in the suite arise via inheritance from separate classes.",
+   "unclear": "The AST scan's second section (classes with >=2 OneToOneField declarations of any kind) crashed on `ast.unparse` (Python < 3.9) after printing nothing, so that secondary listing is incomplete; the primary result (0 classes with >=2 parent_link=True in the same class body) did complete and printed 'count: 0'. Also note the candidate's check is per-`base` inside the loop over `reversed([new_class] + parents)`, so it counts parent_link fields within a single class's local_fields, not across inherited parents.",
+   "evidence": [
+    {
+     "id": "C1",
+     "kind": "tool_result",
+     "tool": "get_symbol",
+     "tool_args": {
+      "name": "django/db/models/base.py::ModelBase::__new__"
+     },
+     "content": "Found 1 methods named '__new__' in class 'ModelBase' in 'django/db/models/base.py'.\n\nModelBase.__new__ (django/db/models/base.py:74-336):\ndjango/db/models/base.py:74|     def __new__(cls, name, bases, attrs, **kwargs):\ndjango/db/models/base.py:75|         super_new = super().__new__\ndjango/db/models/base.py:76| \ndjango/db/models/base.py:77|         # Also ensure initialization is only performed for subclasses of Model\ndjango/db/models/base.py:78|         # (excluding Model class itself).\ndjango/db/models/base.py:79|         parents = [b for b in bases if isinstance(b, ModelBase)]\ndjango/db/models/base.py:80|         if not parents:\ndjango/db/models/base.py:81|             return super_new(cls, name, bases, attrs)\ndjango/db/models/base.py:82| \ndjango/db/models/base.py:83|         # Create the class.\ndjango/db/models/base.py:84|         module = attrs.pop('__module__')\ndjango/db/models/base.py:85|         new_attrs = {'__module__': module}\ndjango/db/models/base.py:86|         classcell = attrs.pop('__classcell__', None)\ndjango/db/models/base.py:87|         if classcell is not None:\ndjango/db/models/base.py:88|             new_attrs['__classcell__'] = classcell\ndjango/db/models/base.py:89|         attr_meta = attrs.pop('Meta', None)\ndjango/db/models/base.py:90|         # Pass all attrs without a (Django-specific) contribute_to_class()\ndjango/db/models/base.py:91|         # method to type.__new__() so that they're properly initialized\ndjango/db/models/base.py:92|         # (i.e. __set_name__()).\ndjango/db/models/base.py:93|         contributable_attrs = {}\ndjango/db/models/base.py:94|         for obj_name, obj in list(attrs.items()):\ndjango/db/models/base.py:95|             if _has_contribute_to_class(obj):\ndjango/db/models/base.py:96|                 contributable_attrs[obj_name] = obj\ndjango/db/models/base.py:97|             else:\ndjango/db/models/base.py:98|                 new_attrs[obj_name] = obj\ndjango/db/models/base.py:99|         new_class = super_new(cls, name, bases, new_attrs, **kwargs)\ndjango/db/models/base.py:100| \ndjango/db/models/base.py:101|         abstract = getattr(attr_meta, 'abstract', False)\ndjango/db/models/base.py:102|         meta = attr_meta or getattr(new_class, 'Meta', None)\ndjango/db/models/base.py:103|         base_meta = getattr(new_class, '_meta', None)\ndjango/db/models/base.py:104| \ndjango/db/models/base.py:105|         app_label = None\ndjango/db/models/base.py:106| \ndjango/db/models/base.py:107|         # Look for an application configuration to attach the model to.\ndjango/db/models/base.py:108|         app_config = apps.get_containing_app_config(module)\ndjango/db/models/base.py:109| \ndjango/db/models/base.py:110|         if getattr(meta, 'app_label', None) is None:\ndjango/db/models/base.py:111|             if app_config is None:\ndjango/db/models/base.py:112|                 if not abstract:\ndjango/db/models/base.py:113|                     raise RuntimeError(\ndjango/db/models/base.py:114|                         \"Model class %s.%s doesn't declare an explicit \"\ndjango/db/models/base.py:115|                         \"app_label and isn't in an application in \"\ndjango/db/models/base.py:116|                         \"INSTALLED_APPS.\" % (module, name)\ndjango/db/models/base.py:117|                     )\ndjango/db/models/base.py:118| \ndjango/db/models/base.py:119|             else:\ndjango/db/models/base.py:120|                 app_label = app_config.label\ndjango/db/models/base.py:121| \ndjango/db/models/base.py:122|         new_class.add_to_class('_meta', Options(meta, app_label))\ndjango/db/models/base.py:123|         if not abstract:\ndjango/db/models/base.py:124|             new_class.add_to_class(\ndjango/db/models/base.py:125|                 'DoesNotExist',\ndjango/db/models/base.py:126|                 subclass_exception(\ndjango/db/models/base.py:127|                     'DoesNotExist',\ndjango/db/models/base.py:128|                     tuple(\ndjango/db/models/base.py:129|                         x.DoesNotExist for x in parents if hasattr(x, '_meta') and not x._meta.abstract\ndjango/db/models/base.py:130|                     ) or (ObjectDoesNotExist,),\ndjango/db/models/base.py:131|                     module,\ndjango/db/models/base.py:132|                     attached_to=new_class))\ndjango/db/models/base.py:133|             new_class.add_to_class(\ndjango/db/models/base.py:134|                 'MultipleObjectsReturned',\ndjango/db/models/base.py:135|                 subclass_exception(\ndjango/db/models/base.py:136|                     'MultipleObjectsReturned',\ndjango/db/models/base.py:137|                     tuple(\ndjango/db/models/base.py:138|                         x.MultipleObjectsReturned for x in parents if hasattr(x, '_meta') and not x._meta.abstract\ndjango/db/models/base.py:139|                     ) or (MultipleObjectsReturned,),\ndjango/db/models/base.py:140|                     module,\ndjango/db/models/base.py:141|                     attached_to=new_class))\ndjango/db/models/base.py:142|             if base_meta and not base_meta.abstract:\ndjango/db/models/base.py:143|                 # Non-abstract child classes inherit some attributes from their\ndjango/db/models/base.py:144|                 # non-abstract parent (unless an ABC comes before it in the\ndjango/db/models/base.py:145|                 # method resolution order).\ndjango/db/models/base.py:146|                 if not hasattr(meta, 'ordering'):\ndjango/db/models/base.py:147|                     new_class._meta.ordering = base_meta.ordering\ndjango/db/models/base.py:148|                 if not hasattr(meta, 'get_latest_by'):\ndjango/db/models/base.py:149|                     new_class._meta.get_latest_by = base_meta.get_latest_by\ndjango/db/models/base.py:150| \ndjango/db/models/base.py:151|         is_proxy = new_class._meta.proxy\ndjango/db/models/base.py:152| \ndjango/db/models/base.py:153|         # If the model is a proxy, ensure that the base class\ndjango/db/models/base.py:154|         # hasn't been s"
+    },
+    {
+     "id": "C3",
+     "kind": "tool_result",
+     "tool": "get_source",
+     "tool_args": {
+      "file": "django/db/models/base.py",
+      "start": 190,
+      "end": 240
+     },
+     "content": "django/db/models/base.py:190|             new_class._meta.concrete_model = base._meta.concrete_model\ndjango/db/models/base.py:191|         else:\ndjango/db/models/base.py:192|             new_class._meta.concrete_model = new_class\ndjango/db/models/base.py:193| \ndjango/db/models/base.py:194|         # Collect the parent links for multi-table inheritance.\ndjango/db/models/base.py:195|         parent_links = {}\ndjango/db/models/base.py:196|         for base in reversed([new_class] + parents):\ndjango/db/models/base.py:197|             # Conceptually equivalent to `if base is Model`.\ndjango/db/models/base.py:198|             if not hasattr(base, '_meta'):\ndjango/db/models/base.py:199|                 continue\ndjango/db/models/base.py:200|             # Skip concrete parent classes.\ndjango/db/models/base.py:201|             if base != new_class and not base._meta.abstract:\ndjango/db/models/base.py:202|                 continue\ndjango/db/models/base.py:203|             # Locate OneToOneField instances.\ndjango/db/models/base.py:204|             # First pass: collect fields with parent_link=True\ndjango/db/models/base.py:205|             parent_link_count = 0\ndjango/db/models/base.py:206|             for field in base._meta.local_fields:\ndjango/db/models/base.py:207|                 if isinstance(field, OneToOneField) and field.remote_field.parent_link:\ndjango/db/models/base.py:208|                     parent_link_count += 1\ndjango/db/models/base.py:209|                     if parent_link_count > 1:\ndjango/db/models/base.py:210|                         raise ImproperlyConfigured(\ndjango/db/models/base.py:211|                             \"Multiple OneToOneFields with parent_link=True found in %s. \"\ndjango/db/models/base.py:212|                             \"Only one parent link is allowed.\" % base.__name__\ndjango/db/models/base.py:213|                         )\ndjango/db/models/base.py:214|                     related = resolve_relation(new_class, field.remote_field.model)\ndjango/db/models/base.py:215|                     parent_links[make_model_tuple(related)] = field\ndjango/db/models/base.py:216|             # Second pass: collect remaining fields only if no parent_link was found\ndjango/db/models/base.py:217|             for field in base._meta.local_fields:\ndjango/db/models/base.py:218|                 if isinstance(field, OneToOneField) and not field.remote_field.parent_link:\ndjango/db/models/base.py:219|                     related = resolve_relation(new_class, field.remote_field.model)\ndjango/db/models/base.py:220|                     if make_model_tuple(related) not in parent_links:\ndjango/db/models/base.py:221|                         parent_links[make_model_tuple(related)] = field\ndjango/db/models/base.py:222| \ndjango/db/models/base.py:223|         # Track fields inherited from base models.\ndjango/db/models/base.py:224|         inherited_attributes = set()\ndjango/db/models/base.py:225|         # Do the appropriate setup for any model parents.\ndjango/db/models/base.py:226|         for base in new_class.mro():\ndjango/db/models/base.py:227|             if base not in parents or not hasattr(base, '_meta'):\ndjango/db/models/base.py:228|                 # Things without _meta aren't functional models, so they're\ndjango/db/models/base.py:229|                 # uninteresting parents.\ndjango/db/models/base.py:230|                 inherited_attributes.update(base.__dict__)\ndjango/db/models/base.py:231|                 continue\ndjango/db/models/base.py:232| \ndjango/db/models/base.py:233|             parent_fields = base._meta.local_fields + base._meta.local_many_to_many\ndjango/db/models/base.py:234|             if not base._meta.abstract:\ndjango/db/models/base.py:235|                 # Check for clashes between locally declared fields and those\ndjango/db/models/base.py:236|                 # on the base classes.\ndjango/db/models/base.py:237|                 for field in parent_fields:\ndjango/db/models/base.py:238|                     if field.name in field_names:\ndjango/db/models/base.py:239|                         raise FieldError(\ndjango/db/models/base.py:240|                             'Local field %r in class %r clashes with field of '"
+    },
+    {
+     "id": "C9",
+     "kind": "tool_result",
+     "tool": "get_source",
+     "tool_args": {
+      "file": "tests/model_inheritance_regress/models.py",
+      "start": 1,
+      "end": 70
+     },
+     "content": "tests/model_inheritance_regress/models.py:1| import datetime\ntests/model_inheritance_regress/models.py:2| \ntests/model_inheritance_regress/models.py:3| from django.db import models\ntests/model_inheritance_regress/models.py:4| \ntests/model_inheritance_regress/models.py:5| \ntests/model_inheritance_regress/models.py:6| class Place(models.Model):\ntests/model_inheritance_regress/models.py:7|     name = models.CharField(max_length=50)\ntests/model_inheritance_regress/models.py:8|     address = models.CharField(max_length=80)\ntests/model_inheritance_regress/models.py:9| \ntests/model_inheritance_regress/models.py:10|     class Meta:\ntests/model_inheritance_regress/models.py:11|         ordering = ('name',)\ntests/model_inheritance_regress/models.py:12| \ntests/model_inheritance_regress/models.py:13|     def __str__(self):\ntests/model_inheritance_regress/models.py:14|         return \"%s the place\" % self.name\ntests/model_inheritance_regress/models.py:15| \ntests/model_inheritance_regress/models.py:16| \ntests/model_inheritance_regress/models.py:17| class Restaurant(Place):\ntests/model_inheritance_regress/models.py:18|     serves_hot_dogs = models.BooleanField(default=False)\ntests/model_inheritance_regress/models.py:19|     serves_pizza = models.BooleanField(default=False)\ntests/model_inheritance_regress/models.py:20| \ntests/model_inheritance_regress/models.py:21|     def __str__(self):\ntests/model_inheritance_regress/models.py:22|         return \"%s the restaurant\" % self.name\ntests/model_inheritance_regress/models.py:23| \ntests/model_inheritance_regress/models.py:24| \ntests/model_inheritance_regress/models.py:25| class ItalianRestaurant(Restaurant):\ntests/model_inheritance_regress/models.py:26|     serves_gnocchi = models.BooleanField(default=False)\ntests/model_inheritance_regress/models.py:27| \ntests/model_inheritance_regress/models.py:28|     def __str__(self):\ntests/model_inheritance_regress/models.py:29|         return \"%s the italian restaurant\" % self.name\ntests/model_inheritance_regress/models.py:30| \ntests/model_inheritance_regress/models.py:31| \ntests/model_inheritance_regress/models.py:32| class ParkingLot(Place):\ntests/model_inheritance_regress/models.py:33|     # An explicit link to the parent (we can control the attribute name).\ntests/model_inheritance_regress/models.py:34|     parent = models.OneToOneField(Place, models.CASCADE, primary_key=True, parent_link=True)\ntests/model_inheritance_regress/models.py:35|     capacity = models.IntegerField()\ntests/model_inheritance_regress/models.py:36| \ntests/model_inheritance_regress/models.py:37|     def __str__(self):\ntests/model_inheritance_regress/models.py:38|         return \"%s the parking lot\" % self.name\ntests/model_inheritance_regress/models.py:39| \ntests/model_inheritance_regress/models.py:40| \ntests/model_inheritance_regress/models.py:41| class ParkingLot3(Place):\ntests/model_inheritance_regress/models.py:42|     # The parent_link connector need not be the pk on the model.\ntests/model_inheritance_regress/models.py:43|     primary_key = models.AutoField(primary_key=True)\ntests/model_inheritance_regress/models.py:44|     parent = models.OneToOneField(Place, models.CASCADE, parent_link=True)\ntests/model_inheritance_regress/models.py:45| \ntests/model_inheritance_regress/models.py:46| \ntests/model_inheritance_regress/models.py:47| class ParkingLot4(models.Model):\ntests/model_inheritance_regress/models.py:48|     # Test parent_link connector can be discovered in abstract classes.\ntests/model_inheritance_regress/models.py:49|     parent = models.OneToOneField(Place, models.CASCADE, parent_link=True)\ntests/model_inheritance_regress/models.py:50| \ntests/model_inheritance_regress/models.py:51|     class Meta:\ntests/model_inheritance_regress/models.py:52|         abstract = True\ntests/model_inheritance_regress/models.py:53| \ntests/model_inheritance_regress/models.py:54| \ntests/model_inheritance_regress/models.py:55| class ParkingLot4A(ParkingLot4, Place):\ntests/model_inheritance_regress/models.py:56|     pass\ntests/model_inheritance_regress/models.py:57| \ntests/model_inheritance_regress/models.py:58| \ntests/model_inheritance_regress/models.py:59| class ParkingLot4B(Place, ParkingLot4):\ntests/model_inheritance_regress/models.py:60|     pass\ntests/model_inheritance_regress/models.py:61| \ntests/model_inheritance_regress/models.py:62| \ntests/model_inheritance_regress/models.py:63| class Supplier(models.Model):\ntests/model_inheritance_regress/models.py:64|     name = models.CharField(max_length=50)\ntests/model_inheritance_regress/models.py:65|     restaurant = models.ForeignKey(Restaurant, models.CASCADE)\ntests/model_inheritance_regress/models.py:66| \ntests/model_inheritance_regress/models.py:67|     def __str__(self):\ntests/model_inheritance_regress/models.py:68|         return self.name\ntests/model_inheritance_regress/models.py:69| \ntests/model_inheritance_regress/models.py:70|"
+    },
+    {
+     "id": "C10",
+     "kind": "tool_result",
+     "tool": "get_source",
+     "tool_args": {
+      "file": "tests/model_meta/models.py",
+      "start": 130,
+      "end": 175
+     },
+     "content": "tests/model_meta/models.py:130| \ntests/model_meta/models.py:131|     # ForeignKey to ProxyPerson\ntests/model_meta/models.py:132|     proxyperson = models.ForeignKey(ProxyPerson, models.CASCADE, related_name='relating_proxyperson')\ntests/model_meta/models.py:133|     proxyperson_hidden = models.ForeignKey(ProxyPerson, models.CASCADE, related_name='relating_proxyperson_hidden+')\ntests/model_meta/models.py:134| \ntests/model_meta/models.py:135|     # ManyToManyField to BasePerson\ntests/model_meta/models.py:136|     basepeople = models.ManyToManyField(BasePerson, related_name='relating_basepeople')\ntests/model_meta/models.py:137|     basepeople_hidden = models.ManyToManyField(BasePerson, related_name='+')\ntests/model_meta/models.py:138| \ntests/model_meta/models.py:139|     # ManyToManyField to Person\ntests/model_meta/models.py:140|     people = models.ManyToManyField(Person, related_name='relating_people')\ntests/model_meta/models.py:141|     people_hidden = models.ManyToManyField(Person, related_name='+')\ntests/model_meta/models.py:142| \ntests/model_meta/models.py:143| \ntests/model_meta/models.py:144| # ParentListTests models\ntests/model_meta/models.py:145| class CommonAncestor(models.Model):\ntests/model_meta/models.py:146|     pass\ntests/model_meta/models.py:147| \ntests/model_meta/models.py:148| \ntests/model_meta/models.py:149| class FirstParent(CommonAncestor):\ntests/model_meta/models.py:150|     first_ancestor = models.OneToOneField(CommonAncestor, models.CASCADE, primary_key=True, parent_link=True)\ntests/model_meta/models.py:151| \ntests/model_meta/models.py:152| \ntests/model_meta/models.py:153| class SecondParent(CommonAncestor):\ntests/model_meta/models.py:154|     second_ancestor = models.OneToOneField(CommonAncestor, models.CASCADE, primary_key=True, parent_link=True)\ntests/model_meta/models.py:155| \ntests/model_meta/models.py:156| \ntests/model_meta/models.py:157| class Child(FirstParent, SecondParent):\ntests/model_meta/models.py:158|     pass"
+    },
+    {
+     "id": "C23",
+     "kind": "tool_result",
+     "tool": "get_source",
+     "tool_args": {
+      "file": "django/db/models/options.py",
+      "start": 200,
+      "end": 270
+     },
+     "content": "django/db/models/options.py:200|                 raise TypeError(\"'class Meta' got invalid attribute(s): %s\" % ','.join(meta_attrs))\ndjango/db/models/options.py:201|         else:\ndjango/db/models/options.py:202|             self.verbose_name_plural = format_lazy('{}s', self.verbose_name)\ndjango/db/models/options.py:203|         del self.meta\ndjango/db/models/options.py:204| \ndjango/db/models/options.py:205|         # If the db_table wasn't provided, use the app_label + model_name.\ndjango/db/models/options.py:206|         if not self.db_table:\ndjango/db/models/options.py:207|             self.db_table = \"%s_%s\" % (self.app_label, self.model_name)\ndjango/db/models/options.py:208|             self.db_table = truncate_name(self.db_table, connection.ops.max_name_length())\ndjango/db/models/options.py:209| \ndjango/db/models/options.py:210|     def _format_names_with_class(self, cls, objs):\ndjango/db/models/options.py:211|         \"\"\"App label/class name interpolation for object names.\"\"\"\ndjango/db/models/options.py:212|         new_objs = []\ndjango/db/models/options.py:213|         for obj in objs:\ndjango/db/models/options.py:214|             obj = obj.clone()\ndjango/db/models/options.py:215|             obj.name = obj.name % {\ndjango/db/models/options.py:216|                 'app_label': cls._meta.app_label.lower(),\ndjango/db/models/options.py:217|                 'class': cls.__name__.lower(),\ndjango/db/models/options.py:218|             }\ndjango/db/models/options.py:219|             new_objs.append(obj)\ndjango/db/models/options.py:220|         return new_objs\ndjango/db/models/options.py:221| \ndjango/db/models/options.py:222|     def _prepare(self, model):\ndjango/db/models/options.py:223|         if self.order_with_respect_to:\ndjango/db/models/options.py:224|             # The app registry will not be ready at this point, so we cannot\ndjango/db/models/options.py:225|             # use get_field().\ndjango/db/models/options.py:226|             query = self.order_with_respect_to\ndjango/db/models/options.py:227|             try:\ndjango/db/models/options.py:228|                 self.order_with_respect_to = next(\ndjango/db/models/options.py:229|                     f for f in self._get_fields(reverse=False)\ndjango/db/models/options.py:230|                     if f.name == query or f.attname == query\ndjango/db/models/options.py:231|                 )\ndjango/db/models/options.py:232|             except StopIteration:\ndjango/db/models/options.py:233|                 raise FieldDoesNotExist(\"%s has no field named '%s'\" % (self.object_name, query))\ndjango/db/models/options.py:234| \ndjango/db/models/options.py:235|             self.ordering = ('_order',)\ndjango/db/models/options.py:236|             if not any(isinstance(field, OrderWrt) for field in model._meta.local_fields):\ndjango/db/models/options.py:237|                 model.add_to_class('_order', OrderWrt())\ndjango/db/models/options.py:238|         else:\ndjango/db/models/options.py:239|             self.order_with_respect_to = None\ndjango/db/models/options.py:240| \ndjango/db/models/options.py:241|         if self.pk is None:\ndjango/db/models/options.py:242|             if self.parents:\ndjango/db/models/options.py:243|                 # Promote the first parent link in lieu of adding yet another\ndjango/db/models/options.py:244|                 # field.\ndjango/db/models/options.py:245|                 field = next(iter(self.parents.values()))\ndjango/db/models/options.py:246|                 # Look for a local field with the same name as the\ndjango/db/models/options.py:247|                 # first parent link. If a local field has already been\ndjango/db/models/options.py:248|                 # created, use it instead of promoting the parent\ndjango/db/models/options.py:249|                 already_created = [fld for fld in self.local_fields if fld.name == field.name]\ndjango/db/models/options.py:250|                 if already_created:\ndjango/db/models/options.py:251|                     field = already_created[0]\ndjango/db/models/options.py:252|                 field.primary_key = True\ndjango/db/models/options.py:253|                 self.setup_pk(field)\ndjango/db/models/options.py:254|                 if not field.remote_field.parent_link:\ndjango/db/models/options.py:255|                     raise ImproperlyConfigured(\ndjango/db/models/options.py:256|                         'Add parent_link=True to %s.' % field,\ndjango/db/models/options.py:257|                     )\ndjango/db/models/options.py:258|             else:\ndjango/db/models/options.py:259|                 auto = AutoField(verbose_name='ID', primary_key=True, auto_created=True)\ndjango/db/models/options.py:260|                 model.add_to_class('id', auto)\ndjango/db/models/options.py:261| \ndjango/db/models/options.py:262|     def add_manager(self, manager):\ndjango/db/models/options.py:263|         self.local_managers.append(manager)\ndjango/db/models/options.py:264|         self._expire_cache()\ndjango/db/models/options.py:265| \ndjango/db/models/options.py:266|     def add_field(self, field, private=False):\ndjango/db/models/options.py:267|         # Insert the given field in the order in which it was created, using\ndjango/db/models/options.py:268|         # the \"creation_counter\" attribute of the field.\ndjango/db/models/options.py:269|         # Move many-to-many related fields from self.fields into\ndjango/db/models/options.py:270|         # self.many_to_many."
+    },
+    {
+     "id": "C25",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/grep_parent_link.py"
+     },
+     "content": "$ python /tmp/sdsl_work/grep_parent_link.py \nexit code: 0\n--- stdout ---\ntests/admin_utils/models.py:73:         parent_link=True,\ntests/admin_views/models.py:322:     media = models.OneToOneField(Media, models.CASCADE, primary_key=True, parent_link=True)\ntests/invalid_models_tests/test_models.py:1009:     def test_missing_parent_link(self):\ntests/invalid_models_tests/test_models.py:1010:         msg = 'Add parent_link=True to invalid_models_tests.ParkingLot.parent.'\ntests/migrations/test_base.py:250:                         parent_link=True,\ntests/model_forms/models.py:70:     article = models.OneToOneField(Article, models.CASCADE, parent_link=True)\ntests/model_formsets/models.py:150:     the_restaurant = models.OneToOneField(MexicanRestaurant, models.CASCADE, parent_link=True, primary_key=True)\ntests/model_inheritance/models.py:131:     parent = models.OneToOneField(Place, models.CASCADE, primary_key=True, parent_link=True)\ntests/model_inheritance/test_abstract_inheritance.py:290:             \"for parent_link to base class 'ConcreteParent' clashes with \"\ntests/model_inheritance/tests.py:162:     def test_abstract_parent_link(self):\ntests/model_inheritance/tests.py:167:             a = models.OneToOneField('A', parent_link=True, on_delete=models.CASCADE)\ntests/model_inheritance_regress/models.py:34:     parent = models.OneToOneField(Place, models.CASCADE, primary_key=True, parent_link=True)\ntests/model_inheritance_regress/models.py:42:     # The parent_link connector need not be the pk on the model.\ntests/model_inheritance_regress/models.py:44:     parent = models.OneToOneField(Place, models.CASCADE, parent_link=True)\ntests/model_inheritance_regress/models.py:48:     # Test parent_link connector can be discovered in abstract classes.\ntests/model_inheritance_regress/models.py:49:     parent = models.OneToOneField(Place, models.CASCADE, parent_link=True)\ntests/model_meta/models.py:150:     first_ancestor = models.OneToOneField(CommonAncestor, models.CASCADE, primary_key=True, parent_link=True)\ntests/model_meta/models.py:154:     second_ancestor = models.OneToOneField(CommonAncestor, models.CASCADE, primary_key=True, parent_link=True)\ntests/prefetch_related/models.py:26:     author = models.OneToOneField(Author, models.CASCADE, parent_link=True)\ntests/prefetch_related/models.py:61:     book = models.OneToOneField(Book, models.CASCADE, parent_link=True)\ntests/prefetch_related/tests.py:1069:     def test_parent_link_prefetch(self):\ntests/serializers/models/data.py:310:     parent = models.OneToOneField(BaseModel, models.CASCADE, parent_link=True)\nTOTAL 22\n\n--- stderr ---\n"
+    },
+    {
+     "id": "C27",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/ast_parent_link.py"
+     },
+     "content": "$ python /tmp/sdsl_work/ast_parent_link.py \nexit code: 1\n--- stdout ---\nclasses with >=2 parent_link=True OneToOneFields in the same class body:\ncount: 0\n\nclasses with >=2 OneToOneField declarations (any) in same body:\n\n--- stderr ---\nTraceback (most recent call last):\n  File \"/tmp/sdsl_work/ast_parent_link.py\", line 66, in <module>\n    o2o.append((stmt.lineno, ast.unparse(stmt)[:120]))\nAttributeError: module 'ast' has no attribute 'unparse'\n"
+    }
+   ],
+   "new_evidence_ids": [],
+   "errors": [],
+   "seconds": 115.4
+  },
+  {
+   "request": "In the candidate version, does the new ImproperlyConfigured(\"Multiple OneToOneFields with parent_link=True found in %s...\") check trigger for a model that inherits from two concrete models and declares both parent links explicitly, e.g. class C(A, B): a_ptr = OneToOneField(A, parent_link=True); b_ptr = OneToOneField(B, parent_link=True)? Please actually run this scenario against the candidate code (and the buggy code) and report the outcome for both.",
+   "ended_by": "report",
+   "rounds": 15,
+   "report": {
+    "summary": "Yes \u2014 the candidate's new check DOES trigger for a model that inherits from two concrete models and declares both parent links explicitly, and the buggy version does not.\n\nScenario run (script /tmp/sdsl_work/multi_parent_link.py, real Django code from each tree, `django.__file__` printed to confirm which tree was imported):\n- class A(models.Model); class B(models.Model); class C(A, B) with `a_ptr = OneToOneField(A, models.CASCADE, parent_link=True)` and `b_ptr = OneToOneField(B, models.CASCADE, parent_link=True)`.\n- CANDIDATE (/testbed): `ImproperlyConfigured: Multiple OneToOneFields with parent_link=True found in C. Only one parent link is allowed.` (raised at django/db/models/base.py:212).\n- BUGGY (/tmp/sdsl_work/buggy_repo): model builds fine; `_meta.parents` = {A: a_ptr, B: b_ptr}, `_meta.pk` = a_ptr.\n- Control scenario with the two parent links declared in the *parents* (Child(FirstParent, SecondParent), same shape as tests/model_meta/models.py:145-158): both candidate and buggy build OK with parents {FirstParent: firstparent_ptr, SecondParent: secondparent_ptr}.\n\nThe check also fires in the real test suite on the candidate, for a model that declares NO explicit parent_link fields: `python tests/runtests.py model_inheritance_regress --parallel 1` fails during test-database creation with `ImproperlyConfigured: Multiple OneToOneFields with parent_link=True found in Congressman. Only one parent link is allowed.` (traceback: django/db/migrations/state.py:307 render_multiple -> state.py:578 ModelState.render -> base.py:212). tests/model_inheritance_regress/models.py:229 is `class Congressman(Person, Politician)` with only `state = models.CharField(max_length=2)` in its body; the two parent links are auto-created (base.py:253-263 creates them with parent_link=True) and become explicit fields when the model is round-tripped through ModelState, so the class body seen by __new__ has two parent_link=True fields. Directly defining the same Congressman(Person, Politician) shape in a script builds OK on both trees (the failure is specific to the migration-state reconstruction path). Other suites run on the candidate: model_meta OK (25 tests), model_inheritance OK (46 tests), invalid_models_tests OK (195 tests, 4 skipped).",
+    "evidence_ids": [
+     "C30",
+     "C31",
+     "C3",
+     "C42",
+     "C45",
+     "C48",
+     "C49",
+     "C33",
+     "C40",
+     "C43",
+     "C10"
+    ],
+    "unclear": "The buggy-tree test run could not be executed cleanly: `python /tmp/sdsl_work/buggy_repo/tests/runtests.py model_inheritance_regress` still imported Django from /testbed (\"Testing against Django installed in '/testbed/django'\") and then errored with `TypeError: 'NoneType' object is not iterable` in build_suite, so there is no buggy-tree test-suite result for model_inheritance_regress; the buggy-vs-candidate comparison for the two-concrete-parents scenario comes from the standalone scripts (C30/C31), which do import the correct tree. Also, the auto-created-parent-link script (C48/C49) crashed on a print of `f.remote_field.parent_link` for a non-relational field after successfully building the model, so it only shows the model built, not the field list."
+   },
+   "summary": "Yes \u2014 the candidate's new check DOES trigger for a model that inherits from two concrete models and declares both parent links explicitly, and the buggy version does not.\n\nScenario run (script /tmp/sdsl_work/multi_parent_link.py, real Django code from each tree, `django.__file__` printed to confirm which tree was imported):\n- class A(models.Model); class B(models.Model); class C(A, B) with `a_ptr = OneToOneField(A, models.CASCADE, parent_link=True)` and `b_ptr = OneToOneField(B, models.CASCADE, parent_link=True)`.\n- CANDIDATE (/testbed): `ImproperlyConfigured: Multiple OneToOneFields with parent_link=True found in C. Only one parent link is allowed.` (raised at django/db/models/base.py:212).\n- BUGGY (/tmp/sdsl_work/buggy_repo): model builds fine; `_meta.parents` = {A: a_ptr, B: b_ptr}, `_meta.pk` = a_ptr.\n- Control scenario with the two parent links declared in the *parents* (Child(FirstParent, SecondParent), same shape as tests/model_meta/models.py:145-158): both candidate and buggy build OK with parents {FirstParent: firstparent_ptr, SecondParent: secondparent_ptr}.\n\nThe check also fires in the real test suite on the candidate, for a model that declares NO explicit parent_link fields: `python tests/runtests.py model_inheritance_regress --parallel 1` fails during test-database creation with `ImproperlyConfigured: Multiple OneToOneFields with parent_link=True found in Congressman. Only one parent link is allowed.` (traceback: django/db/migrations/state.py:307 render_multiple -> state.py:578 ModelState.render -> base.py:212). tests/model_inheritance_regress/models.py:229 is `class Congressman(Person, Politician)` with only `state = models.CharField(max_length=2)` in its body; the two parent links are auto-created (base.py:253-263 creates them with parent_link=True) and become explicit fields when the model is round-tripped through ModelState, so the class body seen by __new__ has two parent_link=True fields. Directly defining the same Congressman(Person, Politician) shape in a script builds OK on both trees (the failure is specific to the migration-state reconstruction path). Other suites run on the candidate: model_meta OK (25 tests), model_inheritance OK (46 tests), invalid_models_tests OK (195 tests, 4 skipped).",
+   "unclear": "The buggy-tree test run could not be executed cleanly: `python /tmp/sdsl_work/buggy_repo/tests/runtests.py model_inheritance_regress` still imported Django from /testbed (\"Testing against Django installed in '/testbed/django'\") and then errored with `TypeError: 'NoneType' object is not iterable` in build_suite, so there is no buggy-tree test-suite result for model_inheritance_regress; the buggy-vs-candidate comparison for the two-concrete-parents scenario comes from the standalone scripts (C30/C31), which do import the correct tree. Also, the auto-created-parent-link script (C48/C49) crashed on a print of `f.remote_field.parent_link` for a non-relational field after successfully building the model, so it only shows the model built, not the field list.",
+   "evidence": [
+    {
+     "id": "C3",
+     "kind": "tool_result",
+     "tool": "get_source",
+     "tool_args": {
+      "file": "django/db/models/base.py",
+      "start": 190,
+      "end": 240
+     },
+     "content": "django/db/models/base.py:190|             new_class._meta.concrete_model = base._meta.concrete_model\ndjango/db/models/base.py:191|         else:\ndjango/db/models/base.py:192|             new_class._meta.concrete_model = new_class\ndjango/db/models/base.py:193| \ndjango/db/models/base.py:194|         # Collect the parent links for multi-table inheritance.\ndjango/db/models/base.py:195|         parent_links = {}\ndjango/db/models/base.py:196|         for base in reversed([new_class] + parents):\ndjango/db/models/base.py:197|             # Conceptually equivalent to `if base is Model`.\ndjango/db/models/base.py:198|             if not hasattr(base, '_meta'):\ndjango/db/models/base.py:199|                 continue\ndjango/db/models/base.py:200|             # Skip concrete parent classes.\ndjango/db/models/base.py:201|             if base != new_class and not base._meta.abstract:\ndjango/db/models/base.py:202|                 continue\ndjango/db/models/base.py:203|             # Locate OneToOneField instances.\ndjango/db/models/base.py:204|             # First pass: collect fields with parent_link=True\ndjango/db/models/base.py:205|             parent_link_count = 0\ndjango/db/models/base.py:206|             for field in base._meta.local_fields:\ndjango/db/models/base.py:207|                 if isinstance(field, OneToOneField) and field.remote_field.parent_link:\ndjango/db/models/base.py:208|                     parent_link_count += 1\ndjango/db/models/base.py:209|                     if parent_link_count > 1:\ndjango/db/models/base.py:210|                         raise ImproperlyConfigured(\ndjango/db/models/base.py:211|                             \"Multiple OneToOneFields with parent_link=True found in %s. \"\ndjango/db/models/base.py:212|                             \"Only one parent link is allowed.\" % base.__name__\ndjango/db/models/base.py:213|                         )\ndjango/db/models/base.py:214|                     related = resolve_relation(new_class, field.remote_field.model)\ndjango/db/models/base.py:215|                     parent_links[make_model_tuple(related)] = field\ndjango/db/models/base.py:216|             # Second pass: collect remaining fields only if no parent_link was found\ndjango/db/models/base.py:217|             for field in base._meta.local_fields:\ndjango/db/models/base.py:218|                 if isinstance(field, OneToOneField) and not field.remote_field.parent_link:\ndjango/db/models/base.py:219|                     related = resolve_relation(new_class, field.remote_field.model)\ndjango/db/models/base.py:220|                     if make_model_tuple(related) not in parent_links:\ndjango/db/models/base.py:221|                         parent_links[make_model_tuple(related)] = field\ndjango/db/models/base.py:222| \ndjango/db/models/base.py:223|         # Track fields inherited from base models.\ndjango/db/models/base.py:224|         inherited_attributes = set()\ndjango/db/models/base.py:225|         # Do the appropriate setup for any model parents.\ndjango/db/models/base.py:226|         for base in new_class.mro():\ndjango/db/models/base.py:227|             if base not in parents or not hasattr(base, '_meta'):\ndjango/db/models/base.py:228|                 # Things without _meta aren't functional models, so they're\ndjango/db/models/base.py:229|                 # uninteresting parents.\ndjango/db/models/base.py:230|                 inherited_attributes.update(base.__dict__)\ndjango/db/models/base.py:231|                 continue\ndjango/db/models/base.py:232| \ndjango/db/models/base.py:233|             parent_fields = base._meta.local_fields + base._meta.local_many_to_many\ndjango/db/models/base.py:234|             if not base._meta.abstract:\ndjango/db/models/base.py:235|                 # Check for clashes between locally declared fields and those\ndjango/db/models/base.py:236|                 # on the base classes.\ndjango/db/models/base.py:237|                 for field in parent_fields:\ndjango/db/models/base.py:238|                     if field.name in field_names:\ndjango/db/models/base.py:239|                         raise FieldError(\ndjango/db/models/base.py:240|                             'Local field %r in class %r clashes with field of '"
+    },
+    {
+     "id": "C10",
+     "kind": "tool_result",
+     "tool": "get_source",
+     "tool_args": {
+      "file": "tests/model_meta/models.py",
+      "start": 130,
+      "end": 175
+     },
+     "content": "tests/model_meta/models.py:130| \ntests/model_meta/models.py:131|     # ForeignKey to ProxyPerson\ntests/model_meta/models.py:132|     proxyperson = models.ForeignKey(ProxyPerson, models.CASCADE, related_name='relating_proxyperson')\ntests/model_meta/models.py:133|     proxyperson_hidden = models.ForeignKey(ProxyPerson, models.CASCADE, related_name='relating_proxyperson_hidden+')\ntests/model_meta/models.py:134| \ntests/model_meta/models.py:135|     # ManyToManyField to BasePerson\ntests/model_meta/models.py:136|     basepeople = models.ManyToManyField(BasePerson, related_name='relating_basepeople')\ntests/model_meta/models.py:137|     basepeople_hidden = models.ManyToManyField(BasePerson, related_name='+')\ntests/model_meta/models.py:138| \ntests/model_meta/models.py:139|     # ManyToManyField to Person\ntests/model_meta/models.py:140|     people = models.ManyToManyField(Person, related_name='relating_people')\ntests/model_meta/models.py:141|     people_hidden = models.ManyToManyField(Person, related_name='+')\ntests/model_meta/models.py:142| \ntests/model_meta/models.py:143| \ntests/model_meta/models.py:144| # ParentListTests models\ntests/model_meta/models.py:145| class CommonAncestor(models.Model):\ntests/model_meta/models.py:146|     pass\ntests/model_meta/models.py:147| \ntests/model_meta/models.py:148| \ntests/model_meta/models.py:149| class FirstParent(CommonAncestor):\ntests/model_meta/models.py:150|     first_ancestor = models.OneToOneField(CommonAncestor, models.CASCADE, primary_key=True, parent_link=True)\ntests/model_meta/models.py:151| \ntests/model_meta/models.py:152| \ntests/model_meta/models.py:153| class SecondParent(CommonAncestor):\ntests/model_meta/models.py:154|     second_ancestor = models.OneToOneField(CommonAncestor, models.CASCADE, primary_key=True, parent_link=True)\ntests/model_meta/models.py:155| \ntests/model_meta/models.py:156| \ntests/model_meta/models.py:157| class Child(FirstParent, SecondParent):\ntests/model_meta/models.py:158|     pass"
+    },
+    {
+     "id": "C30",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/multi_parent_link.py",
+      "args": [
+       "/testbed"
+      ]
+     },
+     "content": "$ python /tmp/sdsl_work/multi_parent_link.py /testbed\nexit code: 0\n--- stdout ---\ndjango from: /testbed/django/__init__.py\n--- C(A, B) with a_ptr and b_ptr both parent_link=True in C body\n  ImproperlyConfigured: Multiple OneToOneFields with parent_link=True found in C. Only one parent link is allowed.\n--- Child(FirstParent, SecondParent) with links declared in the parents\n  OK, model built: <class '__main__.scenario_two_concrete_parents_links_in_parents.<locals>.Child'>\n  _meta.parents: {<class '__main__.scenario_two_concrete_parents_links_in_parents.<locals>.FirstParent'>: <django.db.models.fields.related.OneToOneField: firstparent_ptr>, <class '__main__.scenario_two_concrete_parents_links_in_parents.<locals>.SecondParent'>: <django.db.models.fields.related.OneToOneField: secondparent_ptr>}\n  pk: <django.db.models.fields.related.OneToOneField: firstparent_ptr>\n\n--- stderr ---\n"
+    },
+    {
+     "id": "C31",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/tmp/sdsl_work/buggy_repo"
+      ],
+      "script": "/tmp/sdsl_work/multi_parent_link.py"
+     },
+     "content": "$ python /tmp/sdsl_work/multi_parent_link.py /tmp/sdsl_work/buggy_repo\nexit code: 0\n--- stdout ---\ndjango from: /tmp/sdsl_work/buggy_repo/django/__init__.py\n--- C(A, B) with a_ptr and b_ptr both parent_link=True in C body\n  OK, model built: <class '__main__.scenario_two_concrete_parents_explicit_links.<locals>.C'>\n  _meta.parents: {<class '__main__.scenario_two_concrete_parents_explicit_links.<locals>.A'>: <django.db.models.fields.related.OneToOneField: a_ptr>, <class '__main__.scenario_two_concrete_parents_explicit_links.<locals>.B'>: <django.db.models.fields.related.OneToOneField: b_ptr>}\n  pk: <django.db.models.fields.related.OneToOneField: a_ptr>\n--- Child(FirstParent, SecondParent) with links declared in the parents\n  OK, model built: <class '__main__.scenario_two_concrete_parents_links_in_parents.<locals>.Child'>\n  _meta.parents: {<class '__main__.scenario_two_concrete_parents_links_in_parents.<locals>.FirstParent'>: <django.db.models.fields.related.OneToOneField: firstparent_ptr>, <class '__main__.scenario_two_concrete_parents_links_in_parents.<locals>.SecondParent'>: <django.db.models.fields.related.OneToOneField: secondparent_ptr>}\n  pk: <django.db.models.fields.related.OneToOneField: firstparent_ptr>\n\n--- stderr ---\n"
+    },
+    {
+     "id": "C33",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "model_meta",
+       "--parallel",
+       "1"
+      ],
+      "script": "tests/runtests.py",
+      "timeout": 600
+     },
+     "content": "$ python tests/runtests.py model_meta --parallel 1\nexit code: 0\n--- stdout ---\nTesting against Django installed in '/testbed/django'\nSystem check identified no issues (0 silenced).\n\n--- stderr ---\n.........................\n----------------------------------------------------------------------\nRan 25 tests in 0.003s\n\nOK\n"
+    },
+    {
+     "id": "C40",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "model_inheritance",
+       "--parallel",
+       "1"
+      ],
+      "script": "tests/runtests.py",
+      "timeout": 600
+     },
+     "content": "$ python tests/runtests.py model_inheritance --parallel 1\nexit code: 0\n--- stdout ---\nTesting against Django installed in '/testbed/django'\nSystem check identified no issues (0 silenced).\n\n--- stderr ---\nCreating test database for alias 'default'...\n..............................................\n----------------------------------------------------------------------\nRan 46 tests in 0.060s\n\nOK\nDestroying test database for alias 'default'...\n"
+    },
+    {
+     "id": "C42",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "model_inheritance_regress",
+       "--parallel",
+       "1"
+      ],
+      "script": "tests/runtests.py",
+      "timeout": 600
+     },
+     "content": "$ python tests/runtests.py model_inheritance_regress --parallel 1\nexit code: 1\n--- stdout ---\nTesting against Django installed in '/testbed/django'\n\n--- stderr ---\nCreating test database for alias 'default'...\nTraceback (most recent call last):\n  File \"tests/runtests.py\", line 571, in <module>\n    options.start_at, options.start_after, options.pdb, options.buffer,\n  File \"tests/runtests.py\", line 309, in django_tests\n    extra_tests=extra_tests,\n  File \"/testbed/django/test/runner.py\", line 695, in run_tests\n    old_config = self.setup_databases(aliases=databases)\n  File \"/testbed/django/test/runner.py\", line 616, in setup_databases\n    self.parallel, **kwargs\n  File \"/testbed/django/test/utils.py\", line 173, in setup_databases\n    serialize=connection.settings_dict['TEST'].get('SERIALIZE', True),\n  File \"/testbed/django/db/backends/base/creation.py\", line 73, in create_test_db\n    run_syncdb=True,\n  File \"/testbed/django/core/management/__init__.py\", line 168, in call_command\n    return command.execute(*args, **defaults)\n  File \"/testbed/django/core/management/base.py\", line 369, in execute\n    output = self.handle(*args, **options)\n  File \"/testbed/django/core/management/base.py\", line 83, in wrapped\n    res = handle_func(*args, **kwargs)\n  File \"/testbed/django/core/management/commands/migrate.py\", line 250, in handle\n    ModelState.from_model(apps.get_model(*model)) for model in model_keys\n  File \"/testbed/django/db/migrations/state.py\", line 307, in render_multiple\n    model.render(self)\n  File \"/testbed/django/db/migrations/state.py\", line 578, in render\n    return type(self.name, bases, body)\n  File \"/testbed/django/db/models/base.py\", line 212, in __new__\n    \"Only one parent link is allowed.\" % base.__name__\ndjango.core.exceptions.ImproperlyConfigured: Multiple OneToOneFields with parent_link=True found in Congressman. Only one parent link is allowed.\n"
+    },
+    {
+     "id": "C43",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "invalid_models_tests",
+       "--parallel",
+       "1"
+      ],
+      "script": "tests/runtests.py",
+      "timeout": 600
+     },
+     "content": "$ python tests/runtests.py invalid_models_tests --parallel 1\nexit code: 0\n--- stdout ---\nTesting against Django installed in '/testbed/django'\nSystem check identified no issues (0 silenced).\n\n--- stderr ---\nCreating test database for alias 'default'...\ns.......s...s.................................................................................s....................................................................................................\n----------------------------------------------------------------------\nRan 195 tests in 0.210s\n\nOK (skipped=4)\nDestroying test database for alias 'default'...\n"
+    },
+    {
+     "id": "C45",
+     "kind": "tool_result",
+     "tool": "get_source",
+     "tool_args": {
+      "end": 235,
+      "file": "tests/model_inheritance_regress/models.py",
+      "start": 200
+     },
+     "content": "tests/model_inheritance_regress/models.py:200|     name = models.CharField(max_length=128)\ntests/model_inheritance_regress/models.py:201| \ntests/model_inheritance_regress/models.py:202|     class Meta:\ntests/model_inheritance_regress/models.py:203|         abstract = True\ntests/model_inheritance_regress/models.py:204| \ntests/model_inheritance_regress/models.py:205| \ntests/model_inheritance_regress/models.py:206| class BusStation(Station):\ntests/model_inheritance_regress/models.py:207|     inbound = models.BooleanField(default=False)\ntests/model_inheritance_regress/models.py:208| \ntests/model_inheritance_regress/models.py:209| \ntests/model_inheritance_regress/models.py:210| class TrainStation(Station):\ntests/model_inheritance_regress/models.py:211|     zone = models.IntegerField()\ntests/model_inheritance_regress/models.py:212| \ntests/model_inheritance_regress/models.py:213| \ntests/model_inheritance_regress/models.py:214| class User(models.Model):\ntests/model_inheritance_regress/models.py:215|     username = models.CharField(max_length=30, unique=True)\ntests/model_inheritance_regress/models.py:216| \ntests/model_inheritance_regress/models.py:217| \ntests/model_inheritance_regress/models.py:218| class Profile(User):\ntests/model_inheritance_regress/models.py:219|     profile_id = models.AutoField(primary_key=True)\ntests/model_inheritance_regress/models.py:220|     extra = models.CharField(max_length=30, blank=True)\ntests/model_inheritance_regress/models.py:221| \ntests/model_inheritance_regress/models.py:222| \ntests/model_inheritance_regress/models.py:223| # Check concrete + concrete -> concrete -> concrete\ntests/model_inheritance_regress/models.py:224| class Politician(models.Model):\ntests/model_inheritance_regress/models.py:225|     politician_id = models.AutoField(primary_key=True)\ntests/model_inheritance_regress/models.py:226|     title = models.CharField(max_length=50)\ntests/model_inheritance_regress/models.py:227| \ntests/model_inheritance_regress/models.py:228| \ntests/model_inheritance_regress/models.py:229| class Congressman(Person, Politician):\ntests/model_inheritance_regress/models.py:230|     state = models.CharField(max_length=2)\ntests/model_inheritance_regress/models.py:231| \ntests/model_inheritance_regress/models.py:232| \ntests/model_inheritance_regress/models.py:233| class Senator(Congressman):\ntests/model_inheritance_regress/models.py:234|     pass"
+    },
+    {
+     "id": "C48",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/testbed"
+      ],
+      "script": "/tmp/sdsl_work/auto_parent_link.py"
+     },
+     "content": "$ python /tmp/sdsl_work/auto_parent_link.py /testbed\nexit code: 1\n--- stdout ---\ndjango from: /testbed/django/__init__.py\n--- Congressman(Person, Politician) with auto-created parent links\n  OK, model built: <class '__main__.scenario_auto_created_links.<locals>.Congressman'>\n\n--- stderr ---\nTraceback (most recent call last):\n  File \"/tmp/sdsl_work/auto_parent_link.py\", line 53, in <module>\n    print('  local_fields:', [(f.name, f.remote_field.parent_link) for f in cls._meta.local_fields])\n  File \"/tmp/sdsl_work/auto_parent_link.py\", line 53, in <listcomp>\n    print('  local_fields:', [(f.name, f.remote_field.parent_link) for f in cls._meta.local_fields])\nAttributeError: 'NoneType' object has no attribute 'parent_link'\n"
+    },
+    {
+     "id": "C49",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/tmp/sdsl_work/buggy_repo"
+      ],
+      "script": "/tmp/sdsl_work/auto_parent_link.py"
+     },
+     "content": "$ python /tmp/sdsl_work/auto_parent_link.py /tmp/sdsl_work/buggy_repo\nexit code: 1\n--- stdout ---\ndjango from: /tmp/sdsl_work/buggy_repo/django/__init__.py\n--- Congressman(Person, Politician) with auto-created parent links\n  OK, model built: <class '__main__.scenario_auto_created_links.<locals>.Congressman'>\n\n--- stderr ---\nTraceback (most recent call last):\n  File \"/tmp/sdsl_work/auto_parent_link.py\", line 53, in <module>\n    print('  local_fields:', [(f.name, f.remote_field.parent_link) for f in cls._meta.local_fields])\n  File \"/tmp/sdsl_work/auto_parent_link.py\", line 53, in <listcomp>\n    print('  local_fields:', [(f.name, f.remote_field.parent_link) for f in cls._meta.local_fields])\nAttributeError: 'NoneType' object has no attribute 'parent_link'\n"
+    }
+   ],
+   "new_evidence_ids": [],
+   "errors": [],
+   "seconds": 62.7
+  },
+  {
+   "request": "Run the model_inheritance_regress test suite against the BUGGY tree (e.g. `cd /tmp/sdsl_work/buggy_repo && PYTHONPATH=/tmp/sdsl_work/buggy_repo python tests/runtests.py model_inheritance_regress --parallel 1`), and confirm which django is imported. Report exit code and whether it passes. Also, on the candidate, run the same suite and confirm the ImproperlyConfigured failure. Additionally, check whether the candidate's new check also breaks other suites that serialize models with multiple parent links (e.g. run `python tests/runtests.py model_inheritance --parallel 1` and `python tests/runtests.py migrations --parallel 1` on candidate) \u2014 report any ImproperlyConfigured 'Multiple OneToOneFields with parent_link=True' errors.",
+   "ended_by": "report",
+   "rounds": 8,
+   "report": {
+    "evidence_ids": [
+     "E1",
+     "E2",
+     "E3",
+     "E4",
+     "E5",
+     "E6",
+     "E7",
+     "C3",
+     "C30",
+     "C31"
+    ],
+    "summary": "BUGGY tree, model_inheritance_regress: PASSES. Run via /tmp/sdsl_work/run_buggy_suite2.py (inserts /tmp/sdsl_work/buggy_repo and its tests dir on sys.path, chdirs to the repo, then runpy's tests/runtests.py with args `model_inheritance_regress --parallel 1`). Output confirms \"Testing against Django installed in '/tmp/sdsl_work/buggy_repo/django'\"; exit code 0; \"Ran 30 tests ... OK (expected failures=1)\". (A first attempt without the tests dir on sys.path failed with ModuleNotFoundError: No module named 'test_sqlite' before any test ran; a direct `python /tmp/sdsl_work/buggy_repo/tests/runtests.py` invocation imported /testbed's Django, so the runpy wrapper was used.)\n\nCANDIDATE tree, model_inheritance_regress: FAILS. `python tests/runtests.py model_inheritance_regress --parallel 1` -> \"Testing against Django installed in '/testbed/django'\", exit code 1, crash during test-database creation: `django.core.exceptions.ImproperlyConfigured: Multiple OneToOneFields with parent_link=True found in Congressman. Only one parent link is allowed.` raised at django/db/models/base.py:212, reached via django/core/management/commands/migrate.py:250 -> django/db/migrations/state.py:307 render_multiple -> state.py:578 ModelState.render. The offending model, tests/model_inheritance_regress/models.py:229 `class Congressman(Person, Politician)`, declares no parent_link fields itself (only `state = models.CharField(max_length=2)`); the two parent links are auto-created (base.py:253-263) and appear as explicit parent_link=True fields when the model is serialized/rendered through ModelState.\n\nCANDIDATE tree, model_inheritance: PASSES \u2014 exit code 0, \"Ran 46 tests ... OK\", no ImproperlyConfigured.\n\nCANDIDATE tree, migrations: FAILS \u2014 exit code 1, \"Ran 522 tests ... FAILED (errors=1)\": `ERROR: test_render_model_with_multiple_inheritance (migrations.test_state.StateTests)` at tests/migrations/test_state.py:450 `ModelState.from_model(FooBar).render(apps)` -> state.py:578 -> base.py:212, `ImproperlyConfigured: Multiple OneToOneFields with parent_link=True found in FooBar. Only one parent link is allowed.` FooBar is `class FooBar(Foo, Bar)` (two concrete parents, no explicit parent_link fields).\n\nBUGGY tree, migrations: PASSES \u2014 exit code 0, \"Ran 522 tests ... OK\", same suite that errors on the candidate.\n\nSo the candidate's new check breaks two suites that serialize models with multiple parent links (model_inheritance_regress at DB setup, and migrations/test_state), while the buggy tree passes both.",
+    "unclear": "The buggy-tree runs had to be driven through a runpy wrapper because `python /tmp/sdsl_work/buggy_repo/tests/runtests.py ...` still imported /testbed's Django (it printed \"Testing against Django installed in '/testbed/django'\" and then failed with TypeError: 'NoneType' object is not iterable in build_suite), and without the tests dir on sys.path the settings module 'test_sqlite' could not be imported. The wrapper runs the buggy repo's own runtests.py with the buggy repo first on sys.path, and the printed \"Testing against Django installed in '/tmp/sdsl_work/buggy_repo/django'\" confirms the correct tree. I did not run the full test suite, only the three suites requested."
+   },
+   "summary": "BUGGY tree, model_inheritance_regress: PASSES. Run via /tmp/sdsl_work/run_buggy_suite2.py (inserts /tmp/sdsl_work/buggy_repo and its tests dir on sys.path, chdirs to the repo, then runpy's tests/runtests.py with args `model_inheritance_regress --parallel 1`). Output confirms \"Testing against Django installed in '/tmp/sdsl_work/buggy_repo/django'\"; exit code 0; \"Ran 30 tests ... OK (expected failures=1)\". (A first attempt without the tests dir on sys.path failed with ModuleNotFoundError: No module named 'test_sqlite' before any test ran; a direct `python /tmp/sdsl_work/buggy_repo/tests/runtests.py` invocation imported /testbed's Django, so the runpy wrapper was used.)\n\nCANDIDATE tree, model_inheritance_regress: FAILS. `python tests/runtests.py model_inheritance_regress --parallel 1` -> \"Testing against Django installed in '/testbed/django'\", exit code 1, crash during test-database creation: `django.core.exceptions.ImproperlyConfigured: Multiple OneToOneFields with parent_link=True found in Congressman. Only one parent link is allowed.` raised at django/db/models/base.py:212, reached via django/core/management/commands/migrate.py:250 -> django/db/migrations/state.py:307 render_multiple -> state.py:578 ModelState.render. The offending model, tests/model_inheritance_regress/models.py:229 `class Congressman(Person, Politician)`, declares no parent_link fields itself (only `state = models.CharField(max_length=2)`); the two parent links are auto-created (base.py:253-263) and appear as explicit parent_link=True fields when the model is serialized/rendered through ModelState.\n\nCANDIDATE tree, model_inheritance: PASSES \u2014 exit code 0, \"Ran 46 tests ... OK\", no ImproperlyConfigured.\n\nCANDIDATE tree, migrations: FAILS \u2014 exit code 1, \"Ran 522 tests ... FAILED (errors=1)\": `ERROR: test_render_model_with_multiple_inheritance (migrations.test_state.StateTests)` at tests/migrations/test_state.py:450 `ModelState.from_model(FooBar).render(apps)` -> state.py:578 -> base.py:212, `ImproperlyConfigured: Multiple OneToOneFields with parent_link=True found in FooBar. Only one parent link is allowed.` FooBar is `class FooBar(Foo, Bar)` (two concrete parents, no explicit parent_link fields).\n\nBUGGY tree, migrations: PASSES \u2014 exit code 0, \"Ran 522 tests ... OK\", same suite that errors on the candidate.\n\nSo the candidate's new check breaks two suites that serialize models with multiple parent links (model_inheritance_regress at DB setup, and migrations/test_state), while the buggy tree passes both.",
+   "unclear": "The buggy-tree runs had to be driven through a runpy wrapper because `python /tmp/sdsl_work/buggy_repo/tests/runtests.py ...` still imported /testbed's Django (it printed \"Testing against Django installed in '/testbed/django'\" and then failed with TypeError: 'NoneType' object is not iterable in build_suite), and without the tests dir on sys.path the settings module 'test_sqlite' could not be imported. The wrapper runs the buggy repo's own runtests.py with the buggy repo first on sys.path, and the printed \"Testing against Django installed in '/tmp/sdsl_work/buggy_repo/django'\" confirms the correct tree. I did not run the full test suite, only the three suites requested.",
+   "evidence": [
+    {
+     "id": "E1",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C53",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/run_buggy_suite2.py",
+      "timeout": 900
+     },
+     "content": "Testing against Django installed in '/tmp/sdsl_work/buggy_repo/django'\nSystem check identified no issues (0 silenced).\nCreating test database for alias 'default'...\n............x.................\n----------------------------------------------------------------------\nRan 30 tests in 0.073s\n\nOK (expected failures=1)\nDestroying test database for alias 'default'...",
+     "note": "BUGGY tree, model_inheritance_regress: exit code 0, suite passes (30 tests, 1 expected failure). Confirmed Django imported from /tmp/sdsl_work/buggy_repo/django. Run via /tmp/sdsl_work/run_buggy_suite2.py which inserts the buggy repo and its tests dir on sys.path and chdirs there.",
+     "round": 8,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E2",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C54",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "model_inheritance_regress",
+       "--parallel",
+       "1"
+      ],
+      "script": "tests/runtests.py",
+      "timeout": 900
+     },
+     "content": "Testing against Django installed in '/testbed/django'\n\n--- stderr ---\nCreating test database for alias 'default'...\nTraceback (most recent call last):\n  File \"tests/runtests.py\", line 571, in <module>\n    options.start_at, options.start_after, options.pdb, options.buffer,\n  File \"tests/runtests.py\", line 309, in django_tests\n    extra_tests=extra_tests,\n  File \"/testbed/django/test/runner.py\", line 695, in run_tests\n    old_config = self.setup_databases(aliases=databases)\n  File \"/testbed/django/test/runner.py\", line 616, in setup_databases\n    self.parallel, **kwargs\n  File \"/testbed/django/test/utils.py\", line 173, in setup_databases\n    serialize=connection.settings_dict['TEST'].get('SERIALIZE', True),\n  File \"/testbed/django/db/backends/base/creation.py\", line 73, in create_test_db\n    run_syncdb=True,\n  File \"/testbed/django/core/management/__init__.py\", line 168, in call_command\n    return command.execute(*args, **defaults)\n  File \"/testbed/django/core/management/base.py\", line 369, in execute\n    output = self.handle(*args, **options)\n  File \"/testbed/django/core/management/base.py\", line 83, in wrapped\n    res = handle_func(*args, **kwargs)\n  File \"/testbed/django/core/management/commands/migrate.py\", line 250, in handle\n    ModelState.from_model(apps.get_model(*model)) for model in model_keys\n  File \"/testbed/django/db/migrations/state.py\", line 307, in render_multiple\n    model.render(self)\n  File \"/testbed/django/db/migrations/state.py\", line 578, in render\n    return type(self.name, bases, body)\n  File \"/testbed/django/db/models/base.py\", line 212, in __new__\n    \"Only one parent link is allowed.\" % base.__name__\ndjango.core.exceptions.ImproperlyConfigured: Multiple OneToOneFields with parent_link=True found in Congressman. Only one parent link is allowed.",
+     "note": "CANDIDATE tree, model_inheritance_regress: exit code 1, fails during test-database creation with the new ImproperlyConfigured message for model Congressman (raised at django/db/models/base.py:212 via ModelState.render).",
+     "round": 8,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E3",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C55",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "migrations",
+       "--parallel",
+       "1"
+      ],
+      "script": "tests/runtests.py",
+      "timeout": 1800
+     },
+     "content": "Testing against Django installed in '/testbed/django'\nSystem check identified no issues (0 silenced).\n\n--- stderr ---\nCreating test database for alias 'default'...\nCreating test database for alias 'other'...\n.......................................................................................................................................................................................................................................................................................................................................................................................................................................................................................E..................................................\n======================================================================\nERROR: test_render_model_with_multiple_inheritance (migrations.test_state.StateTests)\nTraceback (most recent call last):\n  File \"/testbed/tests/migrations/test_state.py\", line 450, in test_render_model_with_multiple_inheritance\n    ModelState.from_model(FooBar).render(apps)\n  File \"/testbed/django/db/migrations/state.py\", line 578, in render\n    return type(self.name, bases, body)\n  File \"/testbed/django/db/models/base.py\", line 212, in __new__\n    \"Only one parent link is allowed.\" % base.__name__\ndjango.core.exceptions.ImproperlyConfigured: Multiple OneToOneFields with parent_link=True found in FooBar. Only one parent link is allowed.\n\n----------------------------------------------------------------------\nRan 522 tests in 3.225s\n\nFAILED (errors=1)",
+     "note": "CANDIDATE tree, migrations suite: exit code 1, 522 tests, 1 error \u2014 test_render_model_with_multiple_inheritance fails with the new ImproperlyConfigured for model FooBar (multiple inheritance Foo, Bar) when rendered from ModelState.",
+     "round": 8,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E4",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C60",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/run_buggy_migrations.py",
+      "timeout": 1800
+     },
+     "content": "Testing against Django installed in '/tmp/sdsl_work/buggy_repo/django'\nSystem check identified no issues (0 silenced).\n\n--- stderr ---\nCreating test database for alias 'default'...\nCreating test database for alias 'other'...\n..........................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................\n----------------------------------------------------------------------\nRan 522 tests in 3.220s\n\nOK\nDestroying test database for alias 'default'...\nDestroying test database for alias 'other'...",
+     "note": "BUGGY tree, migrations suite: exit code 0, 522 tests OK \u2014 the same suite that errors on the candidate. Confirms Django imported from /tmp/sdsl_work/buggy_repo/django.",
+     "round": 8,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E5",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C57",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "model_inheritance",
+       "--parallel",
+       "1"
+      ],
+      "script": "tests/runtests.py",
+      "timeout": 900
+     },
+     "content": "Testing against Django installed in '/testbed/django'\nSystem check identified no issues (0 silenced).\n\n--- stderr ---\nCreating test database for alias 'default'...\n..............................................\n----------------------------------------------------------------------\nRan 46 tests in 0.066s\n\nOK\nDestroying test database for alias 'default'...",
+     "note": "CANDIDATE tree, model_inheritance suite: exit code 0, 46 tests OK \u2014 no ImproperlyConfigured error in this suite.",
+     "round": 8,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E6",
+     "kind": "code",
+     "role": "specification",
+     "file": "tests/model_inheritance_regress/models.py",
+     "start_line": 223,
+     "end_line": 234,
+     "content": "# Check concrete + concrete -> concrete -> concrete\nclass Politician(models.Model):\n    politician_id = models.AutoField(primary_key=True)\n    title = models.CharField(max_length=50)\n\n\nclass Congressman(Person, Politician):\n    state = models.CharField(max_length=2)\n\n\nclass Senator(Congressman):\n    pass",
+     "note": "The model that trips the candidate's new check in model_inheritance_regress: Congressman(Person, Politician) declares no parent_link fields at all; the two parent links are auto-created and become explicit fields when the model is round-tripped through ModelState.",
+     "round": 8
+    },
+    {
+     "id": "E7",
+     "kind": "code",
+     "role": "specification",
+     "file": "tests/migrations/test_state.py",
+     "start_line": 412,
+     "end_line": 451,
+     "content": "    def test_render_model_with_multiple_inheritance(self):\n        class Foo(models.Model):\n            class Meta:\n                app_label = \"migrations\"\n                apps = Apps()\n\n        class Bar(models.Model):\n            class Meta:\n                app_label = \"migrations\"\n                apps = Apps()\n\n        class FooBar(Foo, Bar):\n            class Meta:\n                app_label = \"migrations\"\n                apps = Apps()\n\n        class AbstractSubFooBar(FooBar):\n            class Meta:\n                abstract = True\n                apps = Apps()\n\n        class SubFooBar(AbstractSubFooBar):\n            class Meta:\n                app_label = \"migrations\"\n                apps = Apps()\n\n        apps = Apps([\"migrations\"])\n\n        # We shouldn't be able to render yet\n        ms = ModelState.from_model(FooBar)\n        with self.assertRaises(InvalidBasesError):\n            ms.render(apps)\n\n        # Once the parent models are in the app registry, it should be fine\n        ModelState.from_model(Foo).render(apps)\n        self.assertSequenceEqual(ModelState.from_model(Foo).bases, [models.Model])\n        ModelState.from_model(Bar).render(apps)\n        self.assertSequenceEqual(ModelState.from_model(Bar).bases, [models.Model])\n        ModelState.from_model(FooBar).render(apps)\n        self.assertSequenceEqual(ModelState.from_model(FooBar).bases, ['migrations.foo', 'migrations.bar'])",
+     "note": "test_render_model_with_multiple_inheritance: FooBar(Foo, Bar) with two concrete parents, rendered via ModelState.from_model(FooBar).render(apps) at line 450 \u2014 the exact call that raises the candidate's ImproperlyConfigured for FooBar.",
+     "round": 8
+    },
+    {
+     "id": "C3",
+     "kind": "tool_result",
+     "tool": "get_source",
+     "tool_args": {
+      "file": "django/db/models/base.py",
+      "start": 190,
+      "end": 240
+     },
+     "content": "django/db/models/base.py:190|             new_class._meta.concrete_model = base._meta.concrete_model\ndjango/db/models/base.py:191|         else:\ndjango/db/models/base.py:192|             new_class._meta.concrete_model = new_class\ndjango/db/models/base.py:193| \ndjango/db/models/base.py:194|         # Collect the parent links for multi-table inheritance.\ndjango/db/models/base.py:195|         parent_links = {}\ndjango/db/models/base.py:196|         for base in reversed([new_class] + parents):\ndjango/db/models/base.py:197|             # Conceptually equivalent to `if base is Model`.\ndjango/db/models/base.py:198|             if not hasattr(base, '_meta'):\ndjango/db/models/base.py:199|                 continue\ndjango/db/models/base.py:200|             # Skip concrete parent classes.\ndjango/db/models/base.py:201|             if base != new_class and not base._meta.abstract:\ndjango/db/models/base.py:202|                 continue\ndjango/db/models/base.py:203|             # Locate OneToOneField instances.\ndjango/db/models/base.py:204|             # First pass: collect fields with parent_link=True\ndjango/db/models/base.py:205|             parent_link_count = 0\ndjango/db/models/base.py:206|             for field in base._meta.local_fields:\ndjango/db/models/base.py:207|                 if isinstance(field, OneToOneField) and field.remote_field.parent_link:\ndjango/db/models/base.py:208|                     parent_link_count += 1\ndjango/db/models/base.py:209|                     if parent_link_count > 1:\ndjango/db/models/base.py:210|                         raise ImproperlyConfigured(\ndjango/db/models/base.py:211|                             \"Multiple OneToOneFields with parent_link=True found in %s. \"\ndjango/db/models/base.py:212|                             \"Only one parent link is allowed.\" % base.__name__\ndjango/db/models/base.py:213|                         )\ndjango/db/models/base.py:214|                     related = resolve_relation(new_class, field.remote_field.model)\ndjango/db/models/base.py:215|                     parent_links[make_model_tuple(related)] = field\ndjango/db/models/base.py:216|             # Second pass: collect remaining fields only if no parent_link was found\ndjango/db/models/base.py:217|             for field in base._meta.local_fields:\ndjango/db/models/base.py:218|                 if isinstance(field, OneToOneField) and not field.remote_field.parent_link:\ndjango/db/models/base.py:219|                     related = resolve_relation(new_class, field.remote_field.model)\ndjango/db/models/base.py:220|                     if make_model_tuple(related) not in parent_links:\ndjango/db/models/base.py:221|                         parent_links[make_model_tuple(related)] = field\ndjango/db/models/base.py:222| \ndjango/db/models/base.py:223|         # Track fields inherited from base models.\ndjango/db/models/base.py:224|         inherited_attributes = set()\ndjango/db/models/base.py:225|         # Do the appropriate setup for any model parents.\ndjango/db/models/base.py:226|         for base in new_class.mro():\ndjango/db/models/base.py:227|             if base not in parents or not hasattr(base, '_meta'):\ndjango/db/models/base.py:228|                 # Things without _meta aren't functional models, so they're\ndjango/db/models/base.py:229|                 # uninteresting parents.\ndjango/db/models/base.py:230|                 inherited_attributes.update(base.__dict__)\ndjango/db/models/base.py:231|                 continue\ndjango/db/models/base.py:232| \ndjango/db/models/base.py:233|             parent_fields = base._meta.local_fields + base._meta.local_many_to_many\ndjango/db/models/base.py:234|             if not base._meta.abstract:\ndjango/db/models/base.py:235|                 # Check for clashes between locally declared fields and those\ndjango/db/models/base.py:236|                 # on the base classes.\ndjango/db/models/base.py:237|                 for field in parent_fields:\ndjango/db/models/base.py:238|                     if field.name in field_names:\ndjango/db/models/base.py:239|                         raise FieldError(\ndjango/db/models/base.py:240|                             'Local field %r in class %r clashes with field of '"
+    },
+    {
+     "id": "C30",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "script": "/tmp/sdsl_work/multi_parent_link.py",
+      "args": [
+       "/testbed"
+      ]
+     },
+     "content": "$ python /tmp/sdsl_work/multi_parent_link.py /testbed\nexit code: 0\n--- stdout ---\ndjango from: /testbed/django/__init__.py\n--- C(A, B) with a_ptr and b_ptr both parent_link=True in C body\n  ImproperlyConfigured: Multiple OneToOneFields with parent_link=True found in C. Only one parent link is allowed.\n--- Child(FirstParent, SecondParent) with links declared in the parents\n  OK, model built: <class '__main__.scenario_two_concrete_parents_links_in_parents.<locals>.Child'>\n  _meta.parents: {<class '__main__.scenario_two_concrete_parents_links_in_parents.<locals>.FirstParent'>: <django.db.models.fields.related.OneToOneField: firstparent_ptr>, <class '__main__.scenario_two_concrete_parents_links_in_parents.<locals>.SecondParent'>: <django.db.models.fields.related.OneToOneField: secondparent_ptr>}\n  pk: <django.db.models.fields.related.OneToOneField: firstparent_ptr>\n\n--- stderr ---\n"
+    },
+    {
+     "id": "C31",
+     "kind": "tool_result",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/tmp/sdsl_work/buggy_repo"
+      ],
+      "script": "/tmp/sdsl_work/multi_parent_link.py"
+     },
+     "content": "$ python /tmp/sdsl_work/multi_parent_link.py /tmp/sdsl_work/buggy_repo\nexit code: 0\n--- stdout ---\ndjango from: /tmp/sdsl_work/buggy_repo/django/__init__.py\n--- C(A, B) with a_ptr and b_ptr both parent_link=True in C body\n  OK, model built: <class '__main__.scenario_two_concrete_parents_explicit_links.<locals>.C'>\n  _meta.parents: {<class '__main__.scenario_two_concrete_parents_explicit_links.<locals>.A'>: <django.db.models.fields.related.OneToOneField: a_ptr>, <class '__main__.scenario_two_concrete_parents_explicit_links.<locals>.B'>: <django.db.models.fields.related.OneToOneField: b_ptr>}\n  pk: <django.db.models.fields.related.OneToOneField: a_ptr>\n--- Child(FirstParent, SecondParent) with links declared in the parents\n  OK, model built: <class '__main__.scenario_two_concrete_parents_links_in_parents.<locals>.Child'>\n  _meta.parents: {<class '__main__.scenario_two_concrete_parents_links_in_parents.<locals>.FirstParent'>: <django.db.models.fields.related.OneToOneField: firstparent_ptr>, <class '__main__.scenario_two_concrete_parents_links_in_parents.<locals>.SecondParent'>: <django.db.models.fields.related.OneToOneField: secondparent_ptr>}\n  pk: <django.db.models.fields.related.OneToOneField: firstparent_ptr>\n\n--- stderr ---\n"
+    }
+   ],
+   "new_evidence_ids": [
+    "E1",
+    "E2",
+    "E3",
+    "E4",
+    "E5",
+    "E6",
+    "E7"
+   ],
+   "errors": [],
+   "seconds": 43.1
+  },
+  {
+   "request": "On the candidate, test this scenario: a model with two concrete parents where the parent links are auto-created (no explicit parent_link in the class body), then round-tripped through ModelState.from_model(...).render(apps) \u2014 does it raise? Also test: a model that declares a non-parent_link OneToOneField to the same parent model BEFORE the parent_link field (e.g. class Picking(Document): origin = OneToOneField(Document, related_name='picking'); document_ptr = OneToOneField(Document, parent_link=True, related_name='+')) \u2014 does the candidate pick document_ptr as the parent link (correct) and does the buggy pick origin? Report both.",
+   "ended_by": "report",
+   "rounds": 10,
+   "report": {
+    "evidence_ids": [
+     "E8",
+     "E9",
+     "E10",
+     "E11",
+     "E12",
+     "C3"
+    ],
+    "summary": "SCENARIO 1 (two concrete parents, auto-created parent links, ModelState round-trip) \u2014 CANDIDATE RAISES, BUGGY DOES NOT.\nScript /tmp/sdsl_work/scenario1_render3.py, run against each tree (django.__file__ printed to confirm the tree). Models: `class Foo(models.Model)`, `class Bar(models.Model)`, `class FooBar(Foo, Bar)` \u2014 no parent_link declared in any class body. Both trees show the auto-created links: `FooBar._meta.local_fields: [('bar_ptr', True), ('foo_ptr', True)]`, `FooBar._meta.parents: {'Foo': 'foo_ptr', 'Bar': 'bar_ptr'}`, and `ModelState.from_model(FooBar)` fields `[('bar_ptr', True), ('foo_ptr', True)]` with bases `('migrations.foo', 'migrations.bar')`. After building a StateApps containing Foo and Bar (as tests/migrations/test_state.py:446-450 does):\n- CANDIDATE (/testbed): `render FooBar -> ImproperlyConfigured: Multiple OneToOneFields with parent_link=True found in FooBar. Only one parent link is allowed.`\n- BUGGY (/tmp/sdsl_work/buggy_repo): `render FooBar -> OK: <class '__fake__.FooBar'>`, `rendered _meta.parents: {'Foo': 'foo_ptr', 'Bar': 'bar_ptr'}`.\n(Intermediate attempts failed for unrelated harness reasons \u2014 `Apps([\"migrations\"])` needs the tests dir on sys.path and then hits RuntimeError about migrations.models.ModelWithCustomBase; `StateApps(models=[...])` needs a dict keyed by (app_label, name_lower). The final script uses StateApps with a dict and both trees run to completion.)\n\nSCENARIO 2 (non-parent_link OneToOneField to the same parent declared BEFORE the parent_link field) \u2014 CANDIDATE PICKS document_ptr IN BOTH ORDERS; BUGGY PICKS origin.\nScript /tmp/sdsl_work/two_scenarios2.py, `class Picking(Document)` with `origin = OneToOneField(Document, related_name='picking', on_delete=PROTECT)` and `document_ptr = OneToOneField(Document, on_delete=CASCADE, parent_link=True, related_name='+')`, tested in both declaration orders:\n- CANDIDATE: origin-first -> built OK, local_fields `[('origin', False), ('document_ptr', True)]`, `_meta.parents: {'Document': 'document_ptr'}`, `_meta.pk: document_ptr`; document_ptr-first (the issue's failing order) -> built OK, same parents/pk (document_ptr). So the candidate always selects the explicit parent_link field.\n- BUGGY: origin-first -> built OK with `_meta.parents: {'Document': 'document_ptr'}` (document_ptr, correct by luck of ordering); document_ptr-first -> `ImproperlyConfigured: Add parent_link=True to orderapp2.Picking.origin.` \u2014 i.e. the buggy code took `origin` (the first OneToOneField to Document) as the parent link, which is exactly the issue's complaint.\n\nThe candidate's block (django/db/models/base.py:194-221) explains both results: the first pass collects parent_link=True fields and raises when a single base's local_fields contain more than one, and the second pass only adds non-parent_link OneToOneFields whose related model is not already in parent_links.",
+    "unclear": "Scenario 1's render step needed a StateApps pre-populated with the two parents; I built it directly with StateApps(real_apps=set(), models={...}) rather than through the test's Apps([\"migrations\"]) helper, because that helper requires the tests directory on sys.path and then fails with RuntimeError about migrations.models.ModelWithCustomBase. The rendered-model path exercised (ModelState.render -> type(name, bases, body) -> ModelBase.__new__) is the same one used by tests/migrations/test_state.py:450."
+   },
+   "summary": "SCENARIO 1 (two concrete parents, auto-created parent links, ModelState round-trip) \u2014 CANDIDATE RAISES, BUGGY DOES NOT.\nScript /tmp/sdsl_work/scenario1_render3.py, run against each tree (django.__file__ printed to confirm the tree). Models: `class Foo(models.Model)`, `class Bar(models.Model)`, `class FooBar(Foo, Bar)` \u2014 no parent_link declared in any class body. Both trees show the auto-created links: `FooBar._meta.local_fields: [('bar_ptr', True), ('foo_ptr', True)]`, `FooBar._meta.parents: {'Foo': 'foo_ptr', 'Bar': 'bar_ptr'}`, and `ModelState.from_model(FooBar)` fields `[('bar_ptr', True), ('foo_ptr', True)]` with bases `('migrations.foo', 'migrations.bar')`. After building a StateApps containing Foo and Bar (as tests/migrations/test_state.py:446-450 does):\n- CANDIDATE (/testbed): `render FooBar -> ImproperlyConfigured: Multiple OneToOneFields with parent_link=True found in FooBar. Only one parent link is allowed.`\n- BUGGY (/tmp/sdsl_work/buggy_repo): `render FooBar -> OK: <class '__fake__.FooBar'>`, `rendered _meta.parents: {'Foo': 'foo_ptr', 'Bar': 'bar_ptr'}`.\n(Intermediate attempts failed for unrelated harness reasons \u2014 `Apps([\"migrations\"])` needs the tests dir on sys.path and then hits RuntimeError about migrations.models.ModelWithCustomBase; `StateApps(models=[...])` needs a dict keyed by (app_label, name_lower). The final script uses StateApps with a dict and both trees run to completion.)\n\nSCENARIO 2 (non-parent_link OneToOneField to the same parent declared BEFORE the parent_link field) \u2014 CANDIDATE PICKS document_ptr IN BOTH ORDERS; BUGGY PICKS origin.\nScript /tmp/sdsl_work/two_scenarios2.py, `class Picking(Document)` with `origin = OneToOneField(Document, related_name='picking', on_delete=PROTECT)` and `document_ptr = OneToOneField(Document, on_delete=CASCADE, parent_link=True, related_name='+')`, tested in both declaration orders:\n- CANDIDATE: origin-first -> built OK, local_fields `[('origin', False), ('document_ptr', True)]`, `_meta.parents: {'Document': 'document_ptr'}`, `_meta.pk: document_ptr`; document_ptr-first (the issue's failing order) -> built OK, same parents/pk (document_ptr). So the candidate always selects the explicit parent_link field.\n- BUGGY: origin-first -> built OK with `_meta.parents: {'Document': 'document_ptr'}` (document_ptr, correct by luck of ordering); document_ptr-first -> `ImproperlyConfigured: Add parent_link=True to orderapp2.Picking.origin.` \u2014 i.e. the buggy code took `origin` (the first OneToOneField to Document) as the parent link, which is exactly the issue's complaint.\n\nThe candidate's block (django/db/models/base.py:194-221) explains both results: the first pass collects parent_link=True fields and raises when a single base's local_fields contain more than one, and the second pass only adds non-parent_link OneToOneFields whose related model is not already in parent_links.",
+   "unclear": "Scenario 1's render step needed a StateApps pre-populated with the two parents; I built it directly with StateApps(real_apps=set(), models={...}) rather than through the test's Apps([\"migrations\"]) helper, because that helper requires the tests directory on sys.path and then fails with RuntimeError about migrations.models.ModelWithCustomBase. The rendered-model path exercised (ModelState.render -> type(name, bases, body) -> ModelBase.__new__) is the same one used by tests/migrations/test_state.py:450.",
+   "evidence": [
+    {
+     "id": "E8",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C74",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/testbed"
+      ],
+      "script": "/tmp/sdsl_work/scenario1_render3.py"
+     },
+     "content": "FooBar._meta.local_fields: [('bar_ptr', True), ('foo_ptr', True)]\nFooBar._meta.parents: {'Foo': 'foo_ptr', 'Bar': 'bar_ptr'}\nModelState fields: [('bar_ptr', True), ('foo_ptr', True)]\nModelState bases: ('migrations.foo', 'migrations.bar')\napps has Foo: <class '__fake__.Foo'> Bar: <class '__fake__.Bar'>\nrender FooBar -> ImproperlyConfigured: Multiple OneToOneFields with parent_link=True found in FooBar. Only one parent link is allowed.",
+     "note": "CANDIDATE (/testbed): model FooBar(Foo, Bar) with two concrete parents and NO explicit parent_link in the class body \u2014 the two parent links are auto-created (bar_ptr, foo_ptr, both parent_link=True). ModelState.from_model(FooBar) carries both parent_link fields; rendering it into a StateApps that already contains Foo and Bar raises ImproperlyConfigured \"Multiple OneToOneFields with parent_link=True found in FooBar. Only one parent link is allowed.\"",
+     "round": 10,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E9",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C75",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/tmp/sdsl_work/buggy_repo"
+      ],
+      "script": "/tmp/sdsl_work/scenario1_render3.py"
+     },
+     "content": "FooBar._meta.local_fields: [('bar_ptr', True), ('foo_ptr', True)]\nFooBar._meta.parents: {'Foo': 'foo_ptr', 'Bar': 'bar_ptr'}\nModelState fields: [('bar_ptr', True), ('foo_ptr', True)]\nModelState bases: ('migrations.foo', 'migrations.bar')\napps has Foo: <class '__fake__.Foo'> Bar: <class '__fake__.Bar'>\nrender FooBar -> OK: <class '__fake__.FooBar'>\n  rendered _meta.parents: {'Foo': 'foo_ptr', 'Bar': 'bar_ptr'}",
+     "note": "BUGGY (/tmp/sdsl_work/buggy_repo): identical scenario renders fine \u2014 FooBar built with parents {Foo: foo_ptr, Bar: bar_ptr}, no exception. Same script, same inputs; only the Django tree differs.",
+     "round": 10,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E10",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C65",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/testbed"
+      ],
+      "script": "/tmp/sdsl_work/two_scenarios2.py"
+     },
+     "content": "--- origin declared first, document_ptr second\n  built OK\n  local_fields: [('origin', False), ('document_ptr', True)]\n  _meta.parents: {'Document': 'document_ptr'}\n  _meta.pk: document_ptr\n--- document_ptr declared first, origin second (issue's failing order)\n  built OK\n  local_fields: [('document_ptr', True), ('origin', False)]\n  _meta.parents: {'Document': 'document_ptr'}\n  _meta.pk: document_ptr",
+     "note": "CANDIDATE (/testbed): both declaration orders build OK, and in both cases the parent link chosen is document_ptr (the field with parent_link=True), never origin; _meta.pk is document_ptr. So the candidate fixes the ordering problem from the issue.",
+     "round": 10,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E11",
+     "kind": "tool_result",
+     "role": "diagnostic",
+     "result_id": "C66",
+     "tool": "run_python",
+     "tool_args": {
+      "args": [
+       "/tmp/sdsl_work/buggy_repo"
+      ],
+      "script": "/tmp/sdsl_work/two_scenarios2.py"
+     },
+     "content": "--- origin declared first, document_ptr second\n  built OK\n  local_fields: [('origin', False), ('document_ptr', True)]\n  _meta.parents: {'Document': 'document_ptr'}\n  _meta.pk: document_ptr\n--- document_ptr declared first, origin second (issue's failing order)\n  ImproperlyConfigured: Add parent_link=True to orderapp2.Picking.origin.",
+     "note": "BUGGY (/tmp/sdsl_work/buggy_repo): with origin declared first the model builds and document_ptr is (correctly) the parent link; with document_ptr declared first it raises ImproperlyConfigured \"Add parent_link=True to orderapp2.Picking.origin.\" \u2014 i.e. the buggy version picks origin (the first OneToOneField to Document) as the parent link, reproducing the issue.",
+     "round": 10,
+     "exercises": "real_code"
+    },
+    {
+     "id": "E12",
+     "kind": "code",
+     "role": "specification",
+     "file": "django/db/models/base.py",
+     "start_line": 194,
+     "end_line": 221,
+     "content": "        # Collect the parent links for multi-table inheritance.\n        parent_links = {}\n        for base in reversed([new_class] + parents):\n            # Conceptually equivalent to `if base is Model`.\n            if not hasattr(base, '_meta'):\n                continue\n            # Skip concrete parent classes.\n            if base != new_class and not base._meta.abstract:\n                continue\n            # Locate OneToOneField instances.\n            # First pass: collect fields with parent_link=True\n            parent_link_count = 0\n            for field in base._meta.local_fields:\n                if isinstance(field, OneToOneField) and field.remote_field.parent_link:\n                    parent_link_count += 1\n                    if parent_link_count > 1:\n                        raise ImproperlyConfigured(\n                            \"Multiple OneToOneFields with parent_link=True found in %s. \"\n                            \"Only one parent link is allowed.\" % base.__name__\n                        )\n                    related = resolve_relation(new_class, field.remote_field.model)\n                    parent_links[make_model_tuple(related)] = field\n            # Second pass: collect remaining fields only if no parent_link was found\n            for field in base._meta.local_fields:\n                if isinstance(field, OneToOneField) and not field.remote_field.parent_link:\n                    related = resolve_relation(new_class, field.remote_field.model)\n                    if make_model_tuple(related) not in parent_links:\n                        parent_links[make_model_tuple(related)] = field",
+     "note": "Candidate's parent_links collection block: first pass collects parent_link=True OneToOneFields and raises ImproperlyConfigured when more than one is found in the same base's local_fields; second pass adds non-parent_link OneToOneFields only when the related model is not already in parent_links (this is what makes document_ptr win over origin regardless of declaration order).",
+     "round": 10
+    },
+    {
+     "id": "C3",
+     "kind": "tool_result",
+     "tool": "get_source",
+     "tool_args": {
+      "file": "django/db/models/base.py",
+      "start": 190,
+      "end": 240
+     },
+     "content": "django/db/models/base.py:190|             new_class._meta.concrete_model = base._meta.concrete_model\ndjango/db/models/base.py:191|         else:\ndjango/db/models/base.py:192|             new_class._meta.concrete_model = new_class\ndjango/db/models/base.py:193| \ndjango/db/models/base.py:194|         # Collect the parent links for multi-table inheritance.\ndjango/db/models/base.py:195|         parent_links = {}\ndjango/db/models/base.py:196|         for base in reversed([new_class] + parents):\ndjango/db/models/base.py:197|             # Conceptually equivalent to `if base is Model`.\ndjango/db/models/base.py:198|             if not hasattr(base, '_meta'):\ndjango/db/models/base.py:199|                 continue\ndjango/db/models/base.py:200|             # Skip concrete parent classes.\ndjango/db/models/base.py:201|             if base != new_class and not base._meta.abstract:\ndjango/db/models/base.py:202|                 continue\ndjango/db/models/base.py:203|             # Locate OneToOneField instances.\ndjango/db/models/base.py:204|             # First pass: collect fields with parent_link=True\ndjango/db/models/base.py:205|             parent_link_count = 0\ndjango/db/models/base.py:206|             for field in base._meta.local_fields:\ndjango/db/models/base.py:207|                 if isinstance(field, OneToOneField) and field.remote_field.parent_link:\ndjango/db/models/base.py:208|                     parent_link_count += 1\ndjango/db/models/base.py:209|                     if parent_link_count > 1:\ndjango/db/models/base.py:210|                         raise ImproperlyConfigured(\ndjango/db/models/base.py:211|                             \"Multiple OneToOneFields with parent_link=True found in %s. \"\ndjango/db/models/base.py:212|                             \"Only one parent link is allowed.\" % base.__name__\ndjango/db/models/base.py:213|                         )\ndjango/db/models/base.py:214|                     related = resolve_relation(new_class, field.remote_field.model)\ndjango/db/models/base.py:215|                     parent_links[make_model_tuple(related)] = field\ndjango/db/models/base.py:216|             # Second pass: collect remaining fields only if no parent_link was found\ndjango/db/models/base.py:217|             for field in base._meta.local_fields:\ndjango/db/models/base.py:218|                 if isinstance(field, OneToOneField) and not field.remote_field.parent_link:\ndjango/db/models/base.py:219|                     related = resolve_relation(new_class, field.remote_field.model)\ndjango/db/models/base.py:220|                     if make_model_tuple(related) not in parent_links:\ndjango/db/models/base.py:221|                         parent_links[make_model_tuple(related)] = field\ndjango/db/models/base.py:222| \ndjango/db/models/base.py:223|         # Track fields inherited from base models.\ndjango/db/models/base.py:224|         inherited_attributes = set()\ndjango/db/models/base.py:225|         # Do the appropriate setup for any model parents.\ndjango/db/models/base.py:226|         for base in new_class.mro():\ndjango/db/models/base.py:227|             if base not in parents or not hasattr(base, '_meta'):\ndjango/db/models/base.py:228|                 # Things without _meta aren't functional models, so they're\ndjango/db/models/base.py:229|                 # uninteresting parents.\ndjango/db/models/base.py:230|                 inherited_attributes.update(base.__dict__)\ndjango/db/models/base.py:231|                 continue\ndjango/db/models/base.py:232| \ndjango/db/models/base.py:233|             parent_fields = base._meta.local_fields + base._meta.local_many_to_many\ndjango/db/models/base.py:234|             if not base._meta.abstract:\ndjango/db/models/base.py:235|                 # Check for clashes between locally declared fields and those\ndjango/db/models/base.py:236|                 # on the base classes.\ndjango/db/models/base.py:237|                 for field in parent_fields:\ndjango/db/models/base.py:238|                     if field.name in field_names:\ndjango/db/models/base.py:239|                         raise FieldError(\ndjango/db/models/base.py:240|                             'Local field %r in class %r clashes with field of '"
+    }
+   ],
+   "new_evidence_ids": [
+    "E8",
+    "E9",
+    "E10",
+    "E11",
+    "E12"
+   ],
+   "errors": [],
+   "seconds": 54.1
+  }
+ ],
+ "investigator_notes": {
+  "index_build": "indexed 6764 classes, 23183 functions; 0 files not parsed",
+  "index_build_patched": "indexed 6764 classes, 23183 functions; 0 files not parsed",
+  "benzi": "off: disabled or no local copy at /Users/aratrikabhattacharya/Documents/Rutgers/SnR/SDSL/work/django__django-12325/candidate"
+ },
+ "errors": [],
+ "prompt_version": "desa-reviewer-v3",
+ "prompt_sha256": "a0938a787b59757be4ed81ec6559d3ba9fb9ae5bc66d4b28ccbe6bd2e74c4452",
+ "phase2_run": "20261213-215443",
+ "models": {
+  "reviewer": "deepseek/deepseek-v4.1-flash-1017",
+  "investigator": "deepseek/deepseek-v4.1-flash-1017"
+ },
+ "seconds": 324.9,
+ "llm_totals": {
+  "calls": 64,
+  "cached_calls": 0,
+  "prompt_tokens": 2280002,
+  "completion_tokens": 40469,
+  "reasoning_tokens": 29263,
+  "cost_usd": 0.030121172000000005,
+  "failures": 0,
+  "retries": 0,
+  "seconds_waiting": 0.0,
+  "provider_mismatches": 0,
+  "loops_aborted": 0,
+  "loop_seconds": 0.0,
+  "served_providers": {
+   "Relace": 64
+  },
+  "by_role": {
+   "desa_reviewer": {
+    "calls": 5,
+    "cached_calls": 0,
+    "prompt_tokens": 217533,
+    "completion_tokens": 10705,
+    "cost_usd": 0.0064058119999999994
+   },
+   "desa_investigator": {
+    "calls": 59,
+    "cached_calls": 0,
+    "prompt_tokens": 2062469,
+    "completion_tokens": 29764,
+    "cost_usd": 0.02371536
+   }
+  }
+ },
+ "gold_free": true
+}

@@ -1,0 +1,176 @@
+{
+  "instance_id": "django__django-12209",
+  "evidence": [
+    {
+      "id": "E1",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/models/base.py",
+      "start_line": 842,
+      "end_line": 870,
+      "content": "        pk_val = self._get_pk_val(meta)\n        if pk_val is None:\n            pk_val = meta.pk.get_pk_value_on_save(self)\n            setattr(self, meta.pk.attname, pk_val)\n        pk_set = pk_val is not None\n        if not pk_set and (force_update or update_fields):\n            raise ValueError(\"Cannot force an update in save() with no primary key.\")\n        updated = False\n        # Skip an UPDATE when adding an instance and primary key has a default.\n        if (\n            not force_insert and\n            self._state.adding and\n            self._meta.pk.default and\n            self._meta.pk.default is not NOT_PROVIDED\n        ):\n            force_insert = True\n        # If possible, try an UPDATE. If that doesn't update anything, do an INSERT.\n        if pk_set and not force_insert:\n            base_qs = cls._base_manager.using(using)\n            values = [(f, None, (getattr(self, f.attname) if raw else f.pre_save(self, False)))\n                      for f in non_pks]\n            forced_update = update_fields or force_update\n            updated = self._do_update(base_qs, using, pk_val, values, update_fields,\n                                      forced_update)\n            if force_update and not updated:\n                raise DatabaseError(\"Forced update did not affect any rows.\")\n            if update_fields and not updated:\n                raise DatabaseError(\"Save with update_fields did not affect any rows.\")\n        if not updated:",
+      "note": "Model._save_table: pk_val is read from the instance (so an explicitly supplied pk is present and pk_set is True), but the new block at 850-857 then forces force_insert=True whenever self._state.adding and the pk field has a default, unconditionally skipping the UPDATE branch at 859. This is the code that turns the second save() of Sample(pk=s0.pk) into an INSERT.",
+      "round": 5
+    },
+    {
+      "id": "E2",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/models/fields/__init__.py",
+      "start_line": 565,
+      "end_line": 574,
+      "content": "    def get_pk_value_on_save(self, instance):\n        \"\"\"\n        Hook to generate new PK values on save. This method is called when\n        saving instances with no primary key value set. If this method returns\n        something else than None, then the returned value is used when saving\n        the new instance.\n        \"\"\"\n        if self.default:\n            return self.get_default()\n        return None",
+      "note": "Field.get_pk_value_on_save docstring: the hook is only meant to generate a new PK \"when saving instances with no primary key value set\". _save_table only calls it when pk_val is None (base.py:843-845), so a pk field default is irrelevant once an explicit pk is set \u2014 supporting the expectation that an explicit pk should still take the UPDATE path.",
+      "round": 5
+    },
+    {
+      "id": "E3",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/models/base.py",
+      "start_line": 783,
+      "end_line": 796,
+      "content": "            updated = self._save_table(\n                raw, cls, force_insert or parent_inserted,\n                force_update, using, update_fields,\n            )\n        # Store the database on which the object was saved\n        self._state.db = using\n        # Once saved, this is no longer a to-be-added instance.\n        self._state.adding = False\n\n        # Signal that the save is complete\n        if not meta.auto_created:\n            post_save.send(\n                sender=origin, instance=self, created=(not updated),\n                update_fields=update_fields, raw=raw, using=using,",
+      "note": "save_base consumes _save_table's return value: `updated` drives post_save's `created=(not updated)` flag and _state.adding=False. So the forced INSERT also misreports created=True to post_save receivers, which is behaviour a fix must keep correct.",
+      "round": 5
+    },
+    {
+      "id": "E4",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C20",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/repro/reproduce.py"
+      },
+      "content": "s0.pk = 55e0d6e3-b71b-4b2f-b32b-8a158a2e0313\nrows after first create: 1\ns1._state.adding = True\ns1.pk = 55e0d6e3-b71b-4b2f-b32b-8a158a2e0313\nIntegrityError raised on second save: UNIQUE constraint failed: repro_sample.id\nrows after second save: 1\nBUG_REPRODUCED",
+      "note": "Running the real repository code (Model.save -> save_base -> _save_table) on the issue's Sample model: the second save of an instance with an explicit pk equal to an existing row raises IntegrityError instead of updating the row. Confirms the reported regression at runtime.",
+      "round": 10,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E5",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/basic/tests.py",
+      "start_line": 137,
+      "end_line": 140,
+      "content": "    def test_save_primary_with_default(self):\n        # An UPDATE attempt is skipped when a primary key has default.\n        with self.assertNumQueries(1):\n            PrimaryKeyWithDefault().save()",
+      "note": "Existing test test_save_primary_with_default asserts that saving a new PrimaryKeyWithDefault() (pk NOT set, default uuid4) issues exactly 1 query \u2014 i.e. the INSERT-only fast path for an unset pk with a default must be preserved. Note: this test encodes the current (buggy-era) behaviour and only covers the no-explicit-pk case, so it does not contradict the issue.",
+      "round": 10
+    },
+    {
+      "id": "E6",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/basic/models.py",
+      "start_line": 47,
+      "end_line": 48,
+      "content": "class PrimaryKeyWithDefault(models.Model):\n    uuid = models.UUIDField(primary_key=True, default=uuid.uuid4)",
+      "note": "PrimaryKeyWithDefault model (UUIDField primary_key with default=uuid.uuid4) is the in-repo analogue of the issue's Sample model, used by test_save_primary_with_default.",
+      "round": 10
+    },
+    {
+      "id": "E7",
+      "kind": "code",
+      "role": "specification",
+      "file": "docs/howto/initial-data.txt",
+      "start_line": 76,
+      "end_line": 81,
+      "content": "You can load data by calling :djadmin:`manage.py loaddata <loaddata>`\n``<fixturename>``, where ``<fixturename>`` is the name of the fixture file\nyou've created. Each time you run :djadmin:`loaddata`, the data will be read\nfrom the fixture and re-loaded into the database. Note this means that if you\nchange one of the rows created by a fixture and then run :djadmin:`loaddata`\nagain, you'll wipe out any changes you've made.",
+      "note": "Documented loaddata contract: re-running loaddata re-loads the fixture and overwrites existing rows (\"you'll wipe out any changes you've made\"). The issue notes the forced-INSERT change breaks this for fixtures with explicit pks on models whose pk has a default.",
+      "round": 16
+    },
+    {
+      "id": "E8",
+      "kind": "code",
+      "role": "specification",
+      "file": "docs/ref/models/instances.txt",
+      "start_line": 463,
+      "end_line": 481,
+      "content": "How Django knows to UPDATE vs. INSERT\n-------------------------------------\n\nYou may have noticed Django database objects use the same ``save()`` method\nfor creating and changing objects. Django abstracts the need to use ``INSERT``\nor ``UPDATE`` SQL statements. Specifically, when you call ``save()``, Django\nfollows this algorithm:\n\n* If the object's primary key attribute is set to a value that evaluates to\n  ``True`` (i.e., a value other than ``None`` or the empty string), Django\n  executes an ``UPDATE``.\n* If the object's primary key attribute is *not* set or if the ``UPDATE``\n  didn't update anything (e.g. if primary key is set to a value that doesn't\n  exist in the database), Django executes an ``INSERT``.\n\nThe one gotcha here is that you should be careful not to specify a primary-key\nvalue explicitly when saving new objects, if you cannot guarantee the\nprimary-key value is unused. For more on this nuance, see `Explicitly specifying\nauto-primary-key values`_ above and `Forcing an INSERT or UPDATE`_ below.",
+      "note": "Documented save() algorithm: \"If the object's primary key attribute is set to a value that evaluates to True ... Django executes an UPDATE. If the object's primary key attribute is not set or if the UPDATE didn't update anything ... Django executes an INSERT.\" The forced-INSERT block in _save_table contradicts this for pk-with-default models, so the docs are the expected behaviour a fix must restore.",
+      "round": 16
+    },
+    {
+      "id": "E9",
+      "kind": "code",
+      "role": "specification",
+      "file": "docs/ref/models/instances.txt",
+      "start_line": 407,
+      "end_line": 419,
+      "content": "If you assign auto-primary-key values manually, make sure not to use an\nalready-existing primary-key value! If you create a new object with an explicit\nprimary-key value that already exists in the database, Django will assume you're\nchanging the existing record rather than creating a new one.\n\nGiven the above ``'Cheddar Talk'`` blog example, this example would override the\nprevious record in the database::\n\n    b4 = Blog(id=3, name='Not Cheddar', tagline='Anything but cheese.')\n    b4.save()  # Overrides the previous blog with ID=3!\n\nSee `How Django knows to UPDATE vs. INSERT`_, below, for the reason this\nhappens.",
+      "note": "Docs state that creating a new object with an explicit primary-key value that already exists makes Django \"assume you're changing the existing record rather than creating a new one\" (b4.save() overrides the previous blog with ID=3). This is exactly the behaviour the issue reports as lost.",
+      "round": 16
+    },
+    {
+      "id": "E10",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C36",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/probe_save_paths2.py"
+      },
+      "content": "=== 1. unset pk, pk field has default (must stay a single INSERT) ===\nqueries: 1\n    INSERT INTO \"probe_sample\" (\"id\", \"name\") SELECT 'b1a89f0a03ea4fb78f511b55a5d62f1c', 'a'\npk after save: b1a89f0a-03ea-4fb7-8f51-1b55a5d62f1c | _state.adding: False\n\n=== 2. explicit pk equal to an existing row, pk field has default ===\ns0.pk = cb6f51d8-bbe6-433e-9275-f5662143cff7 | rows: 2\ns1._state.adding before save: True | s1.pk == s0.pk: True\nIntegrityError: UNIQUE constraint failed: probe_sample.id\nqueries: 1\n    INSERT INTO \"probe_sample\" (\"id\", \"name\") SELECT 'cb6f51d8bbe6433e9275f5662143cff7', 'Test 1'\nrows after: 2 | name in db: orig\n\n=== 3. control: explicit pk equal to an existing row, pk field has NO default ===\nn0.pk = 08288bfa-a10b-4296-9317-ef3e98a7cc48\nqueries: 1\n    UPDATE \"probe_nodefaultpk\" SET \"name\" = 'Test 1' WHERE \"probe_nodefaultpk\".\"id\" = '08288bfaa10b42969317ef3e98a\nname in db: Test 1\n\n=== 4. raw save (loaddata / DeserializedObject path) with explicit pk, pk has default ===\nIntegrityError: UNIQUE constraint failed: probe_sample.id\nqueries: 1\n    INSERT INTO \"probe_sample\" (\"id\", \"name\") SELECT 'cb6f51d8bbe6433e9275f5662143cff7', 'from fixture'\nname in db: orig",
+      "note": "Real repository code, four paths side by side. (1) Unset pk + default: exactly 1 query, an INSERT \u2014 the behaviour test_save_primary_with_default protects and a fix must keep. (2) Explicit pk equal to an existing row + default: 1 query, an INSERT, IntegrityError, row unchanged \u2014 the bug. (3) Same but pk field has NO default: 1 query, an UPDATE, row updated \u2014 the Django 2.2 behaviour the issue says was lost. (4) save_base(raw=True) (the loaddata/DeserializedObject path) with explicit pk + default: INSERT, IntegrityError \u2014 the loaddata side effect the issue mentions.",
+      "round": 20,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E11",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/core/serializers/base.py",
+      "start_line": 219,
+      "end_line": 223,
+      "content": "    def save(self, save_m2m=True, using=None, **kwargs):\n        # Call save on the Model baseclass directly. This bypasses any\n        # model-defined save. The save is also forced to be raw.\n        # raw=True is passed to any pre/post_save signals.\n        models.Model.save_base(self.object, using=using, raw=True, **kwargs)",
+      "note": "DeserializedObject.save() \u2014 the entry point loaddata uses \u2014 calls models.Model.save_base(self.object, using=using, raw=True, **kwargs). It passes no force_insert, so the forced-INSERT decision in _save_table applies to fixture loading too; this is the code path behind the loaddata side effect in the issue.",
+      "round": 20
+    },
+    {
+      "id": "E12",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/core/management/commands/loaddata.py",
+      "start_line": 178,
+      "end_line": 184,
+      "content": "                        loaded_objects_in_fixture += 1\n                        self.models.add(obj.object.__class__)\n                        try:\n                            obj.save(using=self.using)\n                            if show_progress:\n                                self.stdout.write(\n                                    '\\rProcessed %i object(s).' % loaded_objects_in_fixture,",
+      "note": "loaddata's inner loop calls obj.save(using=self.using) on each DeserializedObject, i.e. it goes through DeserializedObject.save -> Model.save_base(raw=True) -> _save_table. This is the caller whose behaviour the issue says changed (re-loading a fixture with explicit pks now INSERTs and fails).",
+      "round": 25
+    },
+    {
+      "id": "E13",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/fixtures/tests.py",
+      "start_line": 85,
+      "end_line": 93,
+      "content": "    def test_loading_and_dumping(self):\n        apps.clear_cache()\n        Site.objects.all().delete()\n        # Load fixture 1. Single JSON file, with two objects.\n        management.call_command('loaddata', 'fixture1.json', verbosity=0)\n        self.assertQuerysetEqual(Article.objects.all(), [\n            '<Article: Time to reform copyright>',\n            '<Article: Poker has no place on ESPN>',\n        ])",
+      "note": "Existing test test_loading_and_dumping exercises the loaddata path end to end (loads fixture1.json with explicit pks, then asserts the rows). It is the established behaviour of the fixture-loading code path that a fix must keep working; it does not cover re-loading over existing rows for a pk-with-default model.",
+      "round": 25
+    },
+    {
+      "id": "E14",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/models/base.py",
+      "start_line": 850,
+      "end_line": 857,
+      "content": "        # Skip an UPDATE when adding an instance and primary key has a default.\n        if (\n            not force_insert and\n            self._state.adding and\n            self._meta.pk.default and\n            self._meta.pk.default is not NOT_PROVIDED\n        ):\n            force_insert = True",
+      "note": "The exact forced-INSERT block (comment + condition + assignment). It tests only self._state.adding and the pk field's default; it never consults pk_set, so an explicitly supplied pk cannot avoid it. This is the root cause of the reported regression.",
+      "round": 25
+    },
+    {
+      "id": "E15",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/models/base.py",
+      "start_line": 870,
+      "end_line": 890,
+      "content": "        if not updated:\n            if meta.order_with_respect_to:\n                # If this is a model with an order_with_respect_to\n                # autopopulate the _order field\n                field = meta.order_with_respect_to\n                filter_args = field.get_filter_kwargs_for_object(self)\n                self._order = cls._base_manager.using(using).filter(**filter_args).aggregate(\n                    _order__max=Coalesce(\n                        ExpressionWrapper(Max('_order') + Value(1), output_field=IntegerField()),\n                        Value(0),\n                    ),\n                )['_order__max']\n            fields = meta.local_concrete_fields\n            if not pk_set:\n                fields = [f for f in fields if f is not meta.auto_field]\n\n            returning_fields = meta.db_returning_fields\n            results = self._do_insert(cls._base_manager, using, fields, returning_fields, raw)\n            for result, field in zip(results, returning_fields):\n                setattr(self, field.attname, result)\n        return updated",
+      "note": "The tail of _save_table: when the UPDATE branch is skipped, `updated` stays False and _do_insert runs, and the method returns updated=False. That False is what save_base turns into post_save created=True (see E3), so the forced INSERT also misreports creation to signal receivers.",
+      "round": 25
+    }
+  ]
+}

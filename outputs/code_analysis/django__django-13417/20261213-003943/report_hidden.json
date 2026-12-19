@@ -1,0 +1,60 @@
+{
+  "instance_id": "django__django-13417",
+  "report": {
+    "observed": "FACTS (all verified against the unpatched repo at its base commit):\n\n1. Reproduction confirmed by running the real code (E9/C12, E16/C37). With a model `Foo` having `Meta.ordering = ['name']`:\n   - `Foo.objects.all()` -> SQL ends with `ORDER BY \"probe_foo\".\"name\" ASC`, `.ordered` True.\n   - `Foo.objects.annotate(Count('pk'))` -> SQL is `SELECT ... COUNT(...) AS \"pk__count\" FROM \"probe_foo\" GROUP BY \"probe_foo\".\"uuid\", \"probe_foo\".\"name\"` with NO ORDER BY, yet `.ordered` is True and `query.default_ordering` is True.\n\n2. Where the ORDER BY is dropped: `SQLCompiler.get_order_by()` (compiler.py:280-290) sets `self._meta_ordering = ordering` only when the ordering comes from `Meta.ordering` (not from explicit `order_by`/`extra_order_by`). Then in `as_sql` (compiler.py:581-607), when a GROUP BY is emitted and `self._meta_ordering` is truthy, `order_by` is set to `None`, so the `if order_by:` block that appends `ORDER BY ...` is skipped. `_meta_ordering` is a per-compiler attribute initialized to None (compiler.py:36-42) and is set in `pre_sql_setup` (compiler.py:49-61) \u2014 it is never stored on the Query.\n\n3. Why `.ordered` is wrong: `QuerySet.ordered` (query.py:1217-1230) only checks `query.extra_order_by`, `query.order_by`, and `query.default_ordering and query.get_meta().ordering`. It never looks at `query.group_by`, so it cannot know the compiler will drop the meta ordering.\n\n4. Scope of the wrong value (E16/C37): not just `annotate()`. `Foo.objects.values('name').annotate(Count('pk'))` (group_by is a list of Cols) and `Foo.objects.annotate(Count('pk')).reverse()` also report `ordered=True` with no ORDER BY in the SQL.\n\n5. Contrast cases that are already correct and must be preserved (E16/C37): `Foo.objects.annotate(Count('pk')).order_by('name')` -> ordered True AND SQL has `ORDER BY \"probe_foo\".\"name\" ASC`; `Foo.objects.annotate(Count('pk')).order_by()` -> ordered False, no ORDER BY; a model `Bar` without Meta.ordering annotated -> ordered False.\n\n6. Downstream effects of the wrong True (E17/C37): `qs2.first()` and `qs2.last()` both return the same row ('b') and both issue the same `... GROUP BY ... LIMIT 1` query with no ORDER BY (first()/last() at query.py:666-674 only add `order_by('pk')`/`order_by('-pk')`/`reverse()` when `.ordered` is falsy; `reverse()` at query.py:1161-1167 only flips `standard_ordering`). `Paginator(qs2, 2)` emits no `UnorderedObjectListWarning`, while `Paginator(Foo.objects.order_by(), 2)` does warn.\n\n7. Documented/established behavior: docs/ref/models/querysets.txt:153-157 and 419-424 say `.ordered` is True if the queryset \"has an order_by() clause or a default ordering on the model\" / \"has been ordered in any way\". docs/releases/3.1.txt:835 and docs/internals/deprecation.txt:132 state \"A model's Meta.ordering doesn't affect GROUP BY queries\" \u2014 i.e. dropping the meta ordering for GROUP BY is intentional, established behavior. tests/aggregation/tests.py (~810-822) asserts an aggregate query's SQL has no 'order by' (except a backend-forced one).\n\n8. Existing tests that pin `.ordered` behavior: `QuerysetOrderedTests` (tests/queries/tests.py:2061-2085) \u2014 no default ordering -> False; `Tag.objects.all()` -> True and `.order_by()` -> False (Tag has Meta.ordering=['name'], tests/queries/models.py:24-38); explicit `order_by('id')` -> True; `none()` -> True; `extra(order_by=['id'])` -> True; `Annotation.objects.annotate(num_notes=Count('notes'))` -> False and `.order_by('num_notes')` -> True. None of these covers a model WITH Meta.ordering plus annotate() \u2014 the bug case. Pagination tests (tests/pagination/tests.py:506-535) pin the warning behavior.\n\n9. Other callers of `.ordered`: `django/forms/models.py:634-642` (modelformset_factory adds artificial pk ordering when not ordered), `django/test/testcases.py:1044-1053` (assertQuerysetEqual raises ValueError for non-ordered querysets compared to multiple values), `django/core/paginator.py:116-132`.",
+    "hypotheses": [
+      {
+        "statement": "The root cause is that QuerySet.ordered inspects only extra_order_by/order_by/default_ordering+Meta.ordering and ignores query.group_by, while the compiler (compiler.py:590-591) deliberately drops the Meta.ordering-derived ORDER BY whenever a GROUP BY is emitted. A correct fix must make .ordered report False for a GROUP BY query whose only ordering would have come from Meta.ordering.",
+        "supporting": [
+          "E1",
+          "E2",
+          "E3",
+          "E9",
+          "E16",
+          "E21",
+          "E22"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The fix must not change the SQL: the GROUP BY queries must keep emitting no ORDER BY (that is the documented, tested 3.1 behavior), and explicit order_by() on a GROUP BY query must keep emitting ORDER BY and reporting ordered=True.",
+        "supporting": [
+          "E3",
+          "E12",
+          "E13",
+          "E16",
+          "E20"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The wrong True has real downstream consequences: first()/last() return the same row and Paginator suppresses its UnorderedObjectListWarning for such querysets.",
+        "supporting": [
+          "E4",
+          "E6",
+          "E17",
+          "E19"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The bug is broader than the issue's annotate() example: values(...).annotate(...) and reverse() on a Meta.ordering model also report ordered=True with no ORDER BY, so a fix keyed only on 'annotate was called' would be incomplete; keying on query.group_by is the natural condition.",
+        "supporting": [
+          "E16"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "Existing tests (QuerysetOrderedTests, pagination tests) do not cover the bug case, so a fix will need a new test; the existing assertions listed in E8/E14/E18 must keep passing.",
+        "supporting": [
+          "E8",
+          "E14",
+          "E18"
+        ],
+        "contradicting": []
+      }
+    ],
+    "unclear": "Not verified: (a) whether the intended fix should also treat `query.group_by` set to a list (values().annotate()) identically to True \u2014 the runtime evidence shows both are affected, but no doc/test states the expected value for the values() form; (b) whether `extra(order_by=...)` combined with GROUP BY still emits ORDER BY (get_order_by takes extra_order_by first and does not set _meta_ordering, so it should, but I did not run that case); (c) whether `distinct()` + Meta.ordering (which uses force_no_ordering) has the same .ordered mismatch \u2014 not exercised; (d) whether a fix should live in QuerySet.ordered, in Query (e.g. a flag set when group_by is set), or in the compiler; the evidence only shows where the mismatch arises, not which layer the project would choose. Also note the reproduction report's claim that the annotated SQL includes \"name\" in GROUP BY matches my run on SQLite; on PostgreSQL the GROUP BY may collapse to the pk, but the ORDER BY is still dropped, so the mismatch stands."
+  },
+  "note": "agent's own conclusions; not for the spec writer"
+}

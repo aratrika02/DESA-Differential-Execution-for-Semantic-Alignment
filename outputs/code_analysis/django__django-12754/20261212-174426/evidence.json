@@ -1,0 +1,193 @@
+{
+  "instance_id": "django__django-12754",
+  "evidence": [
+    {
+      "id": "E1",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C3",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/repro/reproduce.py"
+      },
+      "content": "makemigrations generated operations:\n    Create model Book\n    Remove field title from readable\nFieldError: Local field 'title' in class 'Book' clashes with field of the same name from base class 'Readable'.\nBUG_REPRODUCED",
+      "note": "Running the real MigrationAutodetector._detect_changes() then Migration.apply() reproduces the issue: the autodetector emits CreateModel(Book) BEFORE RemoveField(Readable.title), and applying that order raises FieldError. Real code path, real Django functions.",
+      "round": 5,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E2",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/migrations/autodetector.py",
+      "start_line": 557,
+      "end_line": 586,
+      "content": "            # Depend on the deletion of any possible proxy version of us\n            dependencies = [\n                (app_label, model_name, None, False),\n            ]\n            # Depend on all bases\n            for base in model_state.bases:\n                if isinstance(base, str) and \".\" in base:\n                    base_app_label, base_name = base.split(\".\", 1)\n                    dependencies.append((base_app_label, base_name, None, True))\n            # Depend on the other end of the primary key if it's a relation\n            if primary_key_rel:\n                dependencies.append((\n                    primary_key_rel._meta.app_label,\n                    primary_key_rel._meta.object_name,\n                    None,\n                    True\n                ))\n            # Generate creation operation\n            self.add_operation(\n                app_label,\n                operations.CreateModel(\n                    name=model_state.name,\n                    fields=[d for d in model_state.fields.items() if d[0] not in related_fields],\n                    options=model_state.options,\n                    bases=model_state.bases,\n                    managers=model_state.managers,\n                ),\n                dependencies=dependencies,\n                beginning=True,\n            )",
+      "note": "generate_created_models builds the CreateModel operation's dependency list: only (app_label, model_name, None, False) [proxy deletion] and (base_app_label, base_name, None, True) [base model created]. There is NO dependency on removal of a field that the new model inherits/overrides from its base, so CreateModel(Book) is free to be ordered before RemoveField(Readable.title).",
+      "round": 5
+    },
+    {
+      "id": "E3",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/migrations/autodetector.py",
+      "start_line": 890,
+      "end_line": 904,
+      "content": "    def _generate_removed_field(self, app_label, model_name, field_name):\n        self.add_operation(\n            app_label,\n            operations.RemoveField(\n                model_name=model_name,\n                name=field_name,\n            ),\n            # We might need to depend on the removal of an\n            # order_with_respect_to or index/unique_together operation;\n            # this is safely ignored if there isn't one\n            dependencies=[\n                (app_label, model_name, field_name, \"order_wrt_unset\"),\n                (app_label, model_name, field_name, \"foo_together_change\"),\n            ],\n        )",
+      "note": "_generate_removed_field adds RemoveField with only order_wrt_unset / foo_together_change dependencies; it declares no dependency that would push it before a CreateModel of a subclass that re-declares the same field name.",
+      "round": 5
+    },
+    {
+      "id": "E4",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/migrations/autodetector.py",
+      "start_line": 374,
+      "end_line": 435,
+      "content": "    def check_dependency(self, operation, dependency):\n        \"\"\"\n        Return True if the given operation depends on the given dependency,\n        False otherwise.\n        \"\"\"\n        # Created model\n        if dependency[2] is None and dependency[3] is True:\n            return (\n                isinstance(operation, operations.CreateModel) and\n                operation.name_lower == dependency[1].lower()\n            )\n        # Created field\n        elif dependency[2] is not None and dependency[3] is True:\n            return (\n                (\n                    isinstance(operation, operations.CreateModel) and\n                    operation.name_lower == dependency[1].lower() and\n                    any(dependency[2] == x for x, y in operation.fields)\n                ) or\n                (\n                    isinstance(operation, operations.AddField) and\n                    operation.model_name_lower == dependency[1].lower() and\n                    operation.name_lower == dependency[2].lower()\n                )\n            )\n        # Removed field\n        elif dependency[2] is not None and dependency[3] is False:\n            return (\n                isinstance(operation, operations.RemoveField) and\n                operation.model_name_lower == dependency[1].lower() and\n                operation.name_lower == dependency[2].lower()\n            )\n        # Removed model\n        elif dependency[2] is None and dependency[3] is False:\n            return (\n                isinstance(operation, operations.DeleteModel) and\n                operation.name_lower == dependency[1].lower()\n            )\n        # Field being altered\n        elif dependency[2] is not None and dependency[3] == \"alter\":\n            return (\n                isinstance(operation, operations.AlterField) and\n                operation.model_name_lower == dependency[1].lower() and\n                operation.name_lower == dependency[2].lower()\n            )\n        # order_with_respect_to being unset for a field\n        elif dependency[2] is not None and dependency[3] == \"order_wrt_unset\":\n            return (\n                isinstance(operation, operations.AlterOrderWithRespectTo) and\n                operation.name_lower == dependency[1].lower() and\n                (operation.order_with_respect_to or \"\").lower() != dependency[2].lower()\n            )\n        # Field is removed and part of an index/unique_together\n        elif dependency[2] is not None and dependency[3] == \"foo_together_change\":\n            return (\n                isinstance(operation, (operations.AlterUniqueTogether,\n                                       operations.AlterIndexTogether)) and\n                operation.name_lower == dependency[1].lower()\n            )\n        # Unknown dependency. Raise an error.\n        else:\n            raise ValueError(\"Can't handle dependency %r\" % (dependency,))",
+      "note": "check_dependency is the single place that maps an abstract dependency tuple (app_label, model_name, field_name, create/delete/alter/...) to concrete operations. Any new ordering rule (e.g. CreateModel depending on removal of a clashing inherited field) must be expressible here; note the 'Removed field' branch at 399-405 matches only RemoveField.",
+      "round": 5
+    },
+    {
+      "id": "E5",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C16",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/trace_clash.py"
+      },
+      "content": "=== generated operations ===\n    Create model Book\n        _auto_deps: [('testapp', 'book', None, False), ('testapp', 'readable', None, True), ('testapp', 'Readable', None, True)]\n    Remove field title from readable\n        _auto_deps: [('testapp', 'readable', 'title', 'order_wrt_unset'), ('testapp', 'readable', 'title', 'foo_together_change')]\n=== traceback of FieldError ===\n=== reversed order ===\n    Remove field title from readable\n    Create model Book\nreversed applied OK",
+      "note": "Real autodetector output with the actual _auto_deps: CreateModel(Book) depends only on ('testapp','readable',None,True) (base created) and a proxy-delete; RemoveField(readable.title) depends only on order_wrt_unset/foo_together_change. Nothing links them, so the topological sort leaves CreateModel first. Reversing the two operations applies cleanly, confirming the issue's claim that the other order works.",
+      "round": 10,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E6",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C16",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/trace_clash.py"
+      },
+      "content": "  File \"/testbed/django/db/migrations/migration.py\", line 114, in apply\n    operation.state_forwards(self.app_label, project_state)\n  File \"/testbed/django/db/migrations/operations/models.py\", line 86, in state_forwards\n    list(self.managers),\n  File \"/testbed/django/db/migrations/state.py\", line 95, in add_model\n    self.reload_model(app_label, model_name)\n  File \"/testbed/django/db/migrations/state.py\", line 156, in reload_model\n    self._reload(related_models)\n  File \"/testbed/django/db/migrations/state.py\", line 189, in _reload\n    self.apps.render_multiple(states_to_be_rendered)\n  File \"/testbed/django/db/migrations/state.py\", line 306, in render_multiple\n    model.render(self)\n  File \"/testbed/django/db/migrations/state.py\", line 574, in render\n    return type(self.name, bases, body)\n  File \"/testbed/django/db/models/base.py\", line 230, in __new__\n    base.__name__,\ndjango.core.exceptions.FieldError: Local field 'title' in class 'Book' clashes with field of the same name from base class 'Readable'.",
+      "note": "Exact failing call path: Migration.apply -> CreateModel.state_forwards -> ProjectState.add_model -> reload_model -> _reload -> apps.render_multiple -> ModelState.render -> type(name, bases, body) -> ModelBase.__new__ clash check. The error is raised while RENDERING the new Book model state, because the still-present Readable.title is inherited as a concrete parent field.",
+      "round": 10,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E7",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/models/base.py",
+      "start_line": 219,
+      "end_line": 234,
+      "content": "            parent_fields = base._meta.local_fields + base._meta.local_many_to_many\n            if not base._meta.abstract:\n                # Check for clashes between locally declared fields and those\n                # on the base classes.\n                for field in parent_fields:\n                    if field.name in field_names:\n                        raise FieldError(\n                            'Local field %r in class %r clashes with field of '\n                            'the same name from base class %r.' % (\n                                field.name,\n                                name,\n                                base.__name__,\n                            )\n                        )\n                    else:\n                        inherited_attributes.add(field.name)",
+      "note": "The clash check that fires: for a non-abstract base, any locally declared field whose name matches a field on the base raises FieldError. This is the guard that makes CreateModel(Book) invalid while Readable still declares title. It is legitimate model-level validation, not itself the bug.",
+      "round": 10
+    },
+    {
+      "id": "E8",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/migrations/state.py",
+      "start_line": 553,
+      "end_line": 574,
+      "content": "    def render(self, apps):\n        \"\"\"Create a Model object from our current state into the given apps.\"\"\"\n        # First, make a Meta object\n        meta_contents = {'app_label': self.app_label, 'apps': apps, **self.options}\n        meta = type(\"Meta\", (), meta_contents)\n        # Then, work out our bases\n        try:\n            bases = tuple(\n                (apps.get_model(base) if isinstance(base, str) else base)\n                for base in self.bases\n            )\n        except LookupError:\n            raise InvalidBasesError(\"Cannot resolve one or more bases from %r\" % (self.bases,))\n        # Clone fields for the body, add other bits.\n        body = {name: field.clone() for name, field in self.fields.items()}\n        body['Meta'] = meta\n        body['__module__'] = \"__fake__\"\n\n        # Restore managers\n        body.update(self.construct_managers())\n        # Then, make a Model object (apps.register_model is called in __new__)\n        return type(self.name, bases, body)",
+      "note": "ModelState.render builds the model class via type(self.name, bases, body) with body containing the state's own fields; this is where the clash check in ModelBase.__new__ is triggered during migration state application.",
+      "round": 10
+    },
+    {
+      "id": "E9",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/migrations/autodetector.py",
+      "start_line": 166,
+      "end_line": 196,
+      "content": "        # Generate non-rename model operations\n        self.generate_deleted_models()\n        self.generate_created_models()\n        self.generate_deleted_proxies()\n        self.generate_created_proxies()\n        self.generate_altered_options()\n        self.generate_altered_managers()\n\n        # Create the altered indexes and store them in self.altered_indexes.\n        # This avoids the same computation in generate_removed_indexes()\n        # and generate_added_indexes().\n        self.create_altered_indexes()\n        self.create_altered_constraints()\n        # Generate index removal operations before field is removed\n        self.generate_removed_constraints()\n        self.generate_removed_indexes()\n        # Generate field operations\n        self.generate_renamed_fields()\n        self.generate_removed_fields()\n        self.generate_added_fields()\n        self.generate_altered_fields()\n        self.generate_altered_unique_together()\n        self.generate_altered_index_together()\n        self.generate_added_indexes()\n        self.generate_added_constraints()\n        self.generate_altered_db_table()\n        self.generate_altered_order_with_respect_to()\n\n        self._sort_migrations()\n        self._build_migration_list(graph)\n        self._optimize_migrations()",
+      "note": "_detect_changes generates created models (line 168) before removed fields (line 184), then orders operations with _sort_migrations (stable topological sort over _auto_deps). Because CreateModel(Book) has no dependency on RemoveField(readable.title), the stable sort preserves the generation order, producing the broken order.",
+      "round": 15
+    },
+    {
+      "id": "E10",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/migrations/autodetector.py",
+      "start_line": 337,
+      "end_line": 356,
+      "content": "    def _sort_migrations(self):\n        \"\"\"\n        Reorder to make things possible. Reordering may be needed so FKs work\n        nicely inside the same app.\n        \"\"\"\n        for app_label, ops in sorted(self.generated_operations.items()):\n            # construct a dependency graph for intra-app dependencies\n            dependency_graph = {op: set() for op in ops}\n            for op in ops:\n                for dep in op._auto_deps:\n                    # Resolve intra-app dependencies to handle circular\n                    # references involving a swappable model.\n                    dep = self._resolve_dependency(dep)[0]\n                    if dep[0] == app_label:\n                        for op2 in ops:\n                            if self.check_dependency(op2, dep):\n                                dependency_graph[op].add(op2)\n\n            # we use a stable sort for deterministic tests & general behavior\n            self.generated_operations[app_label] = stable_topological_sort(ops, dependency_graph)",
+      "note": "_sort_migrations builds an intra-app dependency graph purely from each operation's _auto_deps and stable-sorts. This is the mechanism a fix must use: the ordering must be expressed as a dependency, not by reordering generation calls.",
+      "round": 15
+    },
+    {
+      "id": "E11",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/migrations/test_autodetector.py",
+      "start_line": 1904,
+      "end_line": 1915,
+      "content": "    def test_replace_string_with_foreignkey(self):\n        \"\"\"\n        #22300 - Adding an FK in the same \"spot\" as a deleted CharField should\n        work.\n        \"\"\"\n        changes = self.get_changes([self.author_with_publisher_string], [self.author_with_publisher, self.publisher])\n        # Right number/type of migrations?\n        self.assertNumberMigrations(changes, 'testapp', 1)\n        self.assertOperationTypes(changes, 'testapp', 0, [\"CreateModel\", \"RemoveField\", \"AddField\"])\n        self.assertOperationAttributes(changes, 'testapp', 0, 0, name=\"Publisher\")\n        self.assertOperationAttributes(changes, 'testapp', 0, 1, name=\"publisher_name\")\n        self.assertOperationAttributes(changes, 'testapp', 0, 2, name=\"publisher\")",
+      "note": "Existing test test_replace_string_with_foreignkey (#22300) asserts the operation order [\"CreateModel\", \"RemoveField\", \"AddField\"] \u2014 i.e. CreateModel before RemoveField is an established, tested expectation for a different scenario. A fix must not break this test's expected order.",
+      "round": 15
+    },
+    {
+      "id": "E12",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/migrations/test_autodetector.py",
+      "start_line": 1917,
+      "end_line": 1929,
+      "content": "    def test_foreign_key_removed_before_target_model(self):\n        \"\"\"\n        Removing an FK and the model it targets in the same change must remove\n        the FK field before the model to maintain consistency.\n        \"\"\"\n        changes = self.get_changes(\n            [self.author_with_publisher, self.publisher], [self.author_name]\n        )  # removes both the model and FK\n        # Right number/type of migrations?\n        self.assertNumberMigrations(changes, 'testapp', 1)\n        self.assertOperationTypes(changes, 'testapp', 0, [\"RemoveField\", \"DeleteModel\"])\n        self.assertOperationAttributes(changes, 'testapp', 0, 0, name=\"publisher\")\n        self.assertOperationAttributes(changes, 'testapp', 0, 1, name=\"Publisher\")",
+      "note": "test_foreign_key_removed_before_target_model asserts [\"RemoveField\", \"DeleteModel\"] \u2014 established precedent that the autodetector encodes \"remove the field before the model it depends on\" as an explicit dependency. Useful as the pattern a fix should follow.",
+      "round": 15
+    },
+    {
+      "id": "E13",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C42",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/both_directions2.py"
+      },
+      "content": "A: base -> new subclass (issue scenario)\n    Create model Book\n    Remove field title from readable\n   -> FAILED: FieldError Local field 'title' in class 'Book' clashes with field of the same name from base class 'Readable'.",
+      "note": "Second independent run of the real autodetector + Migration.apply on the issue scenario, confirming the failure is reproducible and not an artifact of the repro script. (The script then aborted in my own table-cleanup helper, so the reverse-direction case B did not get to run.)",
+      "round": 25,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E14",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/migrations/autodetector.py",
+      "start_line": 854,
+      "end_line": 883,
+      "content": "    def _generate_added_field(self, app_label, model_name, field_name):\n        field = self.new_apps.get_model(app_label, model_name)._meta.get_field(field_name)\n        # Fields that are foreignkeys/m2ms depend on stuff\n        dependencies = []\n        if field.remote_field and field.remote_field.model:\n            dependencies.extend(self._get_dependencies_for_foreign_key(field))\n        # You can't just add NOT NULL fields with no default or fields\n        # which don't allow empty strings as default.\n        time_fields = (models.DateField, models.DateTimeField, models.TimeField)\n        preserve_default = (\n            field.null or field.has_default() or field.many_to_many or\n            (field.blank and field.empty_strings_allowed) or\n            (isinstance(field, time_fields) and field.auto_now)\n        )\n        if not preserve_default:\n            field = field.clone()\n            if isinstance(field, time_fields) and field.auto_now_add:\n                field.default = self.questioner.ask_auto_now_add_addition(field_name, model_name)\n            else:\n                field.default = self.questioner.ask_not_null_addition(field_name, model_name)\n        self.add_operation(\n            app_label,\n            operations.AddField(\n                model_name=model_name,\n                name=field_name,\n                field=field,\n                preserve_default=preserve_default,\n            ),\n            dependencies=dependencies,\n        )",
+      "note": "_generate_added_field shows the established pattern for field-level dependencies: it builds a dependency list and passes it to add_operation. A fix for the reported ordering would similarly need to attach a dependency to the CreateModel operation (or to the RemoveField) rather than change generation order.",
+      "round": 25
+    },
+    {
+      "id": "E15",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/migrations/operations/models.py",
+      "start_line": 41,
+      "end_line": 60,
+      "content": "class CreateModel(ModelOperation):\n    \"\"\"Create a model's table.\"\"\"\n\n    serialization_expand_args = ['fields', 'options', 'managers']\n\n    def __init__(self, name, fields, options=None, bases=None, managers=None):\n        self.fields = fields\n        self.options = options or {}\n        self.bases = bases or (models.Model,)\n        self.managers = managers or []\n        super().__init__(name)\n        # Sanity-check that there are no duplicated field names, bases, or\n        # manager names\n        _check_for_duplicates('fields', (name for name, _ in self.fields))\n        _check_for_duplicates('bases', (\n            base._meta.label_lower if hasattr(base, '_meta') else\n            base.lower() if isinstance(base, str) else base\n            for base in self.bases\n        ))\n        _check_for_duplicates('managers', (name for name, _ in self.managers))",
+      "note": "CreateModel's contract: it carries name, fields, options, bases, managers and only sanity-checks for duplicate field names/bases/managers. It does not know about inherited fields, so it cannot itself detect the clash with a base model's still-present field \u2014 the ordering must come from the autodetector's dependencies.",
+      "round": 25
+    },
+    {
+      "id": "E16",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/migrations/autodetector.py",
+      "start_line": 200,
+      "end_line": 222,
+      "content": "    def _prepare_field_lists(self):\n        \"\"\"\n        Prepare field lists and a list of the fields that used through models\n        in the old state so dependencies can be made from the through model\n        deletion to the field that uses it.\n        \"\"\"\n        self.kept_model_keys = self.old_model_keys & self.new_model_keys\n        self.kept_proxy_keys = self.old_proxy_keys & self.new_proxy_keys\n        self.kept_unmanaged_keys = self.old_unmanaged_keys & self.new_unmanaged_keys\n        self.through_users = {}\n        self.old_field_keys = {\n            (app_label, model_name, field_name)\n            for app_label, model_name in self.kept_model_keys\n            for field_name in self.from_state.models[\n                app_label,\n                self.renamed_models.get((app_label, model_name), model_name)\n            ].fields\n        }\n        self.new_field_keys = {\n            (app_label, model_name, field_name)\n            for app_label, model_name in self.kept_model_keys\n            for field_name in self.to_state.models[app_label, model_name].fields\n        }",
+      "note": "_prepare_field_lists computes old_field_keys/new_field_keys only for kept models (old_model_keys & new_model_keys). Readable is a kept model, so ('testapp','readable','title') is in old_field_keys and not in new_field_keys, which is what makes generate_removed_fields emit RemoveField(readable.title).",
+      "round": 25
+    }
+  ]
+}

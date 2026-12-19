@@ -1,0 +1,216 @@
+{
+  "instance_id": "django__django-14122",
+  "evidence": [
+    {
+      "id": "E1",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C3",
+      "tool": "search_method_in_class",
+      "tool_args": {
+        "m": "get_group_by",
+        "cls": "SQLCompiler"
+      },
+      "content": "        for expr, (sql, params, is_ref) in order_by:\n            # Skip References to the select clause, as all expressions in the\n            # select clause are already part of the group by.\n            if not is_ref:\n                expressions.extend(expr.get_group_by_cols())",
+      "note": "SQLCompiler.get_group_by (compiler.py:128-132): every non-ref ORDER BY expression is unconditionally added to the GROUP BY expressions. Since get_order_by() populates order_by from Meta.ordering, the Meta.ordering column leaks into GROUP BY.",
+      "round": 5
+    },
+    {
+      "id": "E2",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C4",
+      "tool": "search_method_in_class",
+      "tool_args": {
+        "m": "get_order_by",
+        "cls": "SQLCompiler"
+      },
+      "content": "        elif self.query.get_meta().ordering:\n            ordering = self.query.get_meta().ordering\n            self._meta_ordering = ordering",
+      "note": "SQLCompiler.get_order_by (compiler.py:286-288): when no explicit order_by is set, Meta.ordering is used as the ordering and recorded in self._meta_ordering. This is the source of the Meta.ordering entries that later reach get_group_by.",
+      "round": 5
+    },
+    {
+      "id": "E3",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C6",
+      "tool": "search_method_in_class",
+      "tool_args": {
+        "m": "as_sql",
+        "cls": "SQLCompiler"
+      },
+      "content": "                if grouping:\n                    if distinct_fields:\n                        raise NotImplementedError('annotate() + distinct(fields) is not implemented.')\n                    order_by = order_by or self.connection.ops.force_no_ordering()\n                    result.append('GROUP BY %s' % ', '.join(grouping))\n                    if self._meta_ordering:\n                        order_by = None",
+      "note": "SQLCompiler.as_sql (compiler.py:594-600): commit 0ddb4ebf's fix only drops the ORDER BY clause when self._meta_ordering is set; the GROUP BY string was already built from group_by (which contains the Meta.ordering columns), so the aggregation is still wrong.",
+      "round": 5
+    },
+    {
+      "id": "E4",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C7",
+      "tool": "search_method_in_class",
+      "tool_args": {
+        "m": "pre_sql_setup",
+        "cls": "SQLCompiler"
+      },
+      "content": "        self.setup_query()\n        order_by = self.get_order_by()\n        self.where, self.having = self.query.where.split_having()\n        extra_select = self.get_extra_select(order_by, self.select)\n        self.has_extra_select = bool(extra_select)\n        group_by = self.get_group_by(self.select + extra_select, order_by)",
+      "note": "SQLCompiler.pre_sql_setup (compiler.py:55-60): the order_by list produced by get_order_by (including Meta.ordering entries) is passed straight into get_group_by, which is the wiring that lets Meta.ordering reach the GROUP BY clause.",
+      "round": 5
+    },
+    {
+      "id": "E5",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C9",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/repro/reproduce.py"
+      },
+      "content": "SQL: SELECT \"repro_author\".\"age\", COUNT(\"repro_author\".\"id\") AS \"cnt\" FROM \"repro_author\" GROUP BY \"repro_author\".\"age\", \"repro_author\".\"name\"\nPARAMS: ()\nROWS: [{'age': 30, 'cnt': 1}, {'age': 30, 'cnt': 1}, {'age': 40, 'cnt': 1}]\nWRONG AGGREGATION: expected [{'age': 30, 'cnt': 2}, {'age': 40, 'cnt': 1}], got [{'age': 30, 'cnt': 1}, {'age': 30, 'cnt': 1}, {'age': 40, 'cnt': 1}]\nBUG_REPRODUCED",
+      "note": "Real run of the reproduction script against the unpatched repo: values('age').annotate(Count('id')) on a model with Meta.ordering=['name'] emits GROUP BY age, name and returns 3 rows instead of 2, so the two age-30 authors are not aggregated.",
+      "round": 5,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E6",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/aggregation/tests.py",
+      "start_line": 805,
+      "end_line": 835,
+      "content": "        qs = Book.objects.all().order_by('-rating')[0:3]\n        vals = qs.aggregate(average_top3_rating=Avg('rating'))['average_top3_rating']\n        self.assertAlmostEqual(vals, 4.5, places=2)\n\n    def test_ticket11881(self):\n        \"\"\"\n        Subqueries do not needlessly contain ORDER BY, SELECT FOR UPDATE or\n        select_related() stuff.\n        \"\"\"\n        qs = Book.objects.all().select_for_update().order_by(\n            'pk').select_related('publisher').annotate(max_pk=Max('pk'))\n        with CaptureQueriesContext(connection) as captured_queries:\n            qs.aggregate(avg_pk=Avg('max_pk'))\n            self.assertEqual(len(captured_queries), 1)\n            qstr = captured_queries[0]['sql'].lower()\n            self.assertNotIn('for update', qstr)\n            forced_ordering = connection.ops.force_no_ordering()\n            if forced_ordering:\n                # If the backend needs to force an ordering we make sure it's\n                # the only \"ORDER BY\" clause present in the query.\n                self.assertEqual(\n                    re.findall(r'order by (\\w+)', qstr),\n                    [', '.join(f[1][0] for f in forced_ordering).lower()]\n                )\n            else:\n                self.assertNotIn('order by', qstr)\n            self.assertEqual(qstr.count(' join '), 0)\n\n    def test_decimal_max_digits_has_no_effect(self):\n        Book.objects.all().delete()\n        a1 = Author.objects.first()",
+      "note": "Existing aggregation test around force_no_ordering: shows the established expectation that when a GROUP BY is emitted the ORDER BY clause is either absent or the backend's forced no-ordering, i.e. ordering must not interfere with grouped queries.",
+      "round": 5
+    },
+    {
+      "id": "E7",
+      "kind": "code",
+      "role": "specification",
+      "file": "docs/internals/deprecation.txt",
+      "start_line": 145,
+      "end_line": 155,
+      "content": "\n* ``django.utils.timezone.FixedOffset`` will be removed.\n\n* ``django.core.paginator.QuerySetPaginator`` will be removed.\n\n* A model's ``Meta.ordering`` will no longer affect ``GROUP BY`` queries.\n\n* ``django.contrib.postgres.fields.FloatRangeField`` and\n  ``django.contrib.postgres.forms.FloatRangeField`` will be removed.\n\n* The ``FILE_CHARSET`` setting will be removed.",
+      "note": "Deprecation timeline states \"A model's Meta.ordering will no longer affect GROUP BY queries\" \u2014 the documented intent that Meta.ordering must not influence GROUP BY.",
+      "round": 11
+    },
+    {
+      "id": "E8",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/models/query.py",
+      "start_line": 1248,
+      "end_line": 1266,
+      "content": "    @property\n    def ordered(self):\n        \"\"\"\n        Return True if the QuerySet is ordered -- i.e. has an order_by()\n        clause or a default ordering on the model (or is empty).\n        \"\"\"\n        if isinstance(self, EmptyQuerySet):\n            return True\n        if self.query.extra_order_by or self.query.order_by:\n            return True\n        elif (\n            self.query.default_ordering and\n            self.query.get_meta().ordering and\n            # A default ordering doesn't affect GROUP BY queries.\n            not self.query.group_by\n        ):\n            return True\n        else:\n            return False",
+      "note": "QuerySet.ordered already encodes the established rule \"A default ordering doesn't affect GROUP BY queries\" (returns False when query.group_by is set). The compiler's GROUP BY generation does not follow this same rule \u2014 related established behavior the fix must keep consistent.",
+      "round": 11
+    },
+    {
+      "id": "E9",
+      "kind": "code",
+      "role": "specification",
+      "file": "docs/topics/db/aggregation.txt",
+      "start_line": 506,
+      "end_line": 545,
+      "content": ".. _aggregation-ordering-interaction:\n\nInteraction with default ordering or ``order_by()``\n~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n\nFields that are mentioned in the ``order_by()`` part of a queryset (or which\nare used in the default ordering on a model) are used when selecting the\noutput data, even if they are not otherwise specified in the ``values()``\ncall. These extra fields are used to group \"like\" results together and they\ncan make otherwise identical result rows appear to be separate. This shows up,\nparticularly, when counting things.\n\nBy way of example, suppose you have a model like this::\n\n    from django.db import models\n\n    class Item(models.Model):\n        name = models.CharField(max_length=10)\n        data = models.IntegerField()\n\n        class Meta:\n            ordering = [\"name\"]\n\nThe important part here is the default ordering on the ``name`` field. If you\nwant to count how many times each distinct ``data`` value appears, you might\ntry this::\n\n    # Warning: not quite correct!\n    Item.objects.values(\"data\").annotate(Count(\"id\"))\n\n...which will group the ``Item`` objects by their common ``data`` values and\nthen count the number of ``id`` values in each group. Except that it won't\nquite work. The default ordering by ``name`` will also play a part in the\ngrouping, so this query will group by distinct ``(data, name)`` pairs, which\nisn't what you want. Instead, you should construct this queryset::\n\n    Item.objects.values(\"data\").annotate(Count(\"id\")).order_by()\n\n...clearing any ordering in the query. You could also order by, say, ``data``\nwithout any harmful effects, since that is already playing a role in the",
+      "note": "Docs \"Interaction with default ordering or order_by()\" describe the current behavior: default-ordering fields are used to group results and make identical rows appear separate, and the documented workaround is .order_by(). This documentation describes the buggy behavior reported in the issue (it is likely to be rewritten by a fix), so it is recorded as evidence of the current documented contract, not of the desired one.",
+      "round": 12
+    },
+    {
+      "id": "E10",
+      "kind": "code",
+      "role": "specification",
+      "file": "django/db/models/sql/compiler.py",
+      "start_line": 63,
+      "end_line": 95,
+      "content": "    def get_group_by(self, select, order_by):\n        \"\"\"\n        Return a list of 2-tuples of form (sql, params).\n\n        The logic of what exactly the GROUP BY clause contains is hard\n        to describe in other words than \"if it passes the test suite,\n        then it is correct\".\n        \"\"\"\n        # Some examples:\n        #     SomeModel.objects.annotate(Count('somecol'))\n        #     GROUP BY: all fields of the model\n        #\n        #    SomeModel.objects.values('name').annotate(Count('somecol'))\n        #    GROUP BY: name\n        #\n        #    SomeModel.objects.annotate(Count('somecol')).values('name')\n        #    GROUP BY: all cols of the model\n        #\n        #    SomeModel.objects.values('name', 'pk').annotate(Count('somecol')).values('pk')\n        #    GROUP BY: name, pk\n        #\n        #    SomeModel.objects.values('name').annotate(Count('somecol')).values('pk')\n        #    GROUP BY: name, pk\n        #\n        # In fact, the self.query.group_by is the minimal set to GROUP BY. It\n        # can't be ever restricted to a smaller set, but additional columns in\n        # HAVING, ORDER BY, and SELECT clauses are added to it. Unfortunately\n        # the end result is that it is impossible to force the query to have\n        # a chosen GROUP BY clause - you can almost do this by using the form:\n        #     .values(*wanted_cols).annotate(AnAggregate())\n        # but any later annotations, extra selects, values calls that\n        # refer some column outside of the wanted_cols, order_by, or even\n        # filter calls can alter the GROUP BY clause.",
+      "note": "get_group_by docstring: documents the intended GROUP BY contract \u2014 query.group_by is the minimal set, and only columns needed by SELECT/HAVING/ORDER BY are added. It says nothing about Meta.ordering being a legitimate source of GROUP BY columns, and explicitly notes that order_by can alter the GROUP BY clause.",
+      "round": 16
+    },
+    {
+      "id": "E11",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/queries/tests.py",
+      "start_line": 1964,
+      "end_line": 1977,
+      "content": "    def test_annotated_ordering(self):\n        qs = Annotation.objects.annotate(num_notes=Count('notes'))\n        self.assertIs(qs.ordered, False)\n        self.assertIs(qs.order_by('num_notes').ordered, True)\n\n    def test_annotated_default_ordering(self):\n        qs = Tag.objects.annotate(num_notes=Count('pk'))\n        self.assertIs(qs.ordered, False)\n        self.assertIs(qs.order_by('name').ordered, True)\n\n    def test_annotated_values_default_ordering(self):\n        qs = Tag.objects.values('name').annotate(num_notes=Count('pk'))\n        self.assertIs(qs.ordered, False)\n        self.assertIs(qs.order_by('name').ordered, True)",
+      "note": "Existing tests for QuerySet.ordered: an annotated query on a model with default ordering (Tag) is NOT ordered, including values('name').annotate(...). This is the established behavior that a default ordering does not apply to GROUP BY queries \u2014 the compiler's GROUP BY generation contradicts it.",
+      "round": 16
+    },
+    {
+      "id": "E12",
+      "kind": "code",
+      "role": "specification",
+      "file": "tests/aggregation/tests.py",
+      "start_line": 1329,
+      "end_line": 1342,
+      "content": "    def test_aggregation_random_ordering(self):\n        \"\"\"Random() is not included in the GROUP BY when used for ordering.\"\"\"\n        authors = Author.objects.annotate(contact_count=Count('book')).order_by('?')\n        self.assertQuerysetEqual(authors, [\n            ('Adrian Holovaty', 1),\n            ('Jacob Kaplan-Moss', 1),\n            ('Brad Dayley', 1),\n            ('James Bennett', 1),\n            ('Jeffrey Forcier', 1),\n            ('Paul Bissex', 1),\n            ('Wesley J. Chun', 1),\n            ('Stuart Russell', 1),\n            ('Peter Norvig', 2),\n        ], lambda a: (a.name, a.contact_count), ordered=False)",
+      "note": "test_aggregation_random_ordering: established behavior that an ordering expression which is not a grouping column (Random()) is NOT included in GROUP BY, while the aggregation still groups correctly. Related code showing ordering expressions are filtered before entering GROUP BY.",
+      "round": 16
+    },
+    {
+      "id": "E13",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C37",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/probe_group_by_v2.py"
+      },
+      "content": "--- 1. values(age).annotate(Count) with Meta.ordering (BUG)\nSQL: SELECT \"probe_author\".\"age\", COUNT(\"probe_author\".\"id\") AS \"cnt\" FROM \"probe_author\" GROUP BY \"probe_author\".\"age\", \"probe_author\".\"name\"\nROWS: [{'age': 30, 'cnt': 1}, {'age': 30, 'cnt': 1}, {'age': 40, 'cnt': 1}]\nordered attr: False\nquery.group_by: (Col(probe_author, probe.Author.age),)\nquery.order_by: () default_ordering: True\n--- 2. same but .order_by() cleared\nSQL: SELECT \"probe_author\".\"age\", COUNT(\"probe_author\".\"id\") AS \"cnt\" FROM \"probe_author\" GROUP BY \"probe_author\".\"age\"\nROWS: [{'age': 30, 'cnt': 2}, {'age': 40, 'cnt': 1}]\nordered attr: False\nquery.group_by: (Col(probe_author, probe.Author.age),)\nquery.order_by: () default_ordering: False\n--- 3. same but explicit .order_by(\"name\")\nSQL: SELECT \"probe_author\".\"age\", COUNT(\"probe_author\".\"id\") AS \"cnt\" FROM \"probe_author\" GROUP BY \"probe_author\".\"age\", \"probe_author\".\"name\" ORDER BY \"probe_author\".\"name\" ASC\nROWS: [{'age': 30, 'cnt': 1}, {'age': 30, 'cnt': 1}, {'age': 40, 'cnt': 1}]\nordered attr: True\nquery.group_by: (Col(probe_author, probe.Author.age),)\nquery.order_by: ('name',) default_ordering: True\n--- 4. same but explicit .order_by(\"age\")\nSQL: SELECT \"probe_author\".\"age\", COUNT(\"probe_author\".\"id\") AS \"cnt\" FROM \"probe_author\" GROUP BY \"probe_author\".\"age\" ORDER BY \"probe_author\".\"age\" ASC\nROWS: [{'age': 30, 'cnt': 2}, {'age': 40, 'cnt': 1}]\nordered attr: True\nquery.group_by: (Col(probe_author, probe.Author.age),)\nquery.order_by: ('age',) default_ordering: True",
+      "note": "Real Django run on the unpatched repo comparing four query shapes. (1) With Meta.ordering and no explicit order_by, GROUP BY gains \"name\" and the aggregation is wrong; query.group_by itself is only (age), so the extra column comes from the ORDER BY path. (2) Clearing ordering with .order_by() gives the correct GROUP BY age and correct rows. (3) An EXPLICIT .order_by('name') also adds name to GROUP BY (documented behavior that must be preserved). (4) Explicit .order_by('age') adds nothing extra. Also note QuerySet.ordered is already False in case 1, i.e. Django already treats default ordering as not applying to GROUP BY queries.",
+      "round": 22,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E14",
+      "kind": "tool_result",
+      "role": "specification",
+      "result_id": "C39",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/probe_group_by_v3.py"
+      },
+      "content": "--- 5. annotate() without values() (all model cols grouped)\nSQL: SELECT \"probe_author\".\"id\", \"probe_author\".\"name\", \"probe_author\".\"age\", COUNT(\"probe_author\".\"id\") AS \"cnt\" FROM \"probe_author\" GROUP BY \"probe_author\".\"id\", \"probe_author\".\"name\", \"probe_author\".\"age\"\nROWS: [<Author: Alice>, <Author: Bob>, <Author: Charlie>]\nordered attr: False\nquery.group_by: True\nquery.order_by: () default_ordering: True\n--- 6. plain non-aggregate query keeps Meta.ordering\nSQL: SELECT \"probe_author\".\"id\", \"probe_author\".\"name\", \"probe_author\".\"age\" FROM \"probe_author\" ORDER BY \"probe_author\".\"name\" ASC\nROWS: [<Author: Alice>, <Author: Bob>, <Author: Charlie>]\nordered attr: True\nquery.group_by: None\nquery.order_by: () default_ordering: True",
+      "note": "Real run: (5) with query.group_by is True (annotate() without values()) the GROUP BY is all model columns and no ORDER BY is emitted \u2014 the Meta.ordering column is already covered, so this shape is unaffected. (6) A plain non-aggregate query still applies Meta.ordering as ORDER BY name ASC and QuerySet.ordered is True \u2014 behavior a fix must keep.",
+      "round": 25,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E15",
+      "kind": "tool_result",
+      "role": "diagnostic",
+      "result_id": "C41",
+      "tool": "run_python",
+      "tool_args": {
+        "script": "/tmp/sdsl_work/probe_group_by_v4.py"
+      },
+      "content": "--- 8. values(age).annotate(Count).filter(having)\nSQL: SELECT \"probe_author\".\"age\", COUNT(\"probe_author\".\"id\") AS \"cnt\" FROM \"probe_author\" GROUP BY \"probe_author\".\"age\", \"probe_author\".\"name\" HAVING COUNT(\"probe_author\".\"id\") > %s\nROWS: []\n--- 9. values(age).annotate(Count).order_by(\"-name\")\nSQL: SELECT \"probe_author\".\"age\", COUNT(\"probe_author\".\"id\") AS \"cnt\" FROM \"probe_author\" GROUP BY \"probe_author\".\"age\", \"probe_author\".\"name\" ORDER BY \"probe_author\".\"name\" DESC\nROWS: [{'age': 40, 'cnt': 1}, {'age': 30, 'cnt': 1}, {'age': 30, 'cnt': 1}]\n--- 10. values(age).annotate(Count) with Meta.ordering, sliced\nSQL: SELECT \"probe_author\".\"age\", COUNT(\"probe_author\".\"id\") AS \"cnt\" FROM \"probe_author\" GROUP BY \"probe_author\".\"age\", \"probe_author\".\"name\" LIMIT 2\nROWS: [{'age': 30, 'cnt': 1}, {'age': 30, 'cnt': 1}]\n--- 11. values(age).annotate(Count) then values(age)\nSQL: SELECT \"probe_author\".\"age\" FROM \"probe_author\" GROUP BY \"probe_author\".\"age\", \"probe_author\".\"name\"\nROWS: [{'age': 30}, {'age': 30}, {'age': 40}]\n--- 12. values(age, name).annotate(Count) with Meta.ordering\nSQL: SELECT \"probe_author\".\"age\", \"probe_author\".\"name\", COUNT(\"probe_author\".\"id\") AS \"cnt\" FROM \"probe_author\" GROUP BY \"probe_author\".\"age\", \"probe_author\".\"name\"\nROWS: [{'age': 30, 'name': 'Alice', 'cnt': 1}, {'age': 30, 'name': 'Bob', 'cnt': 1}, {'age': 40, 'name': 'Charlie', 'cnt': 1}]\n--- 7. aggregate() over whole table\nRESULT: {'m': 40}",
+      "note": "Real run of further shapes: (8) HAVING query also gets the spurious name in GROUP BY and returns [] instead of the age-30 group; (9) an explicit .order_by('-name') legitimately adds name to GROUP BY (documented behavior to keep); (10) sliced query also wrong; (11) values(age) after annotate() still groups by name, returning duplicate ages; (12) when name is in values() the GROUP BY is correct; (7) aggregate() over the whole table is unaffected.",
+      "round": 25,
+      "exercises": "real_code"
+    },
+    {
+      "id": "E16",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/models/sql/compiler.py",
+      "start_line": 30,
+      "end_line": 41,
+      "content": "        self.query = query\n        self.connection = connection\n        self.using = using\n        self.quote_cache = {'*': '*'}\n        # The select, klass_info, and annotations are needed by QuerySet.iterator()\n        # these are set as a side-effect of executing the query. Note that we calculate\n        # separately a list of extra select columns needed for grammatical correctness\n        # of the query, but these columns are not included in self.select.\n        self.select = None\n        self.annotation_col_map = None\n        self.klass_info = None\n        self._meta_ordering = None",
+      "note": "SQLCompiler.__init__ initializes self._meta_ordering = None; this flag is the only state distinguishing \"ordering came from Meta.ordering\" from an explicit order_by, and it is set in get_order_by (line 288) and consumed in as_sql (line 599).",
+      "round": 25
+    },
+    {
+      "id": "E17",
+      "kind": "code",
+      "role": "diagnostic",
+      "file": "django/db/models/sql/compiler.py",
+      "start_line": 149,
+      "end_line": 197,
+      "content": "    def collapse_group_by(self, expressions, having):\n        # If the DB can group by primary key, then group by the primary key of\n        # query's main model. Note that for PostgreSQL the GROUP BY clause must\n        # include the primary key of every table, but for MySQL it is enough to\n        # have the main table's primary key.\n        if self.connection.features.allows_group_by_pk:\n            # Determine if the main model's primary key is in the query.\n            pk = None\n            for expr in expressions:\n                # Is this a reference to query's base table primary key? If the\n                # expression isn't a Col-like, then skip the expression.\n                if (getattr(expr, 'target', None) == self.query.model._meta.pk and\n                        getattr(expr, 'alias', None) == self.query.base_table):\n                    pk = expr\n                    break\n            # If the main model's primary key is in the query, group by that\n            # field, HAVING expressions, and expressions associated with tables\n            # that don't have a primary key included in the grouped columns.\n            if pk:\n                pk_aliases = {\n                    expr.alias for expr in expressions\n                    if hasattr(expr, 'target') and expr.target.primary_key\n                }\n                expressions = [pk] + [\n                    expr for expr in expressions\n                    if expr in having or (\n                        getattr(expr, 'alias', None) is not None and expr.alias not in pk_aliases\n                    )\n                ]\n        elif self.connection.features.allows_group_by_selected_pks:\n            # Filter out all expressions associated with a table's primary key\n            # present in the grouped columns. This is done by identifying all\n            # tables that have their primary key included in the grouped\n            # columns and removing non-primary key columns referring to them.\n            # Unmanaged models are excluded because they could be representing\n            # database views on which the optimization might not be allowed.\n            pks = {\n                expr for expr in expressions\n                if (\n                    hasattr(expr, 'target') and\n                    expr.target.primary_key and\n                    self.connection.features.allows_group_by_selected_pks_on_model(expr.target.model)\n                )\n            }\n            aliases = {expr.alias for expr in pks}\n            expressions = [\n                expr for expr in expressions if expr in pks or getattr(expr, 'alias', None) not in aliases\n            ]\n        return expressions",
+      "note": "collapse_group_by (called from get_group_by at line 138) is the other place GROUP BY expressions are post-processed; it only collapses expressions covered by HAVING, so it does not remove Meta.ordering columns.",
+      "round": 25
+    }
+  ]
+}

@@ -1,0 +1,57 @@
+{
+  "instance_id": "django__django-16136",
+  "report": {
+    "observed": "FACTS (all verified by running the repository's real code):\n\n1. Reproduction confirmed. Running /tmp/repro/reproduce.py (real WSGIHandler, GET /demo, the issue's `Demo(View)` with only `async def post`) gives `Demo.view_is_async: True`, response status 500, and the logged traceback ending `TypeError: object HttpResponseNotAllowed can't be used in 'await' expression` (E8, C9).\n\n2. The failing code path, from a runtime trace of that same run: `View.as_view` -> `view()` -> `View.__init__` -> `View.setup` -> `View.dispatch` -> `View.http_method_not_allowed` -> `View._allowed_methods`, and the TypeError is raised where the handler awaits the view callback (E15, C26).\n\n3. Why it happens, isolated by calling the real methods directly (E14, C21):\n   - `AsyncPostOnly.view_is_async` is True (E1: view_is_async looks at the first HTTP handler, here the async `post`).\n   - `as_view()` therefore sets `view._is_coroutine` on the returned callback (E2), so the handler treats the whole view as a coroutine function and awaits its result (E6: `_get_response_async` awaits `wrapped_callback`; the sync WSGI path wraps it with `async_to_sync`).\n   - `View.dispatch` falls back to `self.http_method_not_allowed` for an unimplemented method (E3), and `http_method_not_allowed` is a plain sync method returning a plain `HttpResponseNotAllowed` (E3, E13: a plain HttpResponse subclass, status 405, not awaitable).\n   - Result: `dispatch(GET)` on the async view returns a non-coroutine `HttpResponseNotAllowed` (status 405, Allow: \"POST, OPTIONS\"), and awaiting it raises exactly the reported TypeError (E14).\n\n4. Contrast with the sibling handler: on the same async view, `options()` returns a coroutine that awaits to an `HttpResponse` (E4, E14), and the sync view's `dispatch(GET)` returns a plain 405 response (E14). So `http_method_not_allowed` is the only handler lacking the async wrapping.\n\n5. End-to-end WSGI comparison (E17, C34): sync POST-only view + GET -> 405 with `Allow: POST, OPTIONS` and logs \"Method Not Allowed (GET): /sync\" + \"Method Not Allowed: /sync\"; async POST-only view + GET -> 500, no Allow header, logs \"Method Not Allowed (GET): /async\" + \"Internal Server Error: /async\". Same async view: POST -> 200, OPTIONS -> 200 with Allow header. HEAD on the async view also -> 500.\n\n6. The same failure occurs on the ASGI handler path: GET to the async-only view yields response.start status 500 with the same two log lines (E18, C40), so the defect is in the view layer, not in one handler.\n\n7. Specification sources: docs state as_view() marks the callable as a coroutine function for async handlers, http_method_not_allowed() returns HttpResponseNotAllowed with the allowed methods in plain text, and options() explicitly wraps its response in a coroutine for async views (E9); async class-based views are a documented, released 4.1 feature (E16, E19); existing tests require 405 for unsupported methods on sync views via as_view()(...) and via direct `view.dispatch()` (E10, E11), require view_is_async/as_view coroutine marking and options() coroutine behavior (E7), and the function-based `require_http_methods` decorator shows the established 405 + Allow-list + \"Method Not Allowed (%s): %s\" logging behavior (E12). tests/async/tests.py has no 405 test at all (E20).",
+    "hypotheses": [
+      {
+        "statement": "The bug is that View.http_method_not_allowed returns a plain (non-awaitable) HttpResponseNotAllowed even when the view class is async, so the async dispatch path awaits a plain response and raises TypeError. A correct fix must make the 405 response awaitable for async views (as View.options already does), while sync views keep returning a plain response.",
+        "supporting": [
+          "E1",
+          "E2",
+          "E3",
+          "E4",
+          "E6",
+          "E13",
+          "E14",
+          "E15",
+          "E8",
+          "E17",
+          "E18"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The defect is in the view layer rather than in a specific handler, since it reproduces identically through both WSGIHandler and ASGIHandler.",
+        "supporting": [
+          "E8",
+          "E18",
+          "E15"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "Behavior a fix must preserve: sync views still return a plain 405 response with the correct Allow list and the 'Method Not Allowed (METHOD): path' warning log; async views keep view_is_async=True and an as_view() callback that is a coroutine function; async POST/OPTIONS keep working; mixed sync/async handlers still raise ImproperlyConfigured.",
+        "supporting": [
+          "E5",
+          "E7",
+          "E10",
+          "E11",
+          "E12",
+          "E17",
+          "E9"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The docs for http_method_not_allowed (E9) describe only the plain HttpResponseNotAllowed return and do not mention coroutine wrapping for async views, unlike the options() docs; the documentation itself reflects the buggy asymmetry and would need updating alongside a fix.",
+        "supporting": [
+          "E9",
+          "E4"
+        ],
+        "contradicting": []
+      }
+    ],
+    "unclear": "Not determined: whether a correct fix should wrap the response inside http_method_not_allowed (mirroring options()) or instead adapt in dispatch()/as_view(); the evidence only shows the required observable behavior (awaitable 405 for async views, plain 405 for sync views, Allow header and warning log preserved). Also unclear whether the 405 response for async views should be produced by an inner coroutine function (as options() does) or by making http_method_not_allowed itself async \u2014 both would satisfy the observed contract, but the existing tests (E7) only pin options()'s coroutine behavior, not http_method_not_allowed's. No test currently covers the async 405 path (E20), so a fix will need a new test; the exact expected form of that test is not derivable from the repository alone. Benzi's get_callers could not resolve View.dispatch / View.http_method_not_allowed by name (C42, C43), so the caller set was established from the runtime trace (E15) and search_code (C11) instead."
+  },
+  "note": "agent's own conclusions; not for the spec writer"
+}

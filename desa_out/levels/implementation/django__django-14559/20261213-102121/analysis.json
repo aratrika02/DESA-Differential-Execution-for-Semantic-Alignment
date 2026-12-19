@@ -1,0 +1,184 @@
+{
+ "report": {
+  "summary": "The patch makes `QuerySet.bulk_update()` return the total number of database rows updated instead of returning `None`. A `rows_updated = 0` accumulator is introduced before the `transaction.atomic` block, each batch's `update()` return value is added to it, and the sum is returned after the transaction commits. The empty-objects early return is untouched and still returns `None`. Database side effects, SQL issued, error paths and the method signature are unchanged; only the return value differs. Runtime probes on a real SQLite database confirm the same rows are modified in both versions while the return value goes from `None` to an integer (2, 2, 1, 0, 3, 1, 3, 3 in the probed cases).",
+  "changes": [
+   {
+    "where": "django/db/models/query.py:566-570 (QuerySet.bulk_update), inside/after the `with transaction.atomic(using=self.db, savepoint=False)` block",
+    "condition": "Any call to bulk_update() that reaches the update loop, i.e. `objs` is a non-empty iterable, `fields` is non-empty, all objects have a pk, all fields are concrete non-m2m non-pk fields, and batch_size is not negative (or is None/0). For these calls the method now returns an int.",
+    "before": "The loop body was `self.filter(pk__in=pks).update(**update_kwargs)` with no accumulator and no `return` after the `with` block (buggy_repo lines 566-568), so the function fell off the end and returned `None` for every non-empty input.",
+    "after": "`rows_updated = 0` is initialised before the transaction (line 566), each batch's `update()` result is added with `rows_updated += self.filter(pk__in=pks).update(**update_kwargs)` (line 569), and `return rows_updated` (line 570) returns the integer sum of all batches' row counts. Probe: two existing objects one field -> 2; two objects with batch_size=1 -> 2; three objects batch_size=2 -> 3; two fields -> 3; batch_size=0 (treated as default) -> 3.",
+    "who_is_affected": "Every caller of QuerySet.bulk_update / Manager.bulk_update, including django/db/models/base.py:2138 (`method_set_order`, which ignores the value) and application code; probes exercised the real code path in both trees (C24 patched, C27 unpatched).",
+    "evidence_ids": [
+     "C1",
+     "C2",
+     "C24",
+     "C27"
+    ]
+   },
+   {
+    "where": "django/db/models/query.py:566-570, semantics of the summed value",
+    "condition": "Batches where the UPDATE statement affects fewer rows than the number of objects passed: duplicate pks inside one batch, or pks that do not exist in the database.",
+    "before": "No count was produced at all (returned None).",
+    "after": "The returned integer is the sum of `cursor.rowcount` values reported by `QuerySet.update()` (django/db/models/query.py:784-787 -> SQLUpdateCompiler.execute_sql django/db/models/sql/compiler.py:1581-1593), so it is the number of rows actually matched/updated, not `len(objs)`. Probe: duplicate pk in one batch -> 1; non-existent pk 99999 -> 0; one real pk + one non-existent pk in the same batch -> 1.",
+    "who_is_affected": "Callers that use the return value as a count of objects processed rather than rows touched.",
+    "evidence_ids": [
+     "C1",
+     "C5",
+     "C32",
+     "C24"
+    ]
+   },
+   {
+    "where": "django/db/models/query.py:543-544 (early `return` for empty objs)",
+    "condition": "`objs` is empty (e.g. `bulk_update([], ['note'])`), or any of the earlier ValueError guards fire (negative batch_size, empty fields, unsaved objects, non-concrete/m2m field, pk field).",
+    "before": "Bare `return` -> None; ValueError guards raised before reaching the update loop.",
+    "after": "Unchanged: still a bare `return` at line 544 before `rows_updated` exists, so an empty `objs` list still returns None (not 0). Probes: `bulk_update([], ['note'])` -> None; batch_size=-1 -> ValueError('Batch size must be a positive integer.'); fields=[] -> ValueError('Field names must be given to bulk_update().').",
+    "who_is_affected": "Callers passing empty object lists get None while callers passing non-empty lists get an int, so the return type is not uniform across inputs.",
+    "evidence_ids": [
+     "C1",
+     "C2",
+     "C24",
+     "C27"
+    ]
+   },
+   {
+    "where": "docs/ref/models/querysets.txt:2218-2252 and tests/queries/test_bulk_update.py",
+    "condition": "Documentation and test coverage of bulk_update's return value.",
+    "before": "The docs section for `bulk_update(objs, fields, batch_size=None)` did not describe any return value, and the tests (e.g. test_simple, test_batch_size, test_empty_objects) call the method without asserting on a result.",
+    "after": "Docs and tests are unchanged by the patch (git status shows only django/db/models/query.py modified); the new int return value is undocumented and unasserted in the test suite.",
+    "who_is_affected": "Readers of the docs / test suite; the documented signature `bulk_update(objs, fields, batch_size=None)` is unchanged.",
+    "evidence_ids": [
+     "C7",
+     "C8",
+     "C9",
+     "C11",
+     "C19"
+    ]
+   }
+  ]
+ },
+ "evidence": [
+  {
+   "id": "C1",
+   "kind": "tool_result",
+   "tool": "get_source",
+   "tool_args": {
+    "file": "django/db/models/query.py",
+    "start": 520,
+    "end": 580
+   },
+   "content": "django/db/models/query.py:520|                     for result, field in zip(results, opts.db_returning_fields):\ndjango/db/models/query.py:521|                         setattr(obj_without_pk, field.attname, result)\ndjango/db/models/query.py:522|                     obj_without_pk._state.adding = False\ndjango/db/models/query.py:523|                     obj_without_pk._state.db = self.db\ndjango/db/models/query.py:524| \ndjango/db/models/query.py:525|         return objs\ndjango/db/models/query.py:526| \ndjango/db/models/query.py:527|     def bulk_update(self, objs, fields, batch_size=None):\ndjango/db/models/query.py:528|         \"\"\"\ndjango/db/models/query.py:529|         Update the given fields in each of the given objects in the database.\ndjango/db/models/query.py:530|         \"\"\"\ndjango/db/models/query.py:531|         if batch_size is not None and batch_size < 0:\ndjango/db/models/query.py:532|             raise ValueError('Batch size must be a positive integer.')\ndjango/db/models/query.py:533|         if not fields:\ndjango/db/models/query.py:534|             raise ValueError('Field names must be given to bulk_update().')\ndjango/db/models/query.py:535|         objs = tuple(objs)\ndjango/db/models/query.py:536|         if any(obj.pk is None for obj in objs):\ndjango/db/models/query.py:537|             raise ValueError('All bulk_update() objects must have a primary key set.')\ndjango/db/models/query.py:538|         fields = [self.model._meta.get_field(name) for name in fields]\ndjango/db/models/query.py:539|         if any(not f.concrete or f.many_to_many for f in fields):\ndjango/db/models/query.py:540|             raise ValueError('bulk_update() can only be used with concrete fields.')\ndjango/db/models/query.py:541|         if any(f.primary_key for f in fields):\ndjango/db/models/query.py:542|             raise ValueError('bulk_update() cannot be used with primary key fields.')\ndjango/db/models/query.py:543|         if not objs:\ndjango/db/models/query.py:544|             return\ndjango/db/models/query.py:545|         # PK is used twice in the resulting update query, once in the filter\ndjango/db/models/query.py:546|         # and once in the WHEN. Each field will also have one CAST.\ndjango/db/models/query.py:547|         max_batch_size = connections[self.db].ops.bulk_batch_size(['pk', 'pk'] + fields, objs)\ndjango/db/models/query.py:548|         batch_size = min(batch_size, max_batch_size) if batch_size else max_batch_size\ndjango/db/models/query.py:549|         requires_casting = connections[self.db].features.requires_casted_case_in_updates\ndjango/db/models/query.py:550|         batches = (objs[i:i + batch_size] for i in range(0, len(objs), batch_size))\ndjango/db/models/query.py:551|         updates = []\ndjango/db/models/query.py:552|         for batch_objs in batches:\ndjango/db/models/query.py:553|             update_kwargs = {}\ndjango/db/models/query.py:554|             for field in fields:\ndjango/db/models/query.py:555|                 when_statements = []\ndjango/db/models/query.py:556|                 for obj in batch_objs:\ndjango/db/models/query.py:557|                     attr = getattr(obj, field.attname)\ndjango/db/models/query.py:558|                     if not isinstance(attr, Expression):\ndjango/db/models/query.py:559|                         attr = Value(attr, output_field=field)\ndjango/db/models/query.py:560|                     when_statements.append(When(pk=obj.pk, then=attr))\ndjango/db/models/query.py:561|                 case_statement = Case(*when_statements, output_field=field)\ndjango/db/models/query.py:562|                 if requires_casting:\ndjango/db/models/query.py:563|                     case_statement = Cast(case_statement, output_field=field)\ndjango/db/models/query.py:564|                 update_kwargs[field.attname] = case_statement\ndjango/db/models/query.py:565|             updates.append(([obj.pk for obj in batch_objs], update_kwargs))\ndjango/db/models/query.py:566|         rows_updated = 0\ndjango/db/models/query.py:567|         with transaction.atomic(using=self.db, savepoint=False):\ndjango/db/models/query.py:568|             for pks, update_kwargs in updates:\ndjango/db/models/query.py:569|                 rows_updated += self.filter(pk__in=pks).update(**update_kwargs)\ndjango/db/models/query.py:570|         return rows_updated\ndjango/db/models/query.py:571|     bulk_update.alters_data = True\ndjango/db/models/query.py:572| \ndjango/db/models/query.py:573|     def get_or_create(self, defaults=None, **kwargs):\ndjango/db/models/query.py:574|         \"\"\"\ndjango/db/models/query.py:575|         Look up an object with the given kwargs, creating one if necessary.\ndjango/db/models/query.py:576|         Return a tuple of (object, created), where created is a boolean\ndjango/db/models/query.py:577|         specifying whether an object was created.\ndjango/db/models/query.py:578|         \"\"\"\ndjango/db/models/query.py:579|         # The get() needs to be targeted at the write database in order\ndjango/db/models/query.py:580|         # to avoid potential transaction consistency problems."
+  },
+  {
+   "id": "C2",
+   "kind": "tool_result",
+   "tool": "get_source",
+   "tool_args": {
+    "file": "/tmp/sdsl_work/buggy_repo/django/db/models/query.py",
+    "start": 520,
+    "end": 580
+   },
+   "content": "/tmp/sdsl_work/buggy_repo/django/db/models/query.py:520|                     for result, field in zip(results, opts.db_returning_fields):\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:521|                         setattr(obj_without_pk, field.attname, result)\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:522|                     obj_without_pk._state.adding = False\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:523|                     obj_without_pk._state.db = self.db\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:524| \n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:525|         return objs\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:526| \n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:527|     def bulk_update(self, objs, fields, batch_size=None):\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:528|         \"\"\"\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:529|         Update the given fields in each of the given objects in the database.\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:530|         \"\"\"\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:531|         if batch_size is not None and batch_size < 0:\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:532|             raise ValueError('Batch size must be a positive integer.')\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:533|         if not fields:\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:534|             raise ValueError('Field names must be given to bulk_update().')\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:535|         objs = tuple(objs)\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:536|         if any(obj.pk is None for obj in objs):\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:537|             raise ValueError('All bulk_update() objects must have a primary key set.')\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:538|         fields = [self.model._meta.get_field(name) for name in fields]\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:539|         if any(not f.concrete or f.many_to_many for f in fields):\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:540|             raise ValueError('bulk_update() can only be used with concrete fields.')\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:541|         if any(f.primary_key for f in fields):\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:542|             raise ValueError('bulk_update() cannot be used with primary key fields.')\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:543|         if not objs:\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:544|             return\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:545|         # PK is used twice in the resulting update query, once in the filter\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:546|         # and once in the WHEN. Each field will also have one CAST.\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:547|         max_batch_size = connections[self.db].ops.bulk_batch_size(['pk', 'pk'] + fields, objs)\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:548|         batch_size = min(batch_size, max_batch_size) if batch_size else max_batch_size\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:549|         requires_casting = connections[self.db].features.requires_casted_case_in_updates\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:550|         batches = (objs[i:i + batch_size] for i in range(0, len(objs), batch_size))\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:551|         updates = []\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:552|         for batch_objs in batches:\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:553|             update_kwargs = {}\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:554|             for field in fields:\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:555|                 when_statements = []\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:556|                 for obj in batch_objs:\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:557|                     attr = getattr(obj, field.attname)\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:558|                     if not isinstance(attr, Expression):\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:559|                         attr = Value(attr, output_field=field)\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:560|                     when_statements.append(When(pk=obj.pk, then=attr))\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:561|                 case_statement = Case(*when_statements, output_field=field)\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:562|                 if requires_casting:\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:563|                     case_statement = Cast(case_statement, output_field=field)\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:564|                 update_kwargs[field.attname] = case_statement\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:565|             updates.append(([obj.pk for obj in batch_objs], update_kwargs))\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:566|         with transaction.atomic(using=self.db, savepoint=False):\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:567|             for pks, update_kwargs in updates:\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:568|                 self.filter(pk__in=pks).update(**update_kwargs)\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:569|     bulk_update.alters_data = True\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:570| \n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:571|     def get_or_create(self, defaults=None, **kwargs):\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:572|         \"\"\"\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:573|         Look up an object with the given kwargs, creating one if necessary.\n/tmp/sdsl_work/buggy_repo/django/db/models/query.py:574|         Retur"
+  },
+  {
+   "id": "C5",
+   "kind": "tool_result",
+   "tool": "search_method_in_class",
+   "tool_args": {
+    "m": "update",
+    "cls": "QuerySet"
+   },
+   "content": "Found 1 methods named 'update' in class 'QuerySet'.\n\nQuerySet.update (django/db/models/query.py:771-787):\ndjango/db/models/query.py:771|     def update(self, **kwargs):\ndjango/db/models/query.py:772|         \"\"\"\ndjango/db/models/query.py:773|         Update all elements in the current QuerySet, setting all the given\ndjango/db/models/query.py:774|         fields to the appropriate values.\ndjango/db/models/query.py:775|         \"\"\"\ndjango/db/models/query.py:776|         self._not_support_combined_queries('update')\ndjango/db/models/query.py:777|         if self.query.is_sliced:\ndjango/db/models/query.py:778|             raise TypeError('Cannot update a query once a slice has been taken.')\ndjango/db/models/query.py:779|         self._for_write = True\ndjango/db/models/query.py:780|         query = self.query.chain(sql.UpdateQuery)\ndjango/db/models/query.py:781|         query.add_update_values(kwargs)\ndjango/db/models/query.py:782|         # Clear any annotations so that they won't be present in subqueries.\ndjango/db/models/query.py:783|         query.annotations = {}\ndjango/db/models/query.py:784|         with transaction.mark_for_rollback_on_error(using=self.db):\ndjango/db/models/query.py:785|             rows = query.get_compiler(self.db).execute_sql(CURSOR)\ndjango/db/models/query.py:786|         self._result_cache = None\ndjango/db/models/query.py:787|         return rows"
+  },
+  {
+   "id": "C7",
+   "kind": "tool_result",
+   "tool": "get_source",
+   "tool_args": {
+    "file": "docs/ref/models/querysets.txt",
+    "start": 2218,
+    "end": 2262
+   },
+   "content": "docs/ref/models/querysets.txt:2218| ``bulk_update()``\ndocs/ref/models/querysets.txt:2219| ~~~~~~~~~~~~~~~~~\ndocs/ref/models/querysets.txt:2220| \ndocs/ref/models/querysets.txt:2221| .. method:: bulk_update(objs, fields, batch_size=None)\ndocs/ref/models/querysets.txt:2222| \ndocs/ref/models/querysets.txt:2223| This method efficiently updates the given fields on the provided model\ndocs/ref/models/querysets.txt:2224| instances, generally with one query::\ndocs/ref/models/querysets.txt:2225| \ndocs/ref/models/querysets.txt:2226|     >>> objs = [\ndocs/ref/models/querysets.txt:2227|     ...    Entry.objects.create(headline='Entry 1'),\ndocs/ref/models/querysets.txt:2228|     ...    Entry.objects.create(headline='Entry 2'),\ndocs/ref/models/querysets.txt:2229|     ... ]\ndocs/ref/models/querysets.txt:2230|     >>> objs[0].headline = 'This is entry 1'\ndocs/ref/models/querysets.txt:2231|     >>> objs[1].headline = 'This is entry 2'\ndocs/ref/models/querysets.txt:2232|     >>> Entry.objects.bulk_update(objs, ['headline'])\ndocs/ref/models/querysets.txt:2233| \ndocs/ref/models/querysets.txt:2234| :meth:`.QuerySet.update` is used to save the changes, so this is more efficient\ndocs/ref/models/querysets.txt:2235| than iterating through the list of models and calling ``save()`` on each of\ndocs/ref/models/querysets.txt:2236| them, but it has a few caveats:\ndocs/ref/models/querysets.txt:2237| \ndocs/ref/models/querysets.txt:2238| * You cannot update the model's primary key.\ndocs/ref/models/querysets.txt:2239| * Each model's ``save()`` method isn't called, and the\ndocs/ref/models/querysets.txt:2240|   :attr:`~django.db.models.signals.pre_save` and\ndocs/ref/models/querysets.txt:2241|   :attr:`~django.db.models.signals.post_save` signals aren't sent.\ndocs/ref/models/querysets.txt:2242| * If updating a large number of columns in a large number of rows, the SQL\ndocs/ref/models/querysets.txt:2243|   generated can be very large. Avoid this by specifying a suitable\ndocs/ref/models/querysets.txt:2244|   ``batch_size``.\ndocs/ref/models/querysets.txt:2245| * Updating fields defined on multi-table inheritance ancestors will incur an\ndocs/ref/models/querysets.txt:2246|   extra query per ancestor.\ndocs/ref/models/querysets.txt:2247| * When an individual batch contains duplicates, only the first instance in that\ndocs/ref/models/querysets.txt:2248|   batch will result in an update.\ndocs/ref/models/querysets.txt:2249| \ndocs/ref/models/querysets.txt:2250| The ``batch_size`` parameter controls how many objects are saved in a single\ndocs/ref/models/querysets.txt:2251| query. The default is to update all objects in one batch, except for SQLite\ndocs/ref/models/querysets.txt:2252| and Oracle which have restrictions on the number of variables used in a query.\ndocs/ref/models/querysets.txt:2253| \ndocs/ref/models/querysets.txt:2254| ``count()``\ndocs/ref/models/querysets.txt:2255| ~~~~~~~~~~~\ndocs/ref/models/querysets.txt:2256| \ndocs/ref/models/querysets.txt:2257| .. method:: count()\ndocs/ref/models/querysets.txt:2258| \ndocs/ref/models/querysets.txt:2259| Returns an integer representing the number of objects in the database matching\ndocs/ref/models/querysets.txt:2260| the ``QuerySet``.\ndocs/ref/models/querysets.txt:2261| \ndocs/ref/models/querysets.txt:2262| Example::"
+  },
+  {
+   "id": "C8",
+   "kind": "tool_result",
+   "tool": "get_source",
+   "tool_args": {
+    "file": "/tmp/sdsl_work/buggy_repo/docs/ref/models/querysets.txt",
+    "start": 2218,
+    "end": 2245
+   },
+   "content": "/tmp/sdsl_work/buggy_repo/docs/ref/models/querysets.txt:2218| ``bulk_update()``\n/tmp/sdsl_work/buggy_repo/docs/ref/models/querysets.txt:2219| ~~~~~~~~~~~~~~~~~\n/tmp/sdsl_work/buggy_repo/docs/ref/models/querysets.txt:2220| \n/tmp/sdsl_work/buggy_repo/docs/ref/models/querysets.txt:2221| .. method:: bulk_update(objs, fields, batch_size=None)\n/tmp/sdsl_work/buggy_repo/docs/ref/models/querysets.txt:2222| \n/tmp/sdsl_work/buggy_repo/docs/ref/models/querysets.txt:2223| This method efficiently updates the given fields on the provided model\n/tmp/sdsl_work/buggy_repo/docs/ref/models/querysets.txt:2224| instances, generally with one query::\n/tmp/sdsl_work/buggy_repo/docs/ref/models/querysets.txt:2225| \n/tmp/sdsl_work/buggy_repo/docs/ref/models/querysets.txt:2226|     >>> objs = [\n/tmp/sdsl_work/buggy_repo/docs/ref/models/querysets.txt:2227|     ...    Entry.objects.create(headline='Entry 1'),\n/tmp/sdsl_work/buggy_repo/docs/ref/models/querysets.txt:2228|     ...    Entry.objects.create(headline='Entry 2'),\n/tmp/sdsl_work/buggy_repo/docs/ref/models/querysets.txt:2229|     ... ]\n/tmp/sdsl_work/buggy_repo/docs/ref/models/querysets.txt:2230|     >>> objs[0].headline = 'This is entry 1'\n/tmp/sdsl_work/buggy_repo/docs/ref/models/querysets.txt:2231|     >>> objs[1].headline = 'This is entry 2'\n/tmp/sdsl_work/buggy_repo/docs/ref/models/querysets.txt:2232|     >>> Entry.objects.bulk_update(objs, ['headline'])\n/tmp/sdsl_work/buggy_repo/docs/ref/models/querysets.txt:2233| \n/tmp/sdsl_work/buggy_repo/docs/ref/models/querysets.txt:2234| :meth:`.QuerySet.update` is used to save the changes, so this is more efficient\n/tmp/sdsl_work/buggy_repo/docs/ref/models/querysets.txt:2235| than iterating through the list of models and calling ``save()`` on each of\n/tmp/sdsl_work/buggy_repo/docs/ref/models/querysets.txt:2236| them, but it has a few caveats:\n/tmp/sdsl_work/buggy_repo/docs/ref/models/querysets.txt:2237| \n/tmp/sdsl_work/buggy_repo/docs/ref/models/querysets.txt:2238| * You cannot update the model's primary key.\n/tmp/sdsl_work/buggy_repo/docs/ref/models/querysets.txt:2239| * Each model's ``save()`` method isn't called, and the\n/tmp/sdsl_work/buggy_repo/docs/ref/models/querysets.txt:2240|   :attr:`~django.db.models.signals.pre_save` and\n/tmp/sdsl_work/buggy_repo/docs/ref/models/querysets.txt:2241|   :attr:`~django.db.models.signals.post_save` signals aren't sent.\n/tmp/sdsl_work/buggy_repo/docs/ref/models/querysets.txt:2242| * If updating a large number of columns in a large number of rows, the SQL\n/tmp/sdsl_work/buggy_repo/docs/ref/models/querysets.txt:2243|   generated can be very large. Avoid this by specifying a suitable\n/tmp/sdsl_work/buggy_repo/docs/ref/models/querysets.txt:2244|   ``batch_size``.\n/tmp/sdsl_work/buggy_repo/docs/ref/models/querysets.txt:2245| * Updating fields defined on multi-table inheritance ancestors will incur an"
+  },
+  {
+   "id": "C9",
+   "kind": "tool_result",
+   "tool": "search_code_in_file",
+   "tool_args": {
+    "c": "assertEqual",
+    "file": "tests/queries/test_bulk_update.py"
+   },
+   "content": "Found 3 code matches for 'assertEqual' in 'tests/queries/test_bulk_update.py'.\n\ntests/queries/test_bulk_update.py:93|         for note in self.notes:\ntests/queries/test_bulk_update.py:94|             note.note = Lower('note')\ntests/queries/test_bulk_update.py:95|         Note.objects.bulk_update(self.notes, ['note'])\ntests/queries/test_bulk_update.py:96|         self.assertEqual(set(Note.objects.values_list('note', flat=True)), {'test'})\ntests/queries/test_bulk_update.py:97| \ntests/queries/test_bulk_update.py:98|     # Tests that use self.notes go here, otherwise put them in another class.\ntests/queries/test_bulk_update.py:99| \n\ntests/queries/test_bulk_update.py:153|         model.custom_column = 2\ntests/queries/test_bulk_update.py:154|         CustomDbColumn.objects.bulk_update([model], fields=['custom_column'])\ntests/queries/test_bulk_update.py:155|         model.refresh_from_db()\ntests/queries/test_bulk_update.py:156|         self.assertEqual(model.custom_column, 2)\ntests/queries/test_bulk_update.py:157| \ntests/queries/test_bulk_update.py:158|     def test_custom_pk(self):\ntests/queries/test_bulk_update.py:159|         custom_pks = [\n\ntests/queries/test_bulk_update.py:173|         order.name = 'updated'\ntests/queries/test_bulk_update.py:174|         Order.objects.bulk_update([order], ['name'])\ntests/queries/test_bulk_update.py:175|         order.refresh_from_db()\ntests/queries/test_bulk_update.py:176|         self.assertEqual(order.name, 'updated')\ntests/queries/test_bulk_update.py:177| \ntests/queries/test_bulk_update.py:178|     def test_inherited_fields(self):\ntests/queries/test_bulk_update.py:179|         special_categories = ["
+  },
+  {
+   "id": "C11",
+   "kind": "tool_result",
+   "tool": "get_source",
+   "tool_args": {
+    "end": 136,
+    "file": "tests/queries/test_bulk_update.py",
+    "start": 100
+   },
+   "content": "tests/queries/test_bulk_update.py:100| \ntests/queries/test_bulk_update.py:101| class BulkUpdateTests(TestCase):\ntests/queries/test_bulk_update.py:102|     def test_no_fields(self):\ntests/queries/test_bulk_update.py:103|         msg = 'Field names must be given to bulk_update().'\ntests/queries/test_bulk_update.py:104|         with self.assertRaisesMessage(ValueError, msg):\ntests/queries/test_bulk_update.py:105|             Note.objects.bulk_update([], fields=[])\ntests/queries/test_bulk_update.py:106| \ntests/queries/test_bulk_update.py:107|     def test_invalid_batch_size(self):\ntests/queries/test_bulk_update.py:108|         msg = 'Batch size must be a positive integer.'\ntests/queries/test_bulk_update.py:109|         with self.assertRaisesMessage(ValueError, msg):\ntests/queries/test_bulk_update.py:110|             Note.objects.bulk_update([], fields=['note'], batch_size=-1)\ntests/queries/test_bulk_update.py:111| \ntests/queries/test_bulk_update.py:112|     def test_nonexistent_field(self):\ntests/queries/test_bulk_update.py:113|         with self.assertRaisesMessage(FieldDoesNotExist, \"Note has no field named 'nonexistent'\"):\ntests/queries/test_bulk_update.py:114|             Note.objects.bulk_update([], ['nonexistent'])\ntests/queries/test_bulk_update.py:115| \ntests/queries/test_bulk_update.py:116|     pk_fields_error = 'bulk_update() cannot be used with primary key fields.'\ntests/queries/test_bulk_update.py:117| \ntests/queries/test_bulk_update.py:118|     def test_update_primary_key(self):\ntests/queries/test_bulk_update.py:119|         with self.assertRaisesMessage(ValueError, self.pk_fields_error):\ntests/queries/test_bulk_update.py:120|             Note.objects.bulk_update([], ['id'])\ntests/queries/test_bulk_update.py:121| \ntests/queries/test_bulk_update.py:122|     def test_update_custom_primary_key(self):\ntests/queries/test_bulk_update.py:123|         with self.assertRaisesMessage(ValueError, self.pk_fields_error):\ntests/queries/test_bulk_update.py:124|             CustomPk.objects.bulk_update([], ['name'])\ntests/queries/test_bulk_update.py:125| \ntests/queries/test_bulk_update.py:126|     def test_empty_objects(self):\ntests/queries/test_bulk_update.py:127|         with self.assertNumQueries(0):\ntests/queries/test_bulk_update.py:128|             Note.objects.bulk_update([], ['note'])\ntests/queries/test_bulk_update.py:129| \ntests/queries/test_bulk_update.py:130|     def test_large_batch(self):\ntests/queries/test_bulk_update.py:131|         Note.objects.bulk_create([\ntests/queries/test_bulk_update.py:132|             Note(note=str(i), misc=str(i))\ntests/queries/test_bulk_update.py:133|             for i in range(0, 2000)\ntests/queries/test_bulk_update.py:134|         ])\ntests/queries/test_bulk_update.py:135|         notes = list(Note.objects.all())\ntests/queries/test_bulk_update.py:136|         Note.objects.bulk_update(notes, ['note'])"
+  },
+  {
+   "id": "C19",
+   "kind": "tool_result",
+   "tool": "run_python",
+   "tool_args": {
+    "script": "/tmp/sdsl_work/gitinfo.py"
+   },
+   "content": "$ python /tmp/sdsl_work/gitinfo.py \nexit code: 0\n--- stdout ---\n5d31c7b7ca SWE-bench\nd79be3ed39 Refs #32880 -- Rearranged logging security notes.\nf5ea9aa2f3 Fixed #32807 -- Fixed JSONField crash when redisplaying None values.\n\n M django/db/models/query.py\n\n django/db/models/query.py | 4 +++-\n 1 file changed, 3 insertions(+), 1 deletion(-)\n\n\n--- stderr ---\n"
+  },
+  {
+   "id": "C24",
+   "kind": "tool_result",
+   "tool": "run_python",
+   "tool_args": {
+    "args": [
+     "/testbed"
+    ],
+    "script": "/tmp/sdsl_work/bu_probe2.py"
+   },
+   "content": "$ python /tmp/sdsl_work/bu_probe2.py /testbed\nexit code: 1\n--- stdout ---\ndjango from: /testbed/django/__init__.py\n\n--- stderr ---\nTraceback (most recent call last):\n  File \"/tmp/sdsl_work/bu_probe2.py\", line 26, in <module>\n    django.setup()\n  File \"/testbed/django/__init__.py\", line 24, in setup\n    apps.populate(settings.INSTALLED_APPS)\n  File \"/testbed/django/apps/registry.py\", line 114, in populate\n    app_config.import_models()\n  File \"/testbed/django/apps/config.py\", line 298, in import_models\n    if module_has_submodule(self.module, MODELS_MODULE_NAME):\n  File \"/testbed/django/utils/module_loading.py\", line 74, in module_has_submodule\n    return importlib_find(full_module_name, package_path) is not None\n  File \"/opt/miniconda3/envs/testbed/lib/python3.8/importlib/util.py\", line 114, in find_spec\n    raise ValueError('{}.__spec__ is None'.format(name))\nValueError: scratchapp.models.__spec__ is None\n"
+  },
+  {
+   "id": "C27",
+   "kind": "tool_result",
+   "tool": "run_python",
+   "tool_args": {
+    "args": [
+     "/tmp/sdsl_work/buggy_repo"
+    ],
+    "script": "/tmp/sdsl_work/bu_probe3.py"
+   },
+   "content": "$ python /tmp/sdsl_work/bu_probe3.py /tmp/sdsl_work/buggy_repo\nexit code: 0\n--- stdout ---\ndjango from: /tmp/sdsl_work/buggy_repo/django/__init__.py\ncase1 two objs one field: returned None\ncase2 batch_size=1 (2 objs): returned None\ncase3 empty objs: returned None\ncase4 duplicate pk single batch: returned None\ncase5 nonexistent pk: returned None\ncase6 3 objs batch_size=2: returned None\ncase7 mixed real+ghost pk: returned None\ncase8 two fields: returned None\ncase9 negative batch_size: raised ValueError: Batch size must be a positive integer.\ncase10 no fields: raised ValueError: Field names must be given to bulk_update().\ncase11 batch_size=0: returned None\ndb notes: [(1, 'dup1'), (2, 'b1-upd-b'), (3, 'f-m0'), (4, 'f-m1'), (5, 'f-m2')]\n\n--- stderr ---\n"
+  },
+  {
+   "id": "C32",
+   "kind": "tool_result",
+   "tool": "search_method_in_class",
+   "tool_args": {
+    "cls": "SQLUpdateCompiler",
+    "m": "execute_sql"
+   },
+   "content": "Found 1 methods named 'execute_sql' in class 'SQLUpdateCompiler'.\n\nSQLUpdateCompiler.execute_sql (django/db/models/sql/compiler.py:1574-1593):\ndjango/db/models/sql/compiler.py:1574|     def execute_sql(self, result_type):\ndjango/db/models/sql/compiler.py:1575|         \"\"\"\ndjango/db/models/sql/compiler.py:1576|         Execute the specified update. Return the number of rows affected by\ndjango/db/models/sql/compiler.py:1577|         the primary update query. The \"primary update query\" is the first\ndjango/db/models/sql/compiler.py:1578|         non-empty query that is executed. Row counts for any subsequent,\ndjango/db/models/sql/compiler.py:1579|         related queries are not available.\ndjango/db/models/sql/compiler.py:1580|         \"\"\"\ndjango/db/models/sql/compiler.py:1581|         cursor = super().execute_sql(result_type)\ndjango/db/models/sql/compiler.py:1582|         try:\ndjango/db/models/sql/compiler.py:1583|             rows = cursor.rowcount if cursor else 0\ndjango/db/models/sql/compiler.py:1584|             is_empty = cursor is None\ndjango/db/models/sql/compiler.py:1585|         finally:\ndjango/db/models/sql/compiler.py:1586|             if cursor:\ndjango/db/models/sql/compiler.py:1587|                 cursor.close()\ndjango/db/models/sql/compiler.py:1588|         for query in self.query.get_related_updates():\ndjango/db/models/sql/compiler.py:1589|             aux_rows = query.get_compiler(self.using).execute_sql(result_type)\ndjango/db/models/sql/compiler.py:1590|             if is_empty and aux_rows:\ndjango/db/models/sql/compiler.py:1591|                 rows = aux_rows\ndjango/db/models/sql/compiler.py:1592|                 is_empty = False\ndjango/db/models/sql/compiler.py:1593|         return rows"
+  }
+ ],
+ "ended_by": "report",
+ "rounds": 20,
+ "error": null,
+ "prompt_version": "desa-patch-analysis-v1"
+}

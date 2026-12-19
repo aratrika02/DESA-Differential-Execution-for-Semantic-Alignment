@@ -1,0 +1,54 @@
+{
+  "instance_id": "pydata__xarray-7393",
+  "report": {
+    "observed": "Reproduced the issue with the real xarray code (E1): `ds = xr.Dataset(coords={'a': np.array([0], dtype='i4')})`; `ds['a'].values.dtype` is int32 but `ds.stack(b=('a',))['a'].values.dtype` is int64, so the issue's comparison is False.\n\nWhere the problem lives:\n- `PandasMultiIndex.stack` (xarray/core/indexes.py:686-716, E3) builds the pandas MultiIndex from `lev.factorize()` levels (line 709) and separately records `level_coords_dtype = {k: var.dtype ...}` (line 714). The recorded dtype is int32, but the pandas level dtype is int64.\n- `PandasMultiIndex.create_variables` (indexes.py:826-850, E7) builds each level coordinate as `PandasMultiIndexingAdapter(self.index, dtype=self.level_coords_dtype[name], level=name)`, so the adapter does receive dtype=int32.\n- `PandasMultiIndexingAdapter.__array__` (indexing.py:1533-1537, E2) returns `self.array.get_level_values(self.level).values` directly, ignoring both `self.dtype` and the `dtype` argument. That is where the int64 leaks out.\n- Call chain: `Dataset.stack` (dataset.py:4598-4602, E17) -> `Dataset._stack_once` (dataset.py:4536-4545, E18) -> `index_cls.stack(...)` then `idx.create_variables(product_vars)`; `DataArray.stack` (dataarray.py:2748) delegates to `Dataset.stack`.\n\nWhat actually happens at runtime (E6, E11, real code):\n- On the stacked dataset: `var.dtype` = int32, `adapter.dtype` = int32, `level_coords_dtype` = {'a': int32}, but `np.asarray(adapter).dtype` = int64, `var.values.dtype` = int64, `st['a'].values.dtype` = int64, `st['a'].data.dtype` = int64, `st['a'].to_index().dtype` = int64, `st['a'].to_pandas().dtype` = int64.\n- The scalar path already honours the dtype: `adapter[BasicIndexer((0,))]` and `var[0].values` give int32 (E11, E12, E13).\n- The mismatch is general, not int32-specific: f4 -> float64, u1 -> uint64, i2 -> int64; only dtypes that already equal pandas' promoted dtype (i8, f8) look correct. Multi-level stack: a int32->int64, c int16->int64 (E6).\n- `unstack('b')` restores int32 (E6), and `isel`/`copy` keep the wrong int64 (E11).\n- xarray's own invariant checker `_assert_dataset_invariants` PASSES on the stacked dataset (E9), because `_assert_indexes_invariants_checks` only compares `index.level_coords_dtype[name] == var.dtype` (declared metadata) and pandas index equality, never the materialized values' dtype (E5, E10). So the existing invariant machinery cannot detect this bug.\n- The dataset repr shows `* a (b) int32 0 1` while `.values` is int64 (E11 excerpt includes the repr).\n\nSpecification material collected: base-class `PandasIndexingAdapter.__array__` casts to `self.dtype` via `np.asarray(array.values, dtype=dtype)` (E4); `_convert_scalar` casts scalars to `self.dtype` (E13); class docstrings say the adapters exist \"to preserve dtypes\" / to create one instance per level (E16); `PandasMultiIndex.stack` docstring says it \"Keeps levels the same (doesn't refactorize them) so that it gives back the original labels after a stack/unstack roundtrip\" (E15); existing test `test_create_variables` asserts `actual[k].dtype == index.level_coords_dtype[k]` (E8); existing `Dataset.test_stack` asserts stack keeps level values/attrs and index ordering (E14).",
+    "hypotheses": [
+      {
+        "statement": "The dtype change originates in PandasMultiIndexingAdapter.__array__, which returns the pandas level values without casting to the adapter's stored dtype; casting there (as the base class PandasIndexingAdapter.__array__ and _convert_scalar already do) would make the stacked level coordinate's .values int32 again.",
+        "supporting": [
+          "E1",
+          "E2",
+          "E3",
+          "E4",
+          "E6",
+          "E11",
+          "E12",
+          "E13",
+          "E16"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The declared dtype metadata is already correct (int32) throughout the stack path, so the bug is purely in materialization, not in PandasMultiIndex.stack's level_coords_dtype bookkeeping.",
+        "supporting": [
+          "E3",
+          "E6",
+          "E7",
+          "E11"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The bug is invisible to xarray's existing tests and invariant checks because they compare only declared dtypes and pandas index equality, never the dtype of materialized level values; a correct fix must keep those existing checks passing while making .values match the declared dtype.",
+        "supporting": [
+          "E5",
+          "E8",
+          "E9",
+          "E10",
+          "E14"
+        ],
+        "contradicting": []
+      },
+      {
+        "statement": "The same divergence can also appear via PandasIndex.from_variables, which takes get_level_values(level) but records coord_dtype=var.dtype (observed: st['a'].to_index().dtype is int64 while .dtype is int32).",
+        "supporting": [
+          "E11",
+          "E19"
+        ],
+        "contradicting": []
+      }
+    ],
+    "unclear": "Not verified: whether a fix in __array__ alone is sufficient for every consumer (e.g. to_index()/to_pandas(), which go through PandasIndex.from_variables and pandas' own level dtype, and the repr path via _get_array_subset). I did not run the full test suite, so I cannot say which existing tests would change behaviour (e.g. tests that build expected MultiIndexes with int64 levels, like Dataset.test_stack). I also did not check whether non-numeric/object or datetime level dtypes (e.g. datetime64[ns] vs [s], or string levels) are affected by the same missing cast, nor whether casting in __array__ could break the 'preserve indexing efficiency' goal for large multi-indexes. No documentation mentions level_coords_dtype (search returned nothing)."
+  },
+  "note": "agent's own conclusions; not for the spec writer"
+}

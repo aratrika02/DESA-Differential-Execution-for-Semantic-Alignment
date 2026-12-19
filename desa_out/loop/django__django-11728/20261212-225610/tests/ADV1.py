@@ -1,0 +1,45 @@
+from desa_obs import case, observe
+import sys
+sys.dont_write_bytecode = True
+import types
+
+import django
+from django.conf import settings
+
+settings.configure(
+    DEBUG=True,
+    DATABASES={},
+    INSTALLED_APPS=['django.contrib.contenttypes', 'django.contrib.auth'],
+    ROOT_URLCONF='desa_tmp_urls',
+)
+django.setup()
+
+from django.urls import re_path
+from django.contrib.admindocs.views import ViewIndexView
+
+
+def myview(request):
+    pass
+
+
+mod = types.ModuleType('desa_tmp_urls')
+mod.urlpatterns = [
+    re_path(r'entries/(?P<pk>[^/.]+)/relationships/(?P<related_field>\w+)', myview),
+    re_path(r'^a/(\w+)', myview),
+    re_path(r'^b/(?P<x>\w+)/$', myview),
+]
+sys.modules['desa_tmp_urls'] = mod
+
+_cache = {}
+
+
+def urls():
+    if 'u' not in _cache:
+        ctx = ViewIndexView().get_context_data()
+        _cache['u'] = [v['url'] for v in ctx['views']]
+    return _cache['u']
+
+
+case('named_trailing_url', lambda: urls()[0])
+case('unnamed_trailing_url', lambda: urls()[1])
+case('slash_url', lambda: urls()[2])
