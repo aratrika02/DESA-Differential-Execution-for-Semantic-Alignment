@@ -4,21 +4,22 @@
 
 | | |
 |---|---|
-| CPU path | Python 3.10-3.12; `requirements-cpu.lock` (PyYAML, networkx, numpy, pytest, matplotlib, pillow and their pins); tested on Python 3.10.12, Linux aarch64, 4 cores, 4 GB RAM |
+| CPU path | Python 3.10-3.12; `requirements-cpu.lock` (PyYAML, networkx, numpy, pytest, matplotlib, pillow and their pins); tested on Python 3.12.10, macOS 15.6 (Apple Silicon, 10 cores; committed `compute*.json`) and Python 3.10.12, Linux aarch64 (4 cores, 4 GB RAM), with identical metrics and verdicts |
 | GPU | none |
 | Network | only for `pip install`; the gate, the replay and the tests make no network call (`compute.json`: `network_calls: 0`, `llm_calls: 0`) |
-| Research path (optional) | Python 3.12, `requirements-research.lock`, OpenRouter API key, Modal account |
+| Research path (optional) | Python 3.12, `requirements-research.lock`, OpenRouter API key, Modal account, optionally Benzi; `scripts/setup_research.sh` (README) |
 
 ## 2. Commands and measured cost
 
 ```bash
 pip install -r requirements-cpu.lock
-pytest -q                                                    # 26 passed, ~35 s
-python -m src.run --config config/smoke.yaml --device cpu    # ~2 s, 19 MB peak
-python -m src.evaluate --config config/cpu.yaml --device cpu # ~22 s wall, ~12 CPU s, 72 MB peak
+pytest -q                                                    # 26 passed, ~22 s
+python -m src.run --config config/smoke.yaml --device cpu    # 0.8 s wall, 71 MB peak
+python -m src.evaluate --config config/cpu.yaml --device cpu # 7.7 s wall, 8.0 s CPU, 151 MB peak
 python -m utilities.verification.validate --strict experiments/receipt.json
 ```
-Single process, single thread. Budget in the RFP: baseline 4 h on 4 cores / 16 GB, evaluator 2 CPU h.
+Measured on the macOS machine above (`experiments/compute.json`, `compute_smoke.json`); on the Linux VM the evaluation
+took about 22 s and 72 MB. Single process, single thread. Budget in the RFP: baseline 4 h on 4 cores / 16 GB, evaluator 2 CPU h.
 
 ## 3. What is recomputed, what is replayed, what is not reproduced on CPU
 
@@ -33,10 +34,13 @@ The trace-difference rules B / C (not used in the report) need the full traces a
 
 ## 4. Determinism
 
-- Gate receipts are identical between runs on the same Python version (they record it); `tests/test_gate.py` checks it.
+- What is reproducible: every metric, every per-instance verdict and every gate decision. They were identical across
+  repeated runs and across the two environments above (Python 3.10 on Linux, 3.12 on macOS).
+- What is not byte-identical: generated files that record the environment or the run, i.e. timings and peak memory in
+  `compute*.json`, the Python version and timestamps in receipts. Gate receipts are identical between runs on the same
+  Python version (`tests/test_gate.py`).
 - The DESA replay is deterministic (`tests/test_replay.py::test_desa_replay_is_deterministic`); V2-ctrl uses a fixed
   seed (0, 1000 draws).
-- Timings in `compute*.json` differ between runs.
 
 ## 5. Labels
 

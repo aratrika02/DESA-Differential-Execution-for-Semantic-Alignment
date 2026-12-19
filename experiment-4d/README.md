@@ -41,9 +41,9 @@ because `grade_spec.py` imports from them; the first two would overwrite reused 
 ```bash
 python experiment-4d/part_a/generate_spec.py --batch 00                       # first look: 4 dev specs
 cat experiment-4d/exp_population/batches/batch_{01..10}.txt \
-  | caffeinate -i xargs -n 1 -P 8 python experiment-4d/part_a/generate_spec.py --ids
+  | xargs -n 1 -P 8 python experiment-4d/part_a/generate_spec.py --ids
 cat experiment-4d/exp_population/batches/batch_{00..10}.txt \
-  | caffeinate -i xargs -n 1 -P 8 python experiment-4d/part_b/grade_spec.py --ids
+  | xargs -n 1 -P 8 python experiment-4d/part_b/grade_spec.py --ids
 python experiment-4d/analysis/metrics_4d.py && python experiment-4d/analysis/plot_4d.py
 ```
 

@@ -35,7 +35,7 @@ Compare with the grader-noise band (`../grader_noise/`: AUROC 0.94-0.97 on the s
 ```bash
 for c in D1 D2 D3; do
   ls experiment-4c/spec_damage/outputs/$c \
-    | caffeinate -i xargs -n 1 -P 8 python experiment-4c/spec_damage/grade_damage.py --cond $c --ids
+    | xargs -n 1 -P 8 python experiment-4c/spec_damage/grade_damage.py --cond $c --ids
 done
 python experiment-4c/spec_damage/damage_metrics.py
 ```

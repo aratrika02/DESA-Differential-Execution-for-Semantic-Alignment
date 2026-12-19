@@ -6,10 +6,9 @@ For how each step works, see `HANDOFF.md`; for the build log, see `README.md`.
 ## 1. Set up (once per shell)
 
 ```bash
-cd ~/Documents/Rutgers/SnR/SDSL
-source .venv/bin/activate                     # Python 3.12
-export OPENROUTER_API_KEY="$(security find-generic-password -s openrouter-2 -w)"
-export OPENROUTER_API_KEY="$(security find-generic-password -s self-key -w)"
+cd <repository root>
+source .venv-research/bin/activate            # made by scripts/setup_research.sh (Python 3.12)
+export OPENROUTER_API_KEY=...                 # your OpenRouter key; or read it from your own secret store
 echo ${#OPENROUTER_API_KEY}                   # prints the key length only; 0 = not set
 export INSTANCE_ID=django__django-14404       # any SWE-bench Verified id
 ```
@@ -26,7 +25,7 @@ bash desa/run_full.sh "$INSTANCE_ID"
 Long runs, in the background:
 
 ```bash
-nohup caffeinate -i bash desa/run_full.sh "$INSTANCE_ID" > /dev/null 2>&1 &
+nohup bash desa/run_full.sh "$INSTANCE_ID" > /dev/null 2>&1 &
 tail -f logs/full/$INSTANCE_ID.log            # Ctrl-C stops only the tail
 ```
 
@@ -118,7 +117,7 @@ costs money; the OpenRouter key is not needed. Works for any instance that has f
 ### 7.1 Setup
 
 ```bash
-cd ~/Documents/Rutgers/SnR/SDSL && source .venv/bin/activate
+cd <repository root> && source .venv/bin/activate
 export I=django__django-14404                 
 export LOOP=desa_out/loop/$I/$(cat desa_out/loop/$I/latest.txt)
 ```

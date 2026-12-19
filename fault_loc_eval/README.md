@@ -26,7 +26,7 @@ that limit). Changing `max_tokens` changes the cache key, so a rerun calls the A
 ```bash
 # agent runs, one at a time
 cat fault_loc_eval/exp_population/batches/batch_0{1..5}.txt \
-  | caffeinate -i xargs -n 1 -P 1 -I{} python -m fault_localization.cli run --instance-id {}
+  | xargs -n 1 -P 1 -I{} python -m fault_localization.cli run --instance-id {}
 # baseline + comparison for everything run so far
 IDS=$(cat fault_loc_eval/exp_population/batches/batch_0{0..5}.txt)
 python -m fault_localization.baseline --ids $IDS

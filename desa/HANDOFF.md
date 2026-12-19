@@ -1,7 +1,7 @@
 # DESA handoff: how the semantic-drift screening pipeline works, what was decided, and where things stand
 
 Written 2026-12-13 for whoever picks this up next. Everything below refers to the SDSL root
-(`~/Documents/Rutgers/SnR/SDSL`, branch `desa`). `desa/README.md` is the running build log (more detail per module,
+(the repository root). `desa/README.md` is the running build log (more detail per module,
 in the order things were built); this file is the overview. The project doc `claude/desa-phase1-decisions.md`
 (claude.ai Project "semantic drift screener") holds the same decisions in table form.
 
@@ -348,10 +348,10 @@ Incidents in this run (fixed):
 
 ## 12. Practical notes
 
-- Run from the SDSL root with the venv on (Python 3.12) and `OPENROUTER_API_KEY` set in that same shell
-  (e.g. `export OPENROUTER_API_KEY="$(security find-generic-password -s openrouter-2 -w)"`). Check with
+- Run from the repository root with the venv on (Python 3.12) and `OPENROUTER_API_KEY` set in that same shell
+  (e.g. `export OPENROUTER_API_KEY=...`). Check with
   `echo ${#OPENROUTER_API_KEY}` (prints the length only).
-- Long runs: start in the background with `nohup caffeinate -i ...`, watch progress in a loop; Ctrl-C stops only the
+- Long runs: start in the background with `nohup ...`, watch progress in a loop; Ctrl-C stops only the
   watcher. Stop a job with `pkill -f "desa/run_full.sh"` (and the module name).
 - zsh: a glob that matches nothing is an error; count marker files with `find logs/full -name '*.<step>.ok' | wc -l`.
 - Watch the OpenRouter workspace budget: when exhausted every call returns 403.

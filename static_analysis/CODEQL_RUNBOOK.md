@@ -200,7 +200,7 @@ database cache key, so databases rebuild once and then stay stable.
 ## Step 1 — check nothing is broken
 
 ```bash
-cd ~/Documents/Rutgers/SnR/SDSL
+cd <repository root>
 python -m pytest static_analysis/tests -q      # expect 136 passed
 python -m pytest input/tests -q                # unchanged
 ```

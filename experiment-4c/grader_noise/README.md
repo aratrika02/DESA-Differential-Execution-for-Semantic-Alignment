@@ -23,7 +23,7 @@ Experiment 4 instances were first graded on 2026-11-12.
 ```bash
 for t in noise1 noise2; do
   cat experiment-4c/exp_population/batches/batch_{00..10}.txt \
-    | caffeinate -i xargs -n 1 -P 8 python experiment-4c/grader_noise/grade_noise.py --tag $t --ids
+    | xargs -n 1 -P 8 python experiment-4c/grader_noise/grade_noise.py --tag $t --ids
 done
 python experiment-4c/grader_noise/noise_metrics.py
 ```

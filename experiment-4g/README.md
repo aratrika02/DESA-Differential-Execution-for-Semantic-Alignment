@@ -33,9 +33,9 @@ not the candidate diff (checked on django-14559 and xarray-6721).
 ## Run (from the SDSL root, venv on, key loaded, Modal logged in)
 ```bash
 cat experiment-4g/exp_population/batches/batch_{00..10}.txt \
-  | caffeinate -i xargs -n 1 -P 4 python experiment-4g/part_b/analyze_patch.py --ids          # 2a (GLM, Modal)
+  | xargs -n 1 -P 4 python experiment-4g/part_b/analyze_patch.py --ids          # 2a (GLM, Modal)
 cat experiment-4g/exp_population/batches/batch_{00..10}.txt \
-  | caffeinate -i xargs -n 1 -P 4 python experiment-4g/part_b/rerun_reproduction.py --ids     # 2b (Modal, no LLM)
+  | xargs -n 1 -P 4 python experiment-4g/part_b/rerun_reproduction.py --ids     # 2b (Modal, no LLM)
 python experiment-4g/part_b/batch_behaviors.py submit                 # 3 (GPT-6.2 Sol Pro, Batch API)
 python experiment-4g/part_b/batch_behaviors.py status  --job <job>     # until "completed" (up to 24 h)
 python experiment-4g/part_b/batch_behaviors.py collect --job <job>     # writes patch_behaviors.json; submit again retries failures
@@ -53,7 +53,7 @@ Cache `cache/experiment-4g/llm/B3_grades_gold` (variant `<spec>-attempt<n>`); ou
 ```bash
 for s in opus kimi qwen; do
   cat experiment-4g/exp_population/batches/batch_{00..10}.txt \
-    | caffeinate -i xargs -n 1 -P 8 python experiment-4g/grade_gold.py --spec $s --ids
+    | xargs -n 1 -P 8 python experiment-4g/grade_gold.py --spec $s --ids
 done
 python experiment-4g/gold_metrics.py
 ```

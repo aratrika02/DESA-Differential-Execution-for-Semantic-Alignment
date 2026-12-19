@@ -20,7 +20,7 @@ into /tmp/repro from the transcript), and Stage 1's `bug_locations` as hints (`-
 | Group | Tools | Runs |
 |---|---|---|
 | Structural retrieval | `search_class`, `search_class_in_file`, `search_method`, `search_method_in_class`, `search_method_in_file`, `search_code`, `search_code_in_file`, `search_docs`, `get_code_around_line` (Exp 3) + **`get_source`, `get_symbol`, `get_file_tree`, `get_file_skeleton`, `get_enclosing_scope`** | sandbox, `sandbox_tools/acr_tool.py`, base Python |
-| Call graph + data flow | Benzi allowlist: `get_callers`, `call_tree`, `trace_path`, `backflow`, `forwardflow`, `profile`, `get_hierarchy`, `get_definition`, `search_symbols`, `skim_source`, `external_calls` | Mac, `benzi.py` (MCP over stdio), against `work/<id>/base` |
+| Call graph + data flow | Benzi allowlist: `get_callers`, `call_tree`, `trace_path`, `backflow`, `forwardflow`, `profile`, `get_hierarchy`, `get_definition`, `search_symbols`, `skim_source`, `external_calls` | local machine, `benzi.py` (MCP over stdio), against `work/<id>/base` |
 | Runtime evidence | `trace_execution` (function / line / variable), `run_python`, `write_script`, `list_scripts` | sandbox, `sandbox_tools/tracer.py` under the instance's `testbed` Python |
 | Evidence + stop | `add_evidence` (exact file lines, copied), `add_tool_evidence` (exact excerpt of a result, checked line by line), `finish` | |
 
@@ -82,8 +82,7 @@ python -m code_analysis.cli run    --instance-id django__django-14434 --model <o
 Outputs: `outputs/code_analysis/<id>/<YYYYMMDD-HHMMSS>/` (one folder per run; `<id>/latest.txt` names the newest) with `evidence.json`, `report_hidden.json`, `transcript.json`,
 `tool_log.json`, `traces/`, `run.json` (settings, setup notes, Benzi status, tokens, cost, providers).
 
-Benzi needs, on the Mac: `pip install benzi mcp`, `benzi-login`, then `benzi.enabled: true` in
-`config/default.yaml` once the half-day test has confirmed the launch command and tool names.
+Benzi setup: see "Benzi (call graph and data flow)" in the repository README.
 
 ## Not built yet (from the plan)
 - NetworkX/Graphviz graphs of the investigation (Module 5).

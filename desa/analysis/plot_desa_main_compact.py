@@ -1,6 +1,7 @@
 """Report figures fig_desa_main.png and fig_code_vs_execution.png, compact-legend versions (one report column).
-Numbers are the saved evaluations: desa_out/eval/20261213-215348 (development 48), 20261214-010713 (held-out 30),
-Exp 4b from experiment-4b scores with the report's labels. Plain matplotlib.
+fig_desa_main reads the replayed values (experiments/results/report_replay.json, written by
+`python -m src.evaluate --config config/cpu.yaml`), so every printed number is the exact value rounded once.
+fig_code_vs_execution: counts from the same replay (modalities). Plain matplotlib.
   python3 desa/analysis/plot_desa_main_compact.py
 """
 from decimal import Decimal, ROUND_HALF_UP
@@ -16,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "desa/analysis/figures"
 INK, INK2, MUTED, GRID = "#0b0b0b", "#52514e", "#a3a29c", "#e4e3df"
 BLUE, LBLUE = "#2a78d6", "#9cc1ea"
-r2 = lambda v: str(Decimal(str(v)).quantize(Decimal("0.01"), ROUND_HALF_UP))
+r2 = lambda v: str(Decimal(str(round(v, 6))).quantize(Decimal("0.01"), ROUND_HALF_UP))
 if any("Lato" in f.name for f in font_manager.fontManager.ttflist):
     plt.rcParams["font.family"] = "sans-serif"; plt.rcParams["font.sans-serif"] = ["Lato", "DejaVu Sans"]
 plt.rcParams.update({"font.size": 9, "axes.labelsize": 9, "xtick.labelsize": 7, "ytick.labelsize": 8,
@@ -25,11 +26,16 @@ plt.rcParams.update({"font.size": 9, "axes.labelsize": 9, "xtick.labelsize": 7, 
 
 # ---- fig_desa_main ----
 labs = ["Exp 4b (spec grader)", "Rule 0 (no gold)", "Rule 1 (gold)", "Implementation\njudge", "Trace reviewer", "LLM label"]
-dev = [0.960, 0.855, 0.915, 0.937, 0.978, 0.958]
-held = [None, 0.808, 0.835, 1.000, 0.871, 0.906]
+import json
+R = json.loads((ROOT / "experiments/results/report_replay.json").read_text())
+D, H = R["desa"]["dev48"], R["desa"]["heldout30"]
+KEYS = ["rule0", "rule1", "implementation_judge", "trace_reviewer", "llm_label"]
+dev = [R["text"]["table_text_intent"]["exp4b"]["balanced_acc"]] + [D[k]["balanced_acc"] for k in KEYS]
+held = [None] + [H[k]["balanced_acc"] for k in KEYS]
+BASE = H["baseline_unresolved_is_drift"]["balanced_acc"]
 fig, ax = plt.subplots(figsize=(2.85, 2.45))
 y = np.arange(len(labs))[::-1]
-ax.axvline(0.857, color=INK2, ls="--", lw=0.9, zorder=0)
+ax.axvline(BASE, color=INK2, ls="--", lw=0.9, zorder=0)
 for yy, d, v in zip(y, dev, held):
     if v is not None:
         ax.plot([min(d, v), max(d, v)], [yy, yy], color=GRID, lw=1.4, zorder=1)
@@ -46,7 +52,7 @@ ax.set_yticks(y); ax.set_yticklabels(labs)
 ax.set_xlim(0.55, 1.03); ax.set_xticks([0.6, 0.7, 0.8, 0.9, 1.0])
 ax.set_ylim(-0.75, len(labs) - 0.25)
 ax.set_xlabel("Balanced accuracy (0.5 = chance)")
-ax.text(0.857, len(labs) - 0.3, "baseline 0.86", fontsize=7, color=INK2, ha="center", va="bottom")
+ax.text(BASE, len(labs) - 0.3, f"baseline {r2(BASE)}", fontsize=7, color=INK2, ha="center", va="bottom")
 hs = [Line2D([], [], marker="o", ls="", markerfacecolor="white", markeredgecolor=BLUE, label="Development (48)"),
       Line2D([], [], marker="o", ls="", color=BLUE, label="Held-out (30)"),
       Line2D([], [], ls="--", color=INK2, label="Unresolved = drift\n(held-out)")]
